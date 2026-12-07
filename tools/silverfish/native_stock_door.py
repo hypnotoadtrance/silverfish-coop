@@ -29,10 +29,14 @@ TRACE_FIXTURE = "native-stock-door-trace"
 TRACE_RESULT = "native_stock_door_trace"
 SETTLEMENT = "native_stock_door_settlement"
 UNCHANGED = "stock hinged door outcome unchanged"
+RETAINED = "stock hinged door outcome retained"
+SETTLED_ACKS = (UNCHANGED, RETAINED)
 PRY_RESULT = "native_stock_door_pry"
 PRY_ACTIONS = {"blowtorch": "native-guest-door-blowtorch", "crowbar": "native-guest-door-crowbar"}
 TARGET_PREFIX = "stock-door:"
 STREAM_PREFIX = "stream:"
+_DIRECTIONS = {"open", "closed"}
+STOCK_DIRECTIONS = {"stock-open", "stock-closed"}
 _ACTOR = re.compile(r"[A-Za-z0-9_-]+ (/[A-Za-z0-9_/-]+)\.([A-Za-z0-9_-]+):PersistentLevel\.[A-Za-z0-9_-]+")
 _FLAGS = ("locked", "broken", "open")
 _ANGLES = ("pitch", "yaw", "roll")
@@ -68,7 +72,9 @@ def matches_area(actor, area):
 def target_actor(target):
     if isinstance(target, str) and target.startswith(TARGET_PREFIX):
         actor, separator, direction = target[len(TARGET_PREFIX):].partition("|")
-        if (not separator or direction in {"open", "closed"}) and (actor_map(actor) or streamed_package(actor)):
+        if (not separator or direction in _DIRECTIONS) and (actor_map(actor) or streamed_package(actor)):
+            return actor
+        if direction in STOCK_DIRECTIONS and streamed_package(actor):
             return actor
     return None
 
@@ -408,8 +414,10 @@ class Interactions:
     async def dispatch(self, host, bridge, character, requested, operation, future, *, resident=False):
         epoch, _, target = requested.partition("@") if isinstance(requested, str) else ("", "", "")
         actor, separator, direction = target.partition("|")
-        if separator and direction not in {"open", "closed"}:
+        stock_press = resident and direction in STOCK_DIRECTIONS and streamed_package(actor)
+        if separator and direction not in _DIRECTIONS and not stock_press:
             raise party.RuleError("stock_door_scope_unavailable")
+        opens = direction.removeprefix("stock-") == "open"
         game = host.last_game
         area = game.get("map")
         player = host.party["players"].get(character)
@@ -442,7 +450,7 @@ class Interactions:
                 return None
         requests = {key: DoorRequest(fingerprint, [future])}
         if motion := self.pending.get(actor):
-            if not separator or motion.opens != (direction == "open") or len(motion.requests) >= 8:
+            if not separator or motion.opens != opens or len(motion.requests) >= 8:
                 raise party.RuleError("stock_door_in_motion")
             motion.requests.update(requests)
             return None
@@ -451,7 +459,7 @@ class Interactions:
         motion, reply = await _start_motion(host, bridge, member["pawn"], area, epoch, actor, direction, requests,
                                             resident_character=character if resident else None)
         if motion.settled(reply):
-            if reply.get("ack", {}).get("message") == UNCHANGED:
+            if reply.get("ack", {}).get("message") in SETTLED_ACKS:
                 self._confirm_scope(area, epoch)
                 observed = reply[KEY][actor]
                 self.confirmed[actor] = observed.get(OBSERVED, reply["sequence"]), observed
@@ -516,6 +524,7 @@ async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, reque
     args = (actor, pawn, direction) if direction else (actor, pawn)
     if resident_character is not None:
         args += (resident_character,)
+    direction = direction.removeprefix("stock-")
     try:
         reply = await bridge.command(DISPATCH, *args, timeout=4)
     except RuntimeError as error:
@@ -534,7 +543,7 @@ async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, reque
     if LOCAL_SCOPE in reply and (host.zone_epoch != epoch or not matches_local_scope(host.last_game, reply)):
         raise party.RuleError("stock_door_scope_unavailable")
     now = time.monotonic()
-    if message == UNCHANGED:
+    if message in SETTLED_ACKS:
         reading = reply.get(KEY, {}).get(actor, {})
         settled_at = reading.get(OBSERVED, sequence)
         if (not direction or separator or reading.get("open") is not (direction == "open")

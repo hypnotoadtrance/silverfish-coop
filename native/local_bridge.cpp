@@ -2541,6 +2541,7 @@ namespace
         std::optional<bool> pending;
         BridgeClock::time_point expires, stream_retry;
         bool awaiting_stream{};
+        std::optional<std::array<door::Outcome, 2>> endpoints;
     };
 
     struct ResidentDoorScope
@@ -2662,6 +2663,7 @@ namespace
                 found->streamed_occurrence = occurrence;
                 found->pose.reset();
                 found->pending.reset();
+                found->endpoints.reset();
             }
             found->awaiting_stream = false;
             return &*found;
@@ -2675,6 +2677,14 @@ namespace
         auto& row = rows.emplace_back(ResidentDoor{std::string{actor}});
         if (streamed) row.streamed_occurrence = occurrence;
         return &row;
+    }
+
+    void record_door_pose(const door::Seat& seat, ResidentDoor& row, const door::Outcome& outcome, std::uint64_t version)
+    {
+        row.pose = outcome;
+        row.version = std::max(version, row.version + 1);
+        if (!seat.server && row.actor.starts_with("stream:"))
+            row.endpoints = door::streamed_endpoints(seat, row.streamed_occurrence.Get(), outcome);
     }
 
     void append_door_outcome(std::string& frame, std::string_view area, std::string_view actor,
@@ -2712,8 +2722,7 @@ namespace
                 [&](std::string_view actor, RC::Unreal::UObject* occurrence, const door::Outcome& pose) {
                     auto* row = track_resident_door(actor, occurrence);
                     if (!row) return false;
-                    row->pose = pose;
-                    row->version = sequence;
+                    record_door_pose(seat, *row, pose, sequence);
                     return true;
                 });
         for (auto& row : rows)
@@ -2728,13 +2737,17 @@ namespace
                     if (!row.awaiting_stream) row.pose.reset();
                     continue;
                 }
+                if (!seat.server && row.endpoints && !door::unlocked_hinge(occurrence))
+                {
+                    row.endpoints.reset();
+                    if (auto actual = door::read(seat, row.actor)) record_door_pose(seat, row, *actual, sequence);
+                }
                 if (!seat.server && !row.pose && !row.pending)
                 {
                     RC::Unreal::UObject* current{};
                     if (auto actual = door::read(seat, row.actor, nullptr, &current); actual && current == occurrence)
                     {
-                        row.pose = std::move(actual);
-                        row.version = sequence;
+                        record_door_pose(seat, row, *actual, sequence);
                     }
                 }
             }
@@ -2743,8 +2756,7 @@ namespace
                 if (now >= row.expires) row.pending.reset();
                 else if (auto actual = door::settled(seat, row.actor, *row.pending))
                 {
-                    row.pose = std::move(actual);
-                    row.version = sequence;
+                    record_door_pose(seat, row, *actual, sequence);
                     row.pending.reset();
                 }
             }
@@ -2764,9 +2776,8 @@ namespace
                 if (auto actual = door::restore_streamed_hinge(seat, row.actor, *row.pose, occurrence))
                 {
                     row.streamed_occurrence = occurrence;
-                    row.pose = std::move(actual);
                     row.awaiting_stream = false;
-                    row.version = sequence;
+                    record_door_pose(seat, row, *actual, sequence);
                 }
             }
         }
@@ -3440,12 +3451,14 @@ namespace
                     .append(std::to_string(press->revive_injury)).push_back('\n');
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
             }
-            else if (auto intent = door::from_press(seat, press->component))
+            else if (auto intent = door_input::captured_resident_door(press->sequence))
             {
                 auto row = resident_input_prefix("native-stock-door-press", visit, pawn);
                 row.append(std::to_string(press->sequence)).append("\tstock-door:");
                 append_status_field(row, intent->actor);
-                row.append(intent->open ? "|open\n" : "|closed\n");
+                row.push_back('|');
+                if (intent->actor.starts_with("stream:")) row.append("stock-");
+                row.append(intent->open ? "open\n" : "closed\n");
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
                 door::preview_guest(seat, press->component, *intent, press->sequence);
             }
@@ -5538,10 +5551,13 @@ namespace
                 }
             }
         }
-        else if (sequence > 0 && world && !projecting && !canceling && (fields[4] == "open" || fields[4] == "closed"))
+        else if (sequence > 0 && world && !projecting && !canceling)
         {
+            const bool stock_press = fields[4] == "stock-open" || fields[4] == "stock-closed";
+            const bool open = fields[4] == "open" || fields[4] == "stock-open";
+            const bool direction = stock_press || open || fields[4] == "closed";
             const auto observed = host::observe_ordinary(world, std::nullopt);
-            if (observed && observed->phase == session::Phase::hosting && observed->connection && observed->roster &&
+            if (direction && observed && observed->phase == session::Phase::hosting && observed->connection && observed->roster &&
                 !observed->connection->pawns.empty())
             {
                 const auto& connection = *observed->connection;
@@ -5558,15 +5574,13 @@ namespace
                         ? track_resident_door(fields[2], occurrence) : nullptr;
                     if (tracked)
                     {
-                        const bool open = fields[4] == "open";
                         const auto dispatched = door::dispatch(seat, member->pawn, save, tracked->actor, open);
                         message = dispatched.reason;
                         if (dispatched.stage == door::Stage::settled && dispatched.current)
                         {
-                            tracked->pose = dispatched.current;
-                            tracked->version = sequence;
+                            record_door_pose(seat, *tracked, *dispatched.current, sequence);
                             tracked->pending.reset();
-                            append_door_outcome(rows, area, tracked->actor, *tracked->pose, sequence);
+                            append_door_outcome(rows, area, tracked->actor, *tracked->pose, tracked->version);
                             accepted = true;
                         }
                         else if (dispatched.stage == door::Stage::pending && dispatched.goal)
@@ -5580,6 +5594,32 @@ namespace
                                     silverfish::local_bridge::append_status_number(message, value);
                                 }
                             accepted = true;
+                        }
+                    }
+                    else if (stock_press && fields[2].starts_with("stream:") &&
+                        save && door::qualified_guest(seat, member->pawn, save))
+                    {
+                        auto& doors = resident_doors.doors;
+                        const auto retained = std::ranges::find(doors, fields[2], &ResidentDoor::actor);
+                        const auto path = fields[2].substr(fields[2].find(' ') + 1);
+                        const auto room = path.substr(0, path.find('.'));
+                        if (retained != doors.end() && retained->awaiting_stream && retained->endpoints &&
+                            retained->pose && !retained->pose->locked && !retained->pose->broken &&
+                            !silverfish::native_zone::streamed_level_visible(world, room))
+                        {
+                            auto* hidden = silverfish::native_zone::find_streamed_level_actor(world, path, false);
+                            if (hidden && !door::unlocked_hinge(hidden)) message = "stock_door_locked";
+                            else
+                            {
+                                if (retained->pose->open != open)
+                                {
+                                    retained->pose = (*retained->endpoints)[open];
+                                    retained->version = std::max(static_cast<std::uint64_t>(sequence), retained->version + 1);
+                                }
+                                append_door_outcome(rows, area, retained->actor, *retained->pose, retained->version);
+                                message = "stock hinged door outcome retained";
+                                accepted = true;
+                            }
                         }
                     }
                 }
@@ -5637,9 +5677,8 @@ namespace
                             if (const auto pose = door::read(seat, fields[2], nullptr, &occurrence))
                                 if (auto* tracked = track_resident_door(fields[2], occurrence))
                                 {
-                                    tracked->pose = pose;
+                                    record_door_pose(seat, *tracked, *pose, sequence);
                                     tracked->pending.reset();
-                                    tracked->version = std::max(static_cast<std::uint64_t>(sequence), tracked->version + 1);
                                     append_door_outcome(rows, area, fields[2], *pose, tracked->version);
                                 }
                     }

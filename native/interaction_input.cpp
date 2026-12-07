@@ -287,6 +287,7 @@ namespace
         bool nearby_pickup{};
         std::uint64_t revive_injury{};
         bool projected_pickup_in_reach{};
+        std::optional<silverfish::native_stock_door::Intent> door;
     };
 
     struct ResidentInteraction
@@ -2197,8 +2198,13 @@ namespace
         if (!focus.Get())
             focus = power::lantern_focus(seat, object_field(pawn, STR("ActorBeingLookedAt")));
         if (auto* component = focus.Get())
-            return {.focus = focus, .desired_power = power::capture_press(seat, component),
-                .projected_pickup_in_reach = drops::resident_pickup_in_reach(pawn, component)};
+        {
+            const auto desired = power::capture_press(seat, component);
+            auto door = !desired && object_field(component->GetOuterPrivate(), STR("Box_Knob")) == component
+                ? silverfish::native_stock_door::from_press(seat, component) : std::nullopt;
+            return {.focus = focus, .desired_power = desired,
+                .projected_pickup_in_reach = drops::resident_pickup_in_reach(pawn, component), .door = std::move(door)};
+        }
         return {};
     }
 
@@ -2225,7 +2231,7 @@ namespace
         if (resident.count == pending_limit) return;
         press.sequence = ++resident_sequence;
         press.expires = now + receipt_lifetime;
-        resident.receipts[(resident.first + resident.count) % pending_limit] = press;
+        resident.receipts[(resident.first + resident.count) % pending_limit] = std::move(press);
         ++resident.count;
     }
 
@@ -4387,6 +4393,12 @@ namespace silverfish::native_interaction_input
     {
         return resident.count && resident.receipts[resident.first].sequence == sequence &&
             resident.receipts[resident.first].projected_pickup_in_reach;
+    }
+
+    std::optional<silverfish::native_stock_door::Intent> captured_resident_door(std::uint64_t sequence)
+    {
+        if (!resident.count || resident.receipts[resident.first].sequence != sequence) return {};
+        return resident.receipts[resident.first].door;
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)

@@ -553,6 +553,57 @@ namespace
 
 #include "stock_door_preview.inc"
 
+    bool unit_rotation(const auto& q)
+    {
+        return std::abs(q.X*q.X + q.Y*q.Y + q.Z*q.Z + q.W*q.W - 1.) <= 1e-5;
+    }
+
+    std::optional<U::FTransform_As500Plus> component_world(U::UObject* component)
+    {
+        auto* fn = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"));
+        auto* output = fn ? U::CastField<U::FStructProperty>(fn->GetReturnProperty()) : nullptr;
+        using Transform = U::FTransform_As500Plus;
+        if (!live(component) || !structure(output, STR("/Script/CoreUObject.Transform"), sizeof(Transform)) ||
+            fn->GetOuterPrivate() != find<U::UClass>(scene_path) || !fn->HasAnyFunctionFlags(U::FUNC_Native) ||
+            fn->GetNumParms() != 1 || fn->GetParmsSize() != sizeof(Transform) || output->GetOffset_Internal()) return {};
+        Transform result{};
+        component->ProcessEvent(fn, &result);
+        const auto& scale = result.Scale3D;
+        if (!bounded(position(result), 1e7) || !unit_rotation(result.Rotation) ||
+            !std::isfinite(scale.X) || !std::isfinite(scale.Y) || !std::isfinite(scale.Z) ||
+            scale.X < .01 || scale.Y < .01 || scale.Z < .01) return {};
+        return result;
+    }
+
+    Vector rotated(const auto& quaternion, const Vector& point, bool inverse = false)
+    {
+        const Vector axis{quaternion.X, quaternion.Y, quaternion.Z};
+        const auto cross = [](const Vector& a, const Vector& b) -> Vector {
+            return {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        };
+        const auto once = cross(axis, point);
+        const auto twice = cross(axis, once);
+        const double w = inverse ? -quaternion.W : quaternion.W;
+        return {point[0] + 2*(w*once[0] + twice[0]), point[1] + 2*(w*once[1] + twice[1]),
+                point[2] + 2*(w*once[2] + twice[2])};
+    }
+
+    Vector hinge_point(const U::FTransform_As500Plus& root, const U::FTransform_As500Plus& arrow,
+                       const U::FTransform_As500Plus& target, const Vector& point)
+    {
+        const auto origin = position(arrow);
+        // The hinge's scale stays fixed when stock moves its relative rotation and translation.
+        // A uniform parent scale lets us change the relative pose without introducing shear.
+        const auto offset = rotated(arrow.Rotation, {point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]}, true);
+        const auto relative = rotated(target.Rotation, offset);
+        const auto destination = position(target);
+        const auto scale = root.Scale3D.X;
+        const auto world = rotated(root.Rotation, {relative[0] + scale * destination[0], relative[1] + scale * destination[1],
+                                                   relative[2] + scale * destination[2]});
+        const auto parent = position(root);
+        return {parent[0] + world[0], parent[1] + world[1], parent[2] + world[2]};
+    }
+
     Door::Dispatch in_progress(const Motion& motion)
     {
         return {Door::Stage::pending, motion.open ? "stock hinged door interaction dispatched closed"
@@ -754,6 +805,44 @@ namespace silverfish::native_stock_door
         return observed;
     }
 
+    std::optional<std::array<Outcome, 2>> streamed_endpoints(const Seat& seat, U::UObject* actor, const Outcome& current)
+    {
+        if (seat.server || current.locked || current.broken || !streamed_actor_visible(seat, actor)) return {};
+        const auto door = qualify(seat, actor);
+        if (!door || !interaction(*door) || reflected::flag(actor, STR("bReplicates")) != false ||
+            reflected::flag(door->arrow, STR("bAbsoluteLocation")) != false ||
+            reflected::flag(door->arrow, STR("bAbsoluteRotation")) != false ||
+            reflected::flag(door->panel, STR("bAbsoluteLocation")) != false ||
+            reflected::flag(door->panel, STR("bAbsoluteRotation")) != false ||
+            reflected::flag(door->knob, STR("bAbsoluteLocation")) != false) return {};
+        const auto root = component_world(object(door->arrow, STR("AttachParent")));
+        const auto arrow = component_world(door->arrow);
+        if (!root || !arrow || std::abs(root->Scale3D.X - root->Scale3D.Y) > 1e-6 ||
+            std::abs(root->Scale3D.X - root->Scale3D.Z) > 1e-6) return {};
+        std::array<Outcome, 2> endpoints;
+        for (const bool open : {false, true})
+        {
+            const auto* target = door_transform(actor, open ? STR("OpenTransform") : STR("CloseTransform"));
+            if (!target || !unit_rotation(target->Rotation)) return {};
+            auto goal = component_goal(*target, open);
+            if (!goal || (open == current.open && !pose_matches(current, *goal))) return {};
+            goal->panel_location = hinge_point(*root, *arrow, *target, current.panel_location);
+            goal->knob_location = hinge_point(*root, *arrow, *target, current.knob_location);
+            goal->collision = current.collision;
+            if (!bounded(goal->panel_location, 1e7) || !bounded(goal->knob_location, 1e7)) return {};
+            if (open == current.open && (!position_matches(goal->panel_location, current.panel_location) ||
+                !position_matches(goal->knob_location, current.knob_location))) return {};
+            endpoints[open] = std::move(*goal);
+        }
+        return endpoints;
+    }
+
+    bool unlocked_hinge(U::UObject* actor)
+    {
+        return reflected::flag(actor, STR("Locked")) == false && reflected::flag(actor, STR("LockBroken")) == false &&
+            reflected::flag(actor, STR("Broken")) == false;
+    }
+
     Dispatch dispatch(const Seat& seat, U::UObject* guest_pawn,
         U::UObject* exact_detached_save, std::string_view actor, bool open)
     {
@@ -859,8 +948,9 @@ namespace silverfish::native_stock_door
             })) return {};
         // A standalone hinge can restore its last confirmed position. Keep the
         // stock flags on a newly loaded actor if its lock or geometry changed.
-        if (!before->locked && !before->broken &&
-            position_matches(expected.location, expected.open ? door->opened : door->closed) &&
+        const auto* target = door_transform(door->actor, expected.open ? STR("OpenTransform") : STR("CloseTransform"));
+        const auto goal = target ? component_goal(*target, expected.open) : std::nullopt;
+        if (!before->locked && !before->broken && goal && pose_matches(expected, *goal) &&
             !apply_hinge_pose(seat, *door, *before, expected, true).empty()) return {};
         return read(seat, actor, nullptr, &occurrence);
     }

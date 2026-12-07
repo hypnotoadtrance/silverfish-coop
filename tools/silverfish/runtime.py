@@ -1561,7 +1561,7 @@ class Bridge:
             if (press and all(re.fullmatch(r"[0-9a-f]{32}", value) and value != "0" * 32
                               for value in (session, visit, scope))
                     and pawn.startswith("Player_FP_C ") and len(pawn) <= 512
-                    and target.rpartition("|")[2] in {"open", "closed"}
+                    and target.rpartition("|")[2] in {"open", "closed", *native_stock_door.STOCK_DIRECTIONS}
                     and native_stock_door.matches_area(actor, area)):
                 presses.append((session, visit, scope, area, pawn, press, target))
         return presses
@@ -5030,9 +5030,9 @@ class Bridge:
                 raise RuntimeError("The stock lockpick receipt contained an invalid door state") from error
             return reply
         if fields[1] == native_stock_door.DISPATCH:
-            if len(rows) == 1 and message != native_stock_door.UNCHANGED:
+            if len(rows) == 1 and message not in native_stock_door.SETTLED_ACKS:
                 return reply
-            if (len(rows) != 2 or message != native_stock_door.UNCHANGED
+            if (len(rows) != 2 or message not in native_stock_door.SETTLED_ACKS
                     or rows[1][:3] != [native_stock_door.TAG, area, fields[2]]):
                 raise RuntimeError("The stock door receipt did not verify the requested actor")
             try:

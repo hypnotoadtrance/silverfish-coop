@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stock_door.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -46,6 +48,7 @@ namespace silverfish::native_interaction_input
     std::optional<ResidentPress> peek_resident_interaction();
     std::optional<ResidentPress> peek_resident_interaction(std::uint64_t inspected_sequence);
     bool captured_resident_pickup(std::uint64_t sequence);
+    std::optional<native_stock_door::Intent> captured_resident_door(std::uint64_t sequence);
     std::optional<std::uint64_t> reserve_resident_interaction_sequence();
     bool consume_resident_interaction(std::uint64_t sequence);
     bool record_resident_host_crate_press(RC::Unreal::UObject* pawn, RC::Unreal::UObject* box, RC::Unreal::FFrame* frame);

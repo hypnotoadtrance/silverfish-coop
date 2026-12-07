@@ -398,8 +398,11 @@ namespace
         auto* world = static_cast<U::UWorld*>(unlock_world.Get());
         auto* pawn = read(parameter<U::FObjectProperty>(method, STR("Player"), 0), args);
         auto* hit = read(parameter<U::FObjectProperty>(method, STR("HitComponent"), sizeof(void*)), args);
-        if (!world || !silverfish::native_interaction_input::is_resident_pawn(pawn, true) ||
-            !hit || hit != object(latch, STR("Box_Knob")) || !actor_in_world(latch, world)) return;
+        auto* actor = U::Cast<U::AActor>(latch);
+        if (!world || !actor || !boolean(actor, STR("bActorIsBeingDestroyed"), false) ||
+            !silverfish::native_zone::visible_actor_level(actor, world) ||
+            !silverfish::native_interaction_input::is_resident_pawn(pawn, true) ||
+            !hit || hit != object(latch, STR("Box_Knob"))) return;
         silverfish::native_loot_crate_input::observe_hinged_unlock_before_latch(world, object(latch, STR("Door")));
     }
 

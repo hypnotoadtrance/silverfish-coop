@@ -348,6 +348,32 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[door.DELTA], door.frame(self.bridge.command.return_value, self.epoch))
         self.assertFalse(self.actions.pending)
 
+    async def test_retained_streamed_hinge_finishes_from_the_scoped_stock_press(self):
+        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        target = f"{self.epoch}@{actor}|stock-open"
+        self.host.last_game["pawns"] = {"local": {"name": "host pawn"}}
+        self.bridge = runtime.Bridge(None, None)
+
+        async def readback(payload, timeout):
+            nonce, action, source, pawn, desired, character = payload.decode().strip().split("\t")
+            self.assertEqual((action, source, pawn, desired, character),
+                             (door.DISPATCH, actor, "guest pawn", "stock-open", "guest"))
+            return (f"native-stock-interaction-reply\t1\t{nonce}\thosting\t{CROSSROADS}\t8\thost pawn\taccepted\t{door.RETAINED}\n"
+                    f"{door.TAG}\t{CROSSROADS}\t{actor}\t0\t0\t1\t0\t90\t0\t0\t0\t0\t1\t2\t3\t4\t5\t6\t3\t9\n")
+
+        command = AsyncMock(side_effect=readback)
+        self.bridge.local_bridge = SimpleNamespace(command=command)
+        future = asyncio.get_running_loop().create_future()
+        self.assertEqual(door.target_actor(f"{door.TARGET_PREFIX}{actor}|stock-open"), actor)
+        self.assertIsNone(door.target_actor(f"{door.TARGET_PREFIX}{self.actor}|stock-open"))
+        result = await self.actions.dispatch(self.host, self.bridge, "guest", target, self.operation, future, resident=True)
+        self.assertEqual(result[door.RESULT], {"actor": actor, "open": True})
+        self.assertEqual(result[door.DELTA]["doors"][actor][door.OBSERVED], 9)
+        self.assertFalse(self.actions.pending)
+        self.assertEqual(await self.actions.dispatch(self.host, self.bridge, "guest", target, self.operation, future,
+                                                     resident=True), result)
+        command.assert_awaited_once()
+
     async def test_travel_refuses_pending_motion_before_it_can_confirm_in_another_visit(self):
         self.bridge.command.return_value = {**self.host.last_game, "sequence": 11,
                                             "ack": {"message": "stock hinged door interaction dispatched closed"}}
