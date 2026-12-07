@@ -20,6 +20,8 @@ RETAINED = "native_stock_switch_retained"
 RETAINED_TAG = "native-stock-switch-retained"
 CENSUS = "native_stock_switch_census"
 CENSUS_TAG = "native-stock-switch-census"
+RETIRED = "native_stock_switch_retired"
+RETIRED_TAG = "native-stock-switch-retired"
 ABSENT_TAG = "native-stock-switch-absent"
 UNAVAILABLE_TAG = "native-stock-switch-unavailable"
 ACTION = TAG + "-interact"
@@ -101,6 +103,16 @@ def parse_version(value):
     return version
 
 
+def read_retired(data, fields):
+    if (len(fields) != 4 or fields[1] != data.get("map") or data.get("state") != "hosting"
+            or not actor_package(fields[2]) or not (version := parse_version(fields[3]))):
+        raise ValueError("Invalid retired stock switch scope")
+    entries = data.setdefault(RETIRED, {})
+    if fields[2] in entries or len(entries) >= _MAX_POWER_ROWS:
+        raise ValueError("Repeated or oversized retired stock switch view")
+    entries[fields[2]] = version
+
+
 def parse(fields, phase, area):
     observed = None
     if len(fields) > 9 and fields[-1].startswith("v="):
@@ -158,13 +170,22 @@ def state_payload(row):
 
 
 def world_frame(game, epoch):
-    rows, census = game.get(KEY, {}), game.get(CENSUS)
-    if not rows and census is None:
+    rows, census, retired = game.get(KEY, {}), game.get(CENSUS), game.get(RETIRED, {})
+    if not rows and census is None and not retired:
         return {}
     frame = {"map": game["map"], "epoch": epoch, "switches": rows}
     if census is not None:
         frame["sequence"] = census
+    if retired:
+        frame["retired"] = retired
     return frame
+
+
+def _retired_version(frame, actor):
+    retired = frame.get("retired")
+    exact = retired.get(actor) if isinstance(retired, dict) else None
+    legacy = frame.get("sequence")
+    return max(exact if _version(exact) else -1, legacy if _version(legacy) else -1)
 
 
 class HostView:
@@ -258,8 +279,10 @@ class GuestView:
             if known is not None and known.get(OBSERVED, 0) >= observed:
                 # A local input can still need its exact acknowledgement.
                 return {**frame, "switches": {actor: known}}
-            if known is None and current.get("sequence", -1) >= observed:
+            if known is None and _retired_version(current, actor) >= observed:
                 return None
+            if actor not in self.receipts and len(self.receipts) >= _MAX_POWER_ROWS:
+                del self.receipts[next(iter(self.receipts))]
             self.receipts[actor] = row
         gameplay[KEY] = {**current, "switches": rows | {actor: row}}
         return frame
@@ -274,7 +297,7 @@ class GuestView:
         rows = frame["switches"]
         for actor, row in tuple(self.receipts.items()):
             current = rows.get(actor)
-            observed = current.get(OBSERVED, 0) if current is not None else frame.get("sequence", -1)
+            observed = current.get(OBSERVED, 0) if current is not None else _retired_version(frame, actor)
             if observed >= row[OBSERVED]:
                 del self.receipts[actor]
         if self.receipts:
@@ -289,7 +312,8 @@ class GuestView:
         session, epoch, area, pawn = visit
         save = game.get("save_scope")
         if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
-                or not isinstance(rows := frame.get("switches"), dict) or len(rows) > _MAX_POWER_ROWS
+                # The host roster and immediate receipts each have their own bound.
+                or not isinstance(rows := frame.get("switches"), dict) or len(rows) > 2 * _MAX_POWER_ROWS
                 or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return game
         self._visit(area, epoch)
@@ -304,10 +328,9 @@ class GuestView:
         size = len("\t".join(("0" * 32, RESIDENT_PROJECT, *args)).encode("utf-8")) + 1
         local = game.get(KEY, {})
         candidates = list(rows.items()) if exact_actor is None else [(exact_actor, rows.get(exact_actor))]
-        census = frame.get("sequence")
-        if exact_actor is None and sequence is None and _version(census) and census:
+        if exact_actor is None and sequence is None:
             candidates.extend((actor, None) for actor, applied in local.items()
-                              if actor not in rows and 0 < applied.get(OBSERVED, 0) <= census)
+                              if actor not in rows and 0 < applied.get(OBSERVED, 0) <= _retired_version(frame, actor))
         if not candidates:
             return game
         batch = []
@@ -318,7 +341,7 @@ class GuestView:
                 continue
             playback, position = None, "-"
             if state is None and actor not in rows and exact_actor is None:
-                row = f"{actor}|0|absent|{census}"
+                row = f"{actor}|0|absent|{_retired_version(frame, actor)}"
             else:
                 if (not isinstance(state, dict) or type(state.get("powered")) is not bool
                         or state.get("door") or state.get("lights")

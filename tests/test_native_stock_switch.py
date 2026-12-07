@@ -657,6 +657,60 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[switches.KEY], {})
         client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
 
+    async def test_full_host_power_view_retires_only_the_named_actor(self):
+        area, session, epoch, save, nonce = OBSERVATORY, *("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        root = f"{area}.Observitory_P:PersistentLevel."
+        room = "/CommunityMaps/Outbuilding.Outbuilding:PersistentLevel."
+        pawn = f"Player_FP_C {root}Player_FP_C_1"
+        alarm = f"AlarmLight_BP_C {room}AlarmLight_BP_C_2"
+        radio = f"Prop_Radio01_C {room}Prop_Radio01_C_3"
+        lamp = f"Prop_Lantern_01_C {root}Prop_Lantern_01_C_4"
+
+        def row(actor, version, *condition):
+            return (switches.TAG, area, actor, "1", "0", "0", "0", "-", "-", *condition, f"v={version}")
+
+        def status(*lines):
+            return (f"schema\t1\nseq\t14\nsession\thost\thosting\t{area}\t1\t0\n"
+                    + "".join("\t".join(fields) + "\n" for fields in lines))
+
+        radio_state = switches.parse(row(radio, 12, "media=Current Song.wav"), "hosting", area)
+        alarm_state = switches.parse(row(alarm, 12), "hosting", area)
+        lamp_state = switches.parse(row(lamp, 14, "intact"), "hosting", area)
+        context = "@".join((session, epoch, save, pawn))
+        absence = f"{alarm}|0|absent|13"
+        command = (nonce, switches.RESIDENT_PROJECT, area, context, "-", absence)
+        reply = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t14\t{pawn}\taccepted\t\n"
+                 f"{switches.ABSENT_TAG}\t{area}\t{alarm}\n")
+        game = {"map": area, "state": "connected", "pawns": {"local": {"name": pawn}}, "sequence": 14,
+                "save_scope": save, runtime.NATIVE_RESIDENT_GUEST_STATUS: True,
+                switches.KEY: {alarm: alarm_state, radio: radio_state, lamp: lamp_state}}
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                 bridge=SimpleNamespace(command=AsyncMock(
+                                     return_value=switches.parse_resident_reply(reply, command))))
+        receipt = {"map": area, "epoch": epoch, "switches": {radio: radio_state}}
+        alarm_receipt = {**receipt, "switches": {alarm: alarm_state}}
+        view = switches.GuestView()
+        gameplay = {}
+        view.accept(gameplay, receipt, area, epoch, radio)
+
+        bridge = runtime.Bridge(None, None)
+        with patch.object(switches, "_MAX_POWER_ROWS", 1):
+            host_game = bridge._parse_status(status((switches.RETIRED_TAG, area, alarm, "13"),
+                                                     row(lamp, 14, "intact")))
+            frame = switches.HostView().frame(host_game, epoch)
+            self.assertEqual(frame["switches"], {lamp: lamp_state})
+            self.assertEqual(frame["retired"], {alarm: 13})
+            gameplay[switches.KEY] = frame
+            view.reconcile(gameplay, area, epoch)
+            self.assertEqual(view.receipts, {radio: radio_state})
+            self.assertEqual(gameplay[switches.KEY]["switches"], {lamp: lamp_state, radio: radio_state})
+            self.assertIsNone(view.accept(gameplay, alarm_receipt, area, epoch, alarm))
+            self.assertIs(view.accept({switches.KEY: frame}, receipt, area, epoch, radio), receipt)
+            projected = await view.project_resident(client, gameplay[switches.KEY])
+
+        self.assertEqual(projected[switches.KEY], {lamp: lamp_state, radio: radio_state})
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+
     async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
         frame = {"map": "/CommunityMaps/Shelter", "switches": {}}

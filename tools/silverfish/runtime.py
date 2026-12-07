@@ -2784,6 +2784,8 @@ class Bridge:
                     if fields[2] in entries:
                         raise ValueError("Duplicate retained stock power device")
                     entries[fields[2]] = row
+                elif fields[0] == native_stock_switch.RETIRED_TAG:
+                    native_stock_switch.read_retired(data, fields)
                 elif fields[0] == native_stock_switch.CENSUS_TAG:
                     if (len(fields) != 3 or fields[1] != data.get("map") or data.get("state") != "hosting"
                             or native_stock_switch.CENSUS in data):

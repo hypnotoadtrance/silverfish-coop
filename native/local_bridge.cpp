@@ -2562,7 +2562,12 @@ namespace
     };
     thread_local std::vector<ResidentPower> resident_power;
     thread_local std::deque<ResidentPower> resident_retained_power;
-    thread_local std::uint64_t resident_power_census{};
+    struct RetiredPower
+    {
+        std::string actor;
+        std::uint64_t version;
+    };
+    thread_local std::deque<RetiredPower> resident_retired_power;
 
     struct ResidentCrateRoll
     {
@@ -2599,7 +2604,7 @@ namespace
         resident_doors = {};
         resident_power.clear();
         resident_retained_power.clear();
-        resident_power_census = 0;
+        resident_retired_power.clear();
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
         silverfish::native_anomaly_fields::clear_ordinary_acid();
@@ -2797,6 +2802,12 @@ namespace
             row->version = std::max(row->version, retained->version);
             resident_retained_power.erase(retained);
         }
+        const auto retired = std::ranges::find(resident_retired_power, actor, &RetiredPower::actor);
+        if (retired != resident_retired_power.end())
+        {
+            row->version = std::max(row->version, retired->version);
+            resident_retired_power.erase(retired);
+        }
         if (row->state != state)
         {
             row->state = state;
@@ -2862,13 +2873,19 @@ namespace
                 if (state) return publish_resident_host_power(actor, *state, sequence) != nullptr;
                 const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
                 if (row == resident_power.end()) return true;
-                resident_power_census = std::max({resident_power_census, sequence, row->version});
                 const auto path = actor.substr(actor.find(' ') + 1);
                 if (retain_device && row->state && row->state->lamp < power::LampCondition::broken &&
                     path.substr(0, path.find('.')) != area)
                 {
                     if (resident_retained_power.size() >= resident_power_limit) resident_retained_power.pop_front();
                     resident_retained_power.push_back(std::move(*row));
+                }
+                else if (row->state && row->state->lamp < power::LampCondition::broken)
+                {
+                    // Unloading a retained device or aging it out of the roster
+                    // does not revoke its last confirmed state.
+                    if (resident_retired_power.size() >= resident_power_limit) resident_retired_power.pop_front();
+                    resident_retired_power.push_back({row->actor, std::max(sequence, row->version)});
                 }
                 resident_power.erase(row);
                 return true;
@@ -2878,9 +2895,13 @@ namespace
                     return row->state->powered;
                 return {};
             });
-            if (resident_power_census)
-                frame.append("native-stock-switch-census\t").append(area).append("\t")
-                    .append(std::to_string(resident_power_census)).push_back('\n');
+            for (const auto& row : resident_retired_power)
+            {
+                frame.append("native-stock-switch-retired\t").append(area).push_back('\t');
+                append_status_field(frame, row.actor);
+                frame.push_back('\t');
+                frame.append(std::to_string(row.version)).push_back('\n');
+            }
         }
         for (const auto& row : resident_power)
             if (row.state) append_power_state(frame, area, row.actor, *row.state, row.version);
