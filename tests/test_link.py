@@ -273,6 +273,9 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             for direction in ("sent", "received"):
                 self.assertGreaterEqual(counts[f"{direction}_datagram_packets"], 2)
                 self.assertGreater(counts[f"{direction}_datagram_bytes"], 96)
+                self.assertEqual(sum(counts.get(f"{packing}_{direction}_packets", 0)
+                                     for packing in ("single_datagram", "bundled_datagrams")),
+                                 counts[f"{direction}_datagram_packets"])
                 self.assertGreater(counts[f"{direction}_stream_packets"], 0)
                 self.assertEqual(counts[f"{direction}_unreal_compact_frames"], 2)
                 self.assertEqual(counts[f"{direction}_unreal_compact_frame_bytes"], 98)
@@ -308,6 +311,21 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 "sent_control_only_packets": 1, "sent_control_only_bytes": 44,
                 "sent_mixed_packets": 1, "sent_mixed_bytes": 56,
             })
+            single = [{"frame_type": "ack"}, {"frame_type": "datagram", "length": 27}]
+            bundled = [{"frame_type": "datagram", "length": 31}, {"frame_type": "datagram", "length": 56}]
+            for event, direction in (("packet_sent", "sent"), ("packet_received", "received")):
+                for frames, length in ((single, 61), (bundled, 119)):
+                    trace.log_event(category="transport", event=event,
+                                    data={"frames": frames, "raw": {"length": length}})
+                trace.finish_receive()
+                counts = packet_mix()
+                self.assertEqual(counts[f"{direction}_datagram_bytes"], 180)
+                self.assertEqual(counts[f"single_datagram_{direction}_packets"], 1)
+                self.assertEqual(counts[f"single_datagram_{direction}_packet_bytes"], 61)
+                self.assertEqual(counts[f"single_datagram_{direction}_payload_bytes"], 27)
+                self.assertEqual(counts[f"bundled_datagrams_{direction}_packets"], 1)
+                self.assertEqual(counts[f"bundled_datagrams_{direction}_packet_bytes"], 119)
+                self.assertEqual(counts[f"bundled_datagrams_{direction}_payload_bytes"], 87)
             stream = SimpleNamespace(sender=SimpleNamespace(is_finished=False))
             trace.track_send(4, True, {4: stream})
             for offset, size in ((0, 11), (8, 10)):

@@ -443,6 +443,16 @@ class _PacketMixTrace(QuicLoggerTrace):
         counts = self.capture.counts
         for key, amount in ((f"{direction}_{kind}_packets", 1), (f"{direction}_{kind}_bytes", length)):
             counts[key] = counts.get(key, 0) + amount
+        if kind == "datagram":
+            payloads = [frame.get("length") for frame in frames if frame.get("frame_type") == "datagram"]
+            # Isolate packets without reliable stream data so their remaining
+            # wire bytes can be compared with the enclosed DATAGRAM payloads.
+            if all(type(size) is int and size > 0 for size in payloads):
+                packing = "single_datagram" if len(payloads) == 1 else "bundled_datagrams"
+                prefix = f"{packing}_{direction}"
+                for suffix, amount in (("packets", 1), ("packet_bytes", length), ("payload_bytes", sum(payloads))):
+                    key = f"{prefix}_{suffix}"
+                    counts[key] = counts.get(key, 0) + amount
         if "stream" in kinds:
             for frame in frames:
                 if frame.get("frame_type") == "stream":
