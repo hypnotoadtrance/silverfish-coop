@@ -1303,6 +1303,56 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "item_unavailable"):
             await native_loot.perform(host, native, "host", "claim", f"{item['guid']}@{OTHER_CRATE}", old_claim["id"])
 
+    async def test_streamed_crate_rechecks_replenishment_on_ready_in_the_same_visit(self):
+        crate = (f"LootCrate_Small_BP_C /Game/Mods/Loot/Small_Crate.Small_Crate_C "
+                 f"{CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate")
+        self.assertTrue(native_loot.resident_placed_crate(crate))
+        roll = self.roll(CROSSROADS, crate, OPERATION)
+        host = self.host(CROSSROADS, {crate: roll})
+        host.zone_epoch, host.resident_native_host = "3" * 32, True
+        host.last_game["save_scope"] = "4" * 32
+        observer = native_loot.ResidentCrateReplenishment()
+        host.resident_crate_replenishment = observer
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            {native_loot.REPLENISHMENT_RESULTS: {crate: "retained"}},
+            {native_loot.REPLENISHMENT_RESULTS: {crate: "retained"}},
+            {native_loot.REPLENISHMENT_RESULTS: {crate: "unavailable"}},
+            {native_loot.REPLENISHMENT_RESULTS: {crate: "replenished"}},
+        ]))
+        stock = "native_loot_crates"
+        clock = Mock(return_value=100.)
+        with patch.object(native_loot, "time", SimpleNamespace(monotonic=clock)):
+            host.last_game[stock] = {crate: {"state": "exhausted"}}
+            await observer.sync(host, bridge)
+            host.last_game[stock] = {}
+            clock.return_value += 1
+            await observer.sync(host, bridge)
+            self.assertEqual(bridge.command.await_count, 1)
+            self.assertIn(crate, native_loot.published_for_host(host, CROSSROADS))
+
+            host.last_game[stock] = {crate: {"state": "ready"}}
+            await observer.sync(host, bridge)
+            await observer.require_resolved(host, bridge, crate)
+            await observer.sync(host, bridge)
+            self.assertEqual(bridge.command.await_count, 2)
+
+            host.last_game[stock] = {}
+            await observer.sync(host, bridge)
+            host.last_game[stock] = {crate: {"state": "ready"}}
+            with self.assertRaisesRegex(party.RuleError, native_loot.REPLENISHMENT_PENDING):
+                await observer.require_resolved(host, bridge, crate)
+            self.assertEqual(bridge.command.await_count, 3)
+            self.assertIn(crate, native_loot.published_for_host(host, CROSSROADS))
+            self.assertNotIn(native_loot.RETIRED, host.party)
+
+            clock.return_value += .25
+            await observer.sync(host, bridge)
+            await observer.sync(host, bridge)
+        self.assertEqual(bridge.command.await_count, 4)
+        self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: crate})
+        self.assertNotIn(crate, native_loot.published_for_host(host, CROSSROADS))
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_late_resident_replenishment_reply_cannot_retire_another_visit(self):
         old = self.roll(CROSSROADS, OTHER_CRATE, "2" * 32)
         host = self.host(CROSSROADS, {OTHER_CRATE: old})

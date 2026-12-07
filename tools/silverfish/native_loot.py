@@ -402,42 +402,79 @@ def parse_replenishment_reply(raw, request):
 
 
 class ResidentCrateReplenishment:
-    """Probe only existing rolls when the host enters a new stock map visit."""
+    """Verify saved rolls on entry and when a streamed crate becomes ready."""
 
     def __init__(self):
         self.scope = None
         self.remaining = {}
         self.unavailable = {}
         self.retry_at = 0.
+        self.checked_ready = {}
 
-    def pending(self, host):
+    def _observe_scope(self, host):
         game = host.last_game
         scope = _replenishment_scope(host)
         if (not all(scope) or game.get("state") != "hosting" or not host.resident_native_host
                 or host.stopping or host.transitioning):
-            return {}
-        ledger = host.party.get(STATE_KEY, {})
+            return None
         if scope != self.scope:
             self.scope = scope
+            ledger = host.party.get(STATE_KEY, {})
             self.remaining = {name: roll["id"] for name, roll in rolls_in_area(ledger, scope[0]).items()
                               if resident_placed_crate(name)}
             self.unavailable.clear()
+            self.checked_ready.clear()
             self.retry_at = 0.
+        return scope
+
+    def pending(self, host):
+        if self._observe_scope(host) is None:
+            return {}
+        ledger = host.party.get(STATE_KEY, {})
         return {name: roll_id for name, roll_id in self.remaining.items() if ledger.get(name, {}).get("id") == roll_id}
 
+    def _ready_streamed(self, host, crate=None):
+        ledger = host.party.get(STATE_KEY, {})
+        if not ledger:
+            return {}
+        stock = host.last_game.get("native_loot_crates", {})
+        names = stock if crate is None else (crate,)
+        return {name: roll["id"] for name in names
+                if "|" in name and stock.get(name, {}).get("state") == "ready"
+                and (roll := ledger.get(name)) and roll.get("map") == self.scope[0]
+                and resident_placed_crate(name) and crate_area(name) == self.scope[0]}
+
+    def _requires_check(self, host, crate):
+        if self._observe_scope(host) is None:
+            return False
+        roll_id = host.party.get(STATE_KEY, {}).get(crate, {}).get("id")
+        if roll_id is None:
+            return False
+        if self.remaining.get(crate) == roll_id:
+            return True
+        ready = self._ready_streamed(host, crate)
+        return crate in ready and self.checked_ready.get(crate) != ready[crate]
+
     async def require_resolved(self, host, bridge, crate):
-        if crate in self.pending(host):
+        if self._requires_check(host, crate):
             await self.sync(host, bridge, crate=crate)
-            if crate in self.pending(host):
+            if self._requires_check(host, crate):
                 raise party.RuleError(REPLENISHMENT_PENDING)
 
     async def sync(self, host, bridge, *, crate=None):
-        pending = self.pending(host)
-        if not pending or host.native_checkpoint_unsafe or host.party.get("wipe"):
+        scope = self._observe_scope(host)
+        if scope is None or host.native_checkpoint_unsafe or host.party.get("wipe"):
             return
-        scope = self.scope
         background = crate is None
         stock = host.last_game.get("native_loot_crates", {})
+        ready = self._ready_streamed(host, crate)
+        # A recheck within an existing visit keeps the old roll available to
+        # peers until the host confirms replenishment on the live occurrence.
+        for name in tuple(self.checked_ready if background else (crate,)):
+            if name not in ready:
+                self.checked_ready.pop(name, None)
+        pending = self.pending(host)
+        pending.update((name, roll_id) for name, roll_id in ready.items() if self.checked_ready.get(name) != roll_id)
         if background:
             now = time.monotonic()
             if now < self.retry_at:
@@ -469,6 +506,8 @@ class ResidentCrateReplenishment:
         await _retire_replenished(host, bridge, expired, scope=scope, resident=True)
         if self.scope == scope and _replenishment_scope(host) == scope:
             now = time.monotonic()
+            stock_now = host.last_game.get("native_loot_crates", {})
+            ledger_now = host.party.get(STATE_KEY, {})
             for name, result in results.items():
                 if result == "unavailable":
                     state = stock.get(name, {}).get("state")
@@ -478,6 +517,10 @@ class ResidentCrateReplenishment:
                 else:
                     self.remaining.pop(name, None)
                     self.unavailable.pop(name, None)
+                    if (result == "retained" and ready.get(name) == pending[name]
+                            and stock_now.get(name, {}).get("state") == "ready"
+                            and ledger_now.get(name, {}).get("id") == pending[name]):
+                        self.checked_ready[name] = pending[name]
             self.retry_at = 0.
 
 
