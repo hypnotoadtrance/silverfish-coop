@@ -1982,7 +1982,8 @@ namespace
     }
 
     bool resident_contact_component(const Context& context, Unreal::UObject* target, const AimVector& impact,
-        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player, bool stock_npc)
+        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player, bool stock_npc,
+        bool shared_npc)
     {
         ContactHitResult copy{target, hit, arguments};
         const std::array ignored{context.pawn, object(context.pawn, STR("EquipedItem"))};
@@ -1995,10 +1996,14 @@ namespace
         };
         if (test(impact, 12.0) || test(impact, 60.0)) return true;
         const auto center = actor_aim_vector(target, STR("/Script/Engine.Actor:K2_GetActorLocation"));
-        if (!center || squared_length(difference(*center, impact)) > 350.0 * 350.0) return false;
-        // The target may have moved between contact and receipt. Preserve the
-        // reported vertical offset relative to the stock character's center.
-        const auto shifted = ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0));
+        if (!center) return false;
+        const bool nearby = squared_length(difference(*center, impact)) <= 350.0 * 350.0;
+        if (!nearby && !shared_npc) return false;
+        // A shared NPC reference identifies the same live actor after it moves.
+        // Use the host's present pose if the guest impact is already far away.
+        const auto shifted = nearby
+            ? ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0))
+            : *center;
         if (test(shifted, 120.0) || test(*center, 120.0)) return true;
         if (!player && !stock_npc) return false;
 
@@ -2014,7 +2019,7 @@ namespace
                 component = root;
         }
         return component && silverfish::native_guest_melee::build_stock_contact_hit(
-            target, component, impact, direction, hit, hit->ContainerPtrToValuePtr<void>(arguments));
+            target, component, nearby ? impact : *center, direction, hit, hit->ContainerPtrToValuePtr<void>(arguments));
     }
 
     void enrich_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
@@ -2184,7 +2189,7 @@ namespace
                     call.hit, call.hit->ContainerPtrToValuePtr<void>(data))) return "native_weapon_contact_component";
         }
         else if (!resident_contact_component(context, target, impact, direction, call.hit, data,
-            player, !player && !environment_damage))
+            player, !player && !environment_damage, identity.starts_with("npc:")))
         {
             if (guest_defeat && settle_reported_npc_defeat(target, context.pawn, health, before)) return "defeated";
             return "native_weapon_contact_component";
