@@ -15,7 +15,7 @@ from . import native_session_exit, native_title_entry, runtime
 from .campaign import CampaignReadBusyError
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
-from .join_admission import HOST_MAP_REFUSALS, JoinRefused
+from .join_admission import JoinRefused
 from .steam_transport import SteamLobbyChanged
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
@@ -616,10 +616,10 @@ class TitleSession:
                 try:
                     await self._wait_for_solo_return(original_title[0])
                 except TimeoutError:
-                    if not (cleanup_proven and self._native_forms is not None
-                            and (reason in native_session_exit.RECOVERY_REASONS or admission_reason in HOST_MAP_REFUSALS)):
+                    if not cleanup_proven or self._native_forms is None:
                         raise
-                    # Cleanup has finished. Keep the offer closed while the stock title catches up.
+                    # The worker has released the role. Stock travel can take longer
+                    # to return, including after a normal exit or admission refusal.
                     self._publish("waiting_title", attempt=attempt, progress="returning")
                     await self._wait_for_solo_return(original_title[0], wait_until_exit=True)
             except (OSError, RuntimeError, ValueError):
