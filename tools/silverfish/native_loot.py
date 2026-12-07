@@ -1261,6 +1261,20 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             crate, = matches
     if crate_area(crate) != area:
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
+    if action == "claim":
+        fingerprint = [CLAIM, guid, crate]
+        if origin is not None:
+            fingerprint.extend((origin, visit))
+        if resident:
+            replay_key = epoch, character, operation_id
+            replays = getattr(host, "resident_loot_claim_replays", None)
+            # Replenishment discards the old world item and its escrow. A
+            # confirmed transfer still owes that guest its original reply.
+            if replays and (completed := replays.get(replay_key)):
+                request, reply = completed
+                if request != fingerprint:
+                    raise party.RuleError("operation_id_conflict")
+                return reply
     if resident and (observer := getattr(host, "resident_crate_replenishment", None)) is not None:
         if observer.requires_check(host, crate):
             raise party.RuleError(REPLENISHMENT_PENDING)
@@ -1312,16 +1326,12 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     arguments = ()
     memory_escrow = False
     if action == "claim":
-        fingerprint = ["native-loot-claim", guid, crate]
-        if origin is not None:
-            fingerprint.extend((origin, visit))
-            if origin in retired:
-                raise party.RuleError("native_loot_origin_changed")
+        if origin in retired:
+            raise party.RuleError("native_loot_origin_changed")
         if receipt:
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
-            typed = getattr(host, "resident_loot_claim_replays", {}).get((epoch, character, operation_id)) if resident else None
-            return {**receipt["result"], native_inventory_grant.PICKUP: typed} if typed else receipt["result"]
+            return receipt["result"]
         if origin is not None:
             if (runtime_ended(host, crate, saved)
                     or saved and (saved["id"], saved.get("opener")) != (origin, character)):
@@ -1561,15 +1571,13 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             native_pickup_audio.committed(host, pawn, operation_id, claimed["class_path"], credit=credit)
             if credit is None:
                 row = snapshot if resident or deferred and proof["status"] in ("claimed", "merged") else {}
-                reply = native_inventory_grant.with_pickup_row(host, row, result, character, area, inventory_guid)
-                if resident and character != "host":
-                    replays = getattr(host, "resident_loot_claim_replays", None)
-                    if replays is None:
-                        replays = host.resident_loot_claim_replays = {}
-                    replays[epoch, character, operation_id] = reply[native_inventory_grant.PICKUP]
-                    if len(replays) > party.RECENT_ACTIONS * 4:
-                        del replays[next(iter(replays))]
-                return reply
+                result = native_inventory_grant.with_pickup_row(host, row, result, character, area, inventory_guid)
+            if resident:
+                if replays is None:
+                    replays = host.resident_loot_claim_replays = {}
+                replays[replay_key] = fingerprint, result
+                if len(replays) > party.RECENT_ACTIONS * 4:
+                    del replays[next(iter(replays))]
             return result
         if action == "seed":
             if not proof["lucky_looter"]:

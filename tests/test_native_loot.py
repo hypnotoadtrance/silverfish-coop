@@ -1031,6 +1031,46 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         host.queue_guest_save.assert_not_called()
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_guest_pickup_replays_its_typed_receipt_through_timed_crate_replenishment(self):
+        area, crate, guest, pawn = CROSSROADS, OTHER_CRATE, "guest", "exact guest pawn"
+        item = dict(ITEM, transform=dict(position=[3, 4, 5], rotation=[0, 0, 0], scale=[1, 1, 1]))
+        slot, origin, epoch = "SFCoop_" + "2" * 32, "3" * 32, "4" * 32
+        roll = {"id": origin, "map": area, "crate": crate, "opener": guest, "items": [item],
+                "escrow": {"slot": slot, "map": area, "pending": True}}
+        host = self.host(area, {crate: roll})
+        party.add_player(host.party, guest)
+        host.zone_epoch, host.queue_guest_save = epoch, Mock()
+        host.native_recipients = lambda: {guest: {"pawn": pawn, "connected": True}}
+        host.last_game.update(native_guest_save_retention=True, save_scope="5" * 32)
+        proof = {"action": "claim", "map": area, "pawn": pawn, "crate": crate, "escrow_slot": slot,
+                 "ok": True, "invoked": True, "retained": True, "status": "claimed"}
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+            {"state": "hosting", "map": area, native_loot.CLAIM_REPLY_BYTES: 200, "native_loot": proof,
+             "native_pickup_inventory_row": {"guid": item["guid"], "text": "(Amount=1)"}},
+            {"ack": {"message": "stock loot escrows released"}},
+        ]))
+        target = f"{item['guid']}@{crate}@{origin}@{epoch}"
+        args = host, bridge, guest, "claim", target
+        options = dict(defer_save=True, resident=True)
+        result = await native_loot.perform(*args, OPERATION, **options)
+        self.assertEqual(result["native_pickup_inventory_row"]["owner"], guest)
+        host.resident_crate_replenishment = SimpleNamespace(requires_check=Mock(return_value=True))
+        self.assertEqual(await native_loot.perform(*args, OPERATION, **options), result)
+        await native_loot._retire_replenished(host, bridge, {crate: roll}, scope=native_loot._replenishment_scope(host),
+                                             resident=True)
+        host.resident_crate_replenishment.requires_check.return_value = False
+        self.assertEqual(await native_loot.perform(*args, OPERATION, **options), result)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_loot.perform(*args[:-1], f"{item['guid']}@{crate}@-@{epoch}", OPERATION, **options)
+        with self.assertRaisesRegex(party.RuleError, "native_loot_origin_changed"):
+            await native_loot.perform(*args, "6" * 32, **options)
+        host.zone_epoch = "7" * 32
+        with self.assertRaisesRegex(party.RuleError, "native_loot_claim_visit_unavailable"):
+            await native_loot.perform(*args, OPERATION, **options)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(host.queue_guest_save.call_count, 1)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_resident_host_pickup_settles_the_observed_shared_roll_regardless_of_opener(self):
         area, scope, epoch = CROSSROADS, "1" * 32, "2" * 32
         pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
