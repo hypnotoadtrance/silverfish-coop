@@ -2827,11 +2827,16 @@ namespace silverfish::shared_loot
         std::optional<double> vehicle_roll, std::string_view occurrence)
     {
         auto* crate = find_resident_crate(world, name, vehicle_roll.has_value());
-        if (crate && !read_bool(crate, STR("Looted"), true) && crate_replenish_mode(crate) == 1 &&
+        if (!crate) return false;
+        if (!read_bool(crate, STR("Looted"), true) && crate_replenish_mode(crate) == 1 &&
             !streamed_crate_activation_key(world, static_cast<Unreal::AActor*>(crate)).empty() &&
             occurrence != crate_occurrence(Unreal::FWeakObjectPtr{crate})) return false;
-        return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) == VehicleProjection::applied :
-            exhaust_resident_crate(world, crate, pawn, true).empty());
+        if (vehicle_roll) return project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) == VehicleProjection::applied;
+        if (!exhaust_resident_crate(world, crate, pawn, true).empty()) return false;
+        // A confirmed opening also settles the lock on a freshly loaded guest copy.
+        // Reuse the observer path so this does not replay PickLock or its save effects.
+        native_loot_crate_input::project_opened_crate_unlock(world, crate);
+        return true;
     }
 
     namespace
