@@ -189,6 +189,10 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
 
 
 async def guest_timed_streamed_crate(shared, fixture, client, identity):
+    save_scope = client.last_game.get("save_scope")
+    assert save_scope and client.resident_world_loot_metadata(client.stock_interaction_scope())
+    identity = {**identity, "scope": save_scope}
+
     async def reload_before_host(label, allowed):
         on_host_away = await wait_message(shared, f"b-timed-crate-host-away-{label}.json", identity, timeout=40)
         assert on_host_away["roll"] == original
