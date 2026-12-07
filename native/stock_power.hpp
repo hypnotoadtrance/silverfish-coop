@@ -55,7 +55,7 @@ namespace silverfish::native_stock_power
     // marks an independent power device that left view because its owning level unloaded.
     void observe_host(const Seat& seat,
         const std::function<bool(std::string_view, const std::optional<State>&, bool retain_device)>& publish,
-        const std::function<std::optional<bool>(std::string_view)>& deferred_power);
+        const std::function<std::optional<State>(std::string_view)>& retained_power);
     void record_destroyed_lamp(RC::Unreal::AActor* actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     bool media_filename(std::string_view filename);

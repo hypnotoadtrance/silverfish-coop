@@ -760,6 +760,21 @@ namespace
             (device.profile->kind != Kind::television || flag(device.actor, STR("Working")));
     }
 
+    struct MediaPlayback
+    {
+        std::string actor, filename;
+        U::FWeakObjectPtr source, level;
+        Clock::time_point check_at;
+        std::uint64_t version{};
+        unsigned reopen_attempts{};
+        std::uint64_t media_origin_ms{};
+        std::optional<std::uint64_t> position_ms;
+        Clock::time_point position_received{};
+        bool seek_pending{};
+        unsigned seek_attempts{};
+        Clock::time_point seek_retry_at{};
+    };
+
     struct Enrollment
     {
         U::FWeakObjectPtr actor, level;
@@ -769,6 +784,7 @@ namespace
         Clock::time_point media_sample_at{};
         bool retain_power{};
         bool break_confirmed{}, restore_break{};
+        std::optional<MediaPlayback> restoring_media;
     };
 
     struct HostView
@@ -802,27 +818,13 @@ namespace
         door::Outcome destination;
         double deadline{};
     };
-    struct GuestMedia
-    {
-        std::string actor, filename;
-        U::FWeakObjectPtr source, level;
-        Clock::time_point check_at;
-        std::uint64_t version{};
-        unsigned reopen_attempts{};
-        std::uint64_t media_origin_ms{};
-        std::optional<std::uint64_t> position_ms;
-        Clock::time_point position_received{};
-        bool seek_pending{};
-        unsigned seek_attempts{};
-        Clock::time_point seek_retry_at{};
-    };
     struct GuestView
     {
         U::FWeakObjectPtr world, pawn, save;
         std::vector<GuestMirror> entries;
         std::vector<GuestAlarm> alarms;
         std::vector<GarageAudio> garages;
-        std::vector<GuestMedia> media;
+        std::vector<MediaPlayback> media;
         Clock::time_point media_check_at;
     };
     thread_local GuestView guest;
@@ -1004,7 +1006,7 @@ namespace
     {
         adopt_guest(seat);
         auto& entries = guest.media;
-        const auto previous = std::ranges::find(entries, actor, &GuestMedia::actor);
+        const auto previous = std::ranges::find(entries, actor, &MediaPlayback::actor);
         const auto directory = media_directory(device);
         if (!expected.powered || !media_matches_directory(expected.media, directory))
         {
@@ -1026,14 +1028,14 @@ namespace
         }
         // The stock TV fires its channel change after a brief static effect.
         const auto delay = device.profile->kind == Kind::television ? 750 : 0;
-        GuestMedia update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(),
+        MediaPlayback update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(),
             Clock::now() + std::chrono::milliseconds{delay}, version, 0,
             expected.media_origin_ms, position_ms, Clock::now(), position_ms.has_value()};
         if (previous != entries.end()) *previous = std::move(update);
         else if (entries.size() < max_actors) entries.push_back(std::move(update));
     }
 
-    void align_media(U::UObject* player, GuestMedia& entry, Clock::time_point now)
+    void align_media(U::UObject* player, MediaPlayback& entry, Clock::time_point now)
     {
         if (!entry.seek_pending || !entry.position_ms ||
             reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsReady")) != true) return;
@@ -1076,12 +1078,67 @@ namespace
         (void)seek_media(player, target);
     }
 
+    bool poll_media(MediaPlayback& entry, std::string_view directory, Clock::time_point now)
+    {
+        if (entry.check_at > now) return false;
+        entry.check_at = now + std::chrono::seconds{1};
+        auto* player = media_player(entry.source.Get(), directory);
+        if (!player) return false;
+        if (playing_file(player, directory) == entry.filename)
+        {
+            entry.reopen_attempts = 0;
+            align_media(player, entry, now);
+            return !entry.seek_pending;
+        }
+        if (open_media_file(player, directory, entry.filename))
+        {
+            entry.seek_pending = entry.position_ms.has_value();
+            entry.seek_attempts = 0;
+            entry.seek_retry_at = {};
+        }
+        // A transient file or player failure must not consume the observation.
+        entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
+        entry.reopen_attempts = std::min(entry.reopen_attempts + 1, 3u);
+        return false;
+    }
+
+    bool resume_host_media(const Power::Seat& seat, const Device& device, Enrollment& entry,
+        const Power::State& expected, Clock::time_point now)
+    {
+        const auto directory = media_directory(device);
+        if (!expected.powered || !media_matches_directory(expected.media, directory)) return true;
+        if (directory == television_directory && std::ranges::any_of(host.entries, [&](const auto& other) {
+            // A different television can already be using the shared stock player.
+            return &other != &entry && other.profile->kind == Kind::television && other.published &&
+                other.published->powered && !other.published->media.empty() && other.published->media != expected.media &&
+                visible_level(other.level.Get(), seat.world) && flag(other.actor.Get(), STR("Power"));
+        })) return true;
+        if (!entry.restoring_media || entry.restoring_media->filename != expected.media ||
+            entry.restoring_media->media_origin_ms != expected.media_origin_ms)
+        {
+            std::optional<std::uint64_t> position;
+            const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            if (wall > 0 && expected.media_origin_ms && expected.media_origin_ms <= static_cast<std::uint64_t>(wall))
+            {
+                const auto elapsed = static_cast<std::uint64_t>(wall) - expected.media_origin_ms;
+                if (elapsed <= Power::max_media_position_ms) position = elapsed;
+            }
+            const auto delay = directory == television_directory ? 750 : 0;
+            entry.restoring_media = MediaPlayback{entry.name, expected.media, device.actor, device.actor->GetLevel(),
+                now + std::chrono::milliseconds{delay}, 0, 0, expected.media_origin_ms, position, now, position.has_value()};
+        }
+        auto& playback = *entry.restoring_media;
+        // Let stock playback take over if an exact local file cannot be reopened.
+        return now >= playback.position_received + std::chrono::seconds{10} || poll_media(playback, directory, now);
+    }
+
     void maintain_media(const Power::Seat& seat)
     {
         const auto now = Clock::now();
         if (guest.media_check_at > now) return;
         guest.media_check_at = now + std::chrono::milliseconds{250};
-        const auto active = [&](const GuestMedia& entry) {
+        const auto active = [&](const MediaPlayback& entry) {
             const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
             auto* actor = entry.source.Get();
             return live(actor) && visible_level(entry.level.Get(), seat.world) &&
@@ -1092,30 +1149,17 @@ namespace
         for (auto& entry : guest.media)
         {
             if (entry.check_at > now) continue;
-            entry.check_at = now + std::chrono::seconds{1};
             const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
             if (directory == television_directory && std::ranges::any_of(guest.media, [&](const auto& newer) {
                 // Qualified stock TVs use one shared player, including while it initializes.
                 return !newer.filename.ends_with(".wav") && (newer.version > entry.version ||
                     (newer.version == entry.version && newer.actor < entry.actor));
-            })) continue;
-            auto* player = media_player(entry.source.Get(), directory);
-            if (!player) continue;
-            if (playing_file(player, directory) == entry.filename)
+            }))
             {
-                entry.reopen_attempts = 0;
-                align_media(player, entry, now);
+                entry.check_at = now + std::chrono::seconds{1};
                 continue;
             }
-            if (open_media_file(player, directory, entry.filename))
-            {
-                entry.seek_pending = entry.position_ms.has_value();
-                entry.seek_attempts = 0;
-                entry.seek_retry_at = {};
-            }
-            // A transient file or player failure must not consume the observation.
-            entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
-            entry.reopen_attempts = std::min(entry.reopen_attempts + 1, 3u);
+            (void)poll_media(entry, directory, now);
         }
     }
 
@@ -1508,7 +1552,7 @@ namespace silverfish::native_stock_power
 
     void observe_host(const Seat& seat,
         const std::function<bool(std::string_view, const std::optional<State>&, bool retain_device)>& publish,
-        const std::function<std::optional<bool>(std::string_view)>& deferred_power)
+        const std::function<std::optional<State>(std::string_view)>& retained_power)
     {
         if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return;
         const auto now = Clock::now();
@@ -1545,7 +1589,11 @@ namespace silverfish::native_stock_power
             auto* actor = entry.actor.Get();
             std::optional<State> current;
             const bool visible = visible_level(level, seat.world);
-            if (!visible && entry.break_confirmed) entry.restore_break = true;
+            if (!visible)
+            {
+                if (entry.break_confirmed) entry.restore_break = true;
+                entry.restoring_media.reset();
+            }
             if (visible)
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
@@ -1560,19 +1608,22 @@ namespace silverfish::native_stock_power
                     auto settled = observed_state(*device);
                     entry.break_confirmed = device->profile->breakable_lamp() && settled.lamp == Lamp::broken;
                     entry.retain_power = can_retain_power(*device);
-                    if (entry.retain_power && settled.lamp < Lamp::broken)
+                    const auto retained = entry.retain_power && settled.lamp < Lamp::broken
+                        ? retained_power(entry.name) : std::nullopt;
+                    if (retained && (!entry.restoring_media || settled.powered == retained->powered))
                     {
-                        if (const auto power = deferred_power(entry.name))
-                        {
-                            // The guest already played the interaction while this room was unloaded.
-                            if (!set_power(*device, *power, true, false) || !live(actor)) continue;
-                            settled = observed_state(*device);
-                        }
+                        // Publish the settled device after the retained state has reached the stock actor.
+                        const U::FWeakObjectPtr occurrence{actor};
+                        if (!set_power(*device, retained->powered, true, false) || occurrence.Get() != actor ||
+                            !resume_host_media(seat, *device, entry, *retained, now) || occurrence.Get() != actor) continue;
+                        settled = observed_state(*device);
                     }
+                    entry.restoring_media.reset();
                     if (!settled.media.empty())
                     {
                         const bool same = entry.published && entry.published->media == settled.media;
-                        const auto previous = same ? entry.published->media_origin_ms : 0;
+                        const auto previous = same ? entry.published->media_origin_ms :
+                            retained && retained->media == settled.media ? retained->media_origin_ms : 0;
                         if (!same || now >= entry.media_sample_at)
                         {
                             entry.media_sample_at = now + std::chrono::seconds{2};

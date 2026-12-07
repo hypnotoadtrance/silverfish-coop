@@ -2558,7 +2558,6 @@ namespace
         std::uint64_t version{}, pending{};
         BridgeClock::time_point expires;
         std::optional<RC::Unreal::FWeakObjectPtr> streamed_occurrence;
-        bool restore_on_load{};
     };
     thread_local std::vector<ResidentPower> resident_power;
     thread_local std::deque<ResidentPower> resident_retained_power;
@@ -2889,11 +2888,9 @@ namespace
                 }
                 resident_power.erase(row);
                 return true;
-            }, [](std::string_view actor) -> std::optional<bool> {
+            }, [](std::string_view actor) -> std::optional<power::State> {
                 const auto row = std::ranges::find(resident_retained_power, actor, &ResidentPower::actor);
-                if (row != resident_retained_power.end() && row->restore_on_load)
-                    return row->state->powered;
-                return {};
+                return row != resident_retained_power.end() ? row->state : std::nullopt;
             });
             for (const auto& row : resident_retired_power)
             {
@@ -8273,7 +8270,6 @@ namespace
                         row.state->media_origin_ms = 0;
                         row.version = std::max(version, row.version + 1);
                     }
-                    row.restore_on_load = true;
                     resident_retained_power.erase(retained);
                     append_power_state(rows, area, name, *row.state, row.version);
                     resident_retained_power.push_back(std::move(row));
