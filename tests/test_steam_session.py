@@ -337,6 +337,70 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                          (OBSERVATORY, 3, 200, hitch))
         self.assertEqual(slow["link_activity"]["snapshot_received_bytes"], 135)
 
+    def test_network_report_keeps_slowest_wire_replies_with_the_matching_traffic(self):
+        with patch.object(steam_network_report, "MAX_TIMELINE_INTERVALS", 1):
+            report = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        queued_small = "queued_unreal_payload_1_to_63_packets"
+        queued_large = "queued_unreal_payload_over_1024_packets"
+        decoded_large = "decoded_unreal_payload_over_1024_packets"
+        report.sample(10, frame, (0, 0, 0, 0, 2), {}, packet_mix={})
+        with interaction_timing.capture() as capture:
+            capture.guest_wire_request(False, 130, 76, 1024, 0, 240_000_000, True)
+            capture.guest_wire_request(False, 130, 36, 1024, 0, 120_000_000, False)
+            report.sample(11, frame, (2, 200, 4, 400, 2), {}, packet_mix={queued_small: 4},
+                          frame_timing={"frames": 1, "longest": {"interval_us": 57_000}},
+                          interaction_window=capture.take_interaction_window())
+
+            capture.guest_wire_request(False, 130, 1_500, 1024, 0, 460_000_000, True)
+            capture.guest_wire_request(False, 130, 0, 1024, 0, 1_000_000_000, None)
+            report.sample(12, frame, (5, 700, 6, 1_900, 2), {},
+                          packet_mix={queued_small: 4, queued_large: 2, decoded_large: 1},
+                          interaction_window=capture.take_interaction_window())
+            report.sample(13, frame, (5, 700, 6, 1_900, 2), {},
+                          packet_mix={queued_small: 4, queued_large: 2, decoded_large: 1})
+
+        result = report.result("guest", VERSION)
+        self.assertEqual(result["sample_timeline"]["omitted_intervals"], 2)
+        slowest = result["overall"]["slowest_guest_wire_intervals"]
+        self.assertEqual(set(slowest), {"small_interaction", "large_reply"})
+        small, large = (slowest[key] for key in ("small_interaction", "large_reply"))
+        self.assertEqual(small["guest_wire_peaks"]["small_interaction"],
+                         {"rtt_us": 240_000, "request_bytes": 130, "reply_bytes": 76, "accepted": True})
+        self.assertEqual(small["received_bytes"], 400)
+        self.assertEqual(small["frame_timing"]["longest"]["interval_us"], 57_000)
+        self.assertEqual(small["quic_packet_mix"], {queued_small: 4})
+        self.assertEqual(large["guest_wire_peaks"]["large_reply"],
+                         {"rtt_us": 460_000, "request_bytes": 130, "reply_bytes": 1_500, "accepted": True})
+        self.assertEqual(large["received_bytes"], 1_500)
+        self.assertEqual(large["quic_packet_mix"], {queued_large: 2, decoded_large: 1})
+        self.assertEqual(large["started_unix_ms"] - small["started_unix_ms"], 1_000)
+        group, = result["by_map_and_lobby_size"]
+        self.assertEqual(group["slowest_guest_wire_intervals"], slowest)
+
+    def test_network_timeline_counts_large_unreal_packets_and_preserves_unavailable_samples(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY}}
+        queued_small = "queued_unreal_payload_1_to_63_packets"
+        queued_large = "queued_unreal_payload_over_1024_packets"
+        decoded_small = "decoded_unreal_payload_1_to_63_packets"
+        decoded_large = "decoded_unreal_payload_over_1024_packets"
+        steam = (0, 0, 0, 0, 2)
+        report.sample(20, frame, steam, {}, packet_mix={})
+        counts = {queued_small: 10, queued_large: 2, decoded_small: 7, decoded_large: 1}
+        report.sample(21, frame, steam, {}, packet_mix=counts)
+        report.sample(22, frame, steam, {}, packet_mix=counts)
+        report.sample(23, frame, steam, {}, packet_mix=None)
+        report.sample(24, frame, steam, {}, packet_mix=counts)
+
+        timeline = report.result("host", VERSION)["sample_timeline"]
+        fields = ("queued_unreal_packets", "queued_unreal_packets_over_1024",
+                  "decoded_unreal_packets", "decoded_unreal_packets_over_1024")
+        rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        self.assertEqual([tuple(row[field] for field in fields) for row in rows],
+                         [(12, 2, 8, 1), (0, 0, 0, 0), (None, None, None, None), (None, None, None, None)])
+
     def test_frame_histogram_merges_windows_before_computing_percentiles(self):
         report = steam_network_report._Report()
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
@@ -658,6 +722,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host_timing["host_settlement"]["pickup"]["accepted"], 1)
         self.assertEqual(guest_timing["guest_round_trip"]["pickup"]["accepted"], 1)
         self.assertGreaterEqual(guest_timing["guest_wire_round_trip"]["small_interaction"]["accepted"], 1)
+        peak = guest_report["overall"]["slowest_guest_wire_intervals"]["small_interaction"]
+        self.assertEqual(peak["guest_wire_peaks"]["small_interaction"]["rtt_us"],
+                         guest_timing["guest_wire_round_trip"]["small_interaction"]["max_us"])
+        self.assertNotIn("slowest_guest_wire_intervals", host_report["overall"])
         self.assertNotIn("guest_round_trip", host_timing)
         self.assertNotIn("guest_wire_round_trip", host_timing)
         self.assertNotIn("host_settlement", guest_timing)

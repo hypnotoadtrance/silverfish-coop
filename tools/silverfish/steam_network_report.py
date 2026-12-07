@@ -9,7 +9,7 @@ import time
 
 from . import interaction_timing, windows_adapters
 from .control import resident_status
-from .link import measure_quic_packet_mix
+from .link import UNREAL_SIZE_COUNTERS, measure_quic_packet_mix
 from .local_bridge import FRAME_INTERVAL_UPPER_US, SteamFrameTiming
 from .native_map_preflight import valid_campaign_package
 from .runtime import SHIPPING, content_root, write_json
@@ -30,6 +30,8 @@ TIMELINE_COLUMNS = (
     "relay_queue_wait_over_20ms_frames", "quic_timer_late_over_20ms",
     *(f"snapshot_started_{trigger}" for trigger in _SNAPSHOT_TRIGGERS),
     *interaction_timing.INTERACTION_WINDOW_FIELDS,
+    *(field for stage in UNREAL_SIZE_COUNTERS
+      for field in (f"{stage}_unreal_packets", f"{stage}_unreal_packets_over_1024")),
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -127,9 +129,10 @@ class _Traffic:
     gameplay_heartbeat: dict[str, int] = field(default_factory=dict)
     slowest_gameplay_heartbeat_interval: dict | None = None
     snapshot_triggers: dict[str, int] = field(default_factory=dict)
+    slowest_guest_wire_intervals: dict[str, dict] = field(default_factory=dict)
 
     def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix,
-            frame_timing, adapter_activity, heartbeat_window, snapshot_window):
+            frame_timing, adapter_activity, heartbeat_window, snapshot_window, wire_window):
         self.seconds += seconds
         self.samples += 1
         sent, send_bytes, received, receive_bytes = counters if counters is not None else UNAVAILABLE_MESSAGE_COUNTS
@@ -159,7 +162,12 @@ class _Traffic:
         adapter_peak = (seconds >= SAMPLE_SECONDS and adapter_receive_bps is not None
                         and (self.peak_adapter_receive_bps is None
                              or adapter_receive_bps > self.peak_adapter_receive_bps))
-        if send_peak or receive_peak or sdk_receive_peak or frame_peak or adapter_peak or heartbeat_peak:
+        wire_peaks = []
+        for size, event in wire_window.items():
+            prior = self.slowest_guest_wire_intervals.get(size)
+            if prior is None or event["rtt_us"] > prior["guest_wire_peaks"][size]["rtt_us"]:
+                wire_peaks.append(size)
+        if send_peak or receive_peak or sdk_receive_peak or frame_peak or adapter_peak or heartbeat_peak or wire_peaks:
             interval = {"seconds": round(seconds, 3), "started_unix_ms": window_ms[0], "ended_unix_ms": window_ms[1],
                         "map": group[0], "lobby_members": group[1],
                         "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
@@ -174,6 +182,10 @@ class _Traffic:
                 interval["gameplay_heartbeat"] = heartbeat_window
             if snapshot_window:
                 interval["snapshot_triggers"] = snapshot_window
+            if wire_window:
+                interval["guest_wire_peaks"] = wire_window
+            for size in wire_peaks:
+                self.slowest_guest_wire_intervals[size] = interval
             if send_peak:
                 self.peak_send_bps = send_bps
                 self.peak_send_interval = interval
@@ -232,6 +244,8 @@ class _Traffic:
             del totals["peak_adapter_receive_interval"]
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
+        if not self.slowest_guest_wire_intervals:
+            del totals["slowest_guest_wire_intervals"]
         if not self.gameplay_heartbeat:
             del totals["gameplay_heartbeat"]
             del totals["slowest_gameplay_heartbeat_interval"]
@@ -323,8 +337,9 @@ class _Report:
                     self.steam_gap_seconds += now - steam_time
         steam_activity = {key: after - before for key, before in (last_pressure or {}).items()
                           if (after := (pressure or {}).get(key, before)) > before}
+        mix_available = last_mix is not None and packet_mix is not None
         mix_activity = ({key: after - last_mix.get(key, 0) for key, after in packet_mix.items()
-                         if after > last_mix.get(key, 0)} if last_mix is not None and packet_mix is not None else {})
+                         if after > last_mix.get(key, 0)} if mix_available else {})
         peer_activity = {}
         if last_peers is not None:
             for peer, totals in (peers or {}).items():
@@ -364,6 +379,12 @@ class _Report:
         # Peers can align the same second even when it was only a peak on one PC.
         _, sent_bytes, _, received_bytes = delta if delta is not None else UNAVAILABLE_MESSAGE_COUNTS
         longest = (frame_timing or {}).get("longest", {})
+        packet_sizes = []
+        for keys in UNREAL_SIZE_COUNTERS.values():
+            if mix_available:
+                packet_sizes.extend((sum(mix_activity.get(key, 0) for key in keys), mix_activity.get(keys[-1], 0)))
+            else:
+                packet_sizes.extend((None, None))
         self.timeline.append((
             *window_ms, *group, sent_bytes, received_bytes, sdk_received, adapters.get("busiest_receive_bytes"),
             activity.get("quic_payload_bytes_sent"), activity.get("quic_payload_bytes_received"),
@@ -375,11 +396,14 @@ class _Report:
             *((snapshot_window or {}).get(trigger, 0) if snapshot_window is not None else None
               for trigger in _SNAPSHOT_TRIGGERS),
             *((interaction_window or {}).get(field) for field in interaction_timing.INTERACTION_WINDOW_FIELDS),
+            *packet_sizes,
         ))
+        wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
-                               peer_activity, mix_activity, frame_timing, adapters, heartbeat_window, snapshot_window)
+                               peer_activity, mix_activity, frame_timing, adapters, heartbeat_window, snapshot_window,
+                               wire_window)
         self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
-                       frame_timing, adapters, heartbeat_window, snapshot_window)
+                       frame_timing, adapters, heartbeat_window, snapshot_window, wire_window)
 
     def result(self, role, version):
         report = {

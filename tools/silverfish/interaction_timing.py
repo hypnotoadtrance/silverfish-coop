@@ -131,9 +131,15 @@ class _Capture:
         row = self.guest_wire.get(size)
         if row is None:
             row = self.guest_wire[size] = _WireDurations()
-        row.durations.add(started, ended, accepted)
+        elapsed = row.durations.add(started, ended, accepted)
         row.request_bytes += request_bytes
         row.reply_bytes += reply_bytes
+        if elapsed is not None:
+            peaks = self.interaction_window.setdefault("guest_wire_peaks", {})
+            prior = peaks.get(size)
+            if prior is None or elapsed > prior["rtt_us"]:
+                peaks[size] = {"rtt_us": elapsed, "request_bytes": request_bytes,
+                               "reply_bytes": reply_bytes, "accepted": accepted}
 
     def host_busy(self, category):
         self.busy[category] = self.busy.get(category, 0) + 1

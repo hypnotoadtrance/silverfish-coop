@@ -380,7 +380,7 @@ _UNREAL_SIZE_RANGES = tuple(
     f"{lower + 1}_to_{upper}"
     for lower, upper in zip((0, *_UNREAL_SIZE_BOUNDS[:-1]), _UNREAL_SIZE_BOUNDS, strict=True)
 ) + (f"over_{_UNREAL_SIZE_BOUNDS[-1]}",)
-_UNREAL_SIZE_COUNTERS = {
+UNREAL_SIZE_COUNTERS = {
     stage: tuple(f"{stage}_unreal_payload_{size_range}_packets" for size_range in _UNREAL_SIZE_RANGES)
     for stage in ("queued", "decoded")
 }
@@ -473,7 +473,7 @@ class _PacketMixTrace(QuicLoggerTrace):
 
     def count_unreal_packet_size(self, stage: str, size: int) -> None:
         if self.capture.active:
-            key = _UNREAL_SIZE_COUNTERS[stage][bisect_left(_UNREAL_SIZE_BOUNDS, size)]
+            key = UNREAL_SIZE_COUNTERS[stage][bisect_left(_UNREAL_SIZE_BOUNDS, size)]
             counts = self.capture.counts
             counts[key] = counts.get(key, 0) + 1
 
