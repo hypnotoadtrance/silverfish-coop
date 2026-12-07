@@ -4,7 +4,7 @@ Use the same ZIP on both PCs. These builds are for coordinated testing and bug r
 
 ## Latest test build
 
-[Download Silverfish-Coop-RC-1015057.zip](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.220638.0-rc.g1015057/Silverfish-Coop-RC-1015057.zip) · [2026-12-07 Release Candidate rc-1015057](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.220638.0-rc.g1015057)
+[Download Silverfish-Coop-RC-9b54417.zip](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.222042.0-rc.g9b54417/Silverfish-Coop-RC-9b54417.zip) · [2026-12-07 Release Candidate rc-9b54417](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.222042.0-rc.g9b54417)
 
 ## Download history
 
@@ -12,9 +12,9 @@ Candidates are listed by publication time, newest first. When older candidates a
 
 | Published (UTC) | Release notes | ZIP |
 | --- | --- | --- |
+| 2026-12-07 22:21:01 | [2026-12-07 Release Candidate rc-9b54417](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.222042.0-rc.g9b54417) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.222042.0-rc.g9b54417/Silverfish-Coop-RC-9b54417.zip) |
 | 2026-12-07 22:06:57 | [2026-12-07 Release Candidate rc-1015057](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.220638.0-rc.g1015057) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.220638.0-rc.g1015057/Silverfish-Coop-RC-1015057.zip) |
 | 2026-12-07 21:57:49 | [2026-12-07 Release Candidate rc-bc8a547](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.215730.0-rc.gbc8a547) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.215730.0-rc.gbc8a547/Silverfish-Coop-RC-bc8a547.zip) |
-| 2026-12-07 21:41:52 | [2026-12-07 Release Candidate rc-2511cc1](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.214133.0-rc.g2511cc1) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.214133.0-rc.g2511cc1/Silverfish-Coop-RC-2511cc1.zip) |
 | 2026-12-07 06:16:59 | [2026-12-06 Release Candidate rc-992539c](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261207.61641.0-rc.g992539c) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261207.61641.0-rc.g992539c/Silverfish-Coop-RC-992539c.zip) |
 | 2026-12-06 06:56:42 | [2026-12-05 Release Candidate rc-1b64c2a](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261206.65624.0-rc.g1b64c2a) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261206.65624.0-rc.g1b64c2a/Silverfish-Coop-RC-1b64c2a.zip) |
 | 2026-12-05 06:43:27 | [December 4 Release Candidate rc-917c792](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261205.64309.0-rc.g917c792) | [Download](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261205.64309.0-rc.g917c792/Silverfish-Coop-RC-917c792.zip) |
