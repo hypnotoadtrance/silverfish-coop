@@ -336,17 +336,16 @@ class SteamTransport:
             raise SteamTransportError("Choose a Steam lobby access mode.")
         lobby = await self._lobby_call(None, access=access)
         self.lobby = lobby
+        generation = self._generation
         try:
-            self._owner = self.api.local_id
-            if (self.api.lobby_owner(lobby) != self._owner
-                    or not self.api.set_lobby_data(lobby, _BUILD_KEY, f"{self.version}:{self._build}")
+            members = await self._wait_for_host_membership(lobby, generation)
+            owner = self.api.local_id
+            if (not self.api.set_lobby_data(lobby, _BUILD_KEY, f"{self.version}:{self._build}")
                     or not self.api.set_lobby_data(lobby, _METADATA_KEY,
-                                                   f"{_METADATA_VERSION}:{self._owner}:{fingerprint}")):
+                                                   f"{_METADATA_VERSION}:{owner}:{fingerprint}")):
                 raise SteamTransportError("Steam could not publish the co-op lobby.")
+            self._owner, self._members = owner, members
             self._host = (str(endpoint), port)
-            self._refresh_roster()
-            if self.lobby != lobby or self.api.local_id not in self._members:
-                raise SteamTransportError("Steam could not confirm the co-op lobby.")
             if access == "public":
                 host_name = self._display_name(self.api.persona_name())
                 if (not self.api.set_lobby_data(lobby, _HOST_NAME, host_name)
@@ -355,8 +354,29 @@ class SteamTransport:
             self._join_presence = access != "invite" and self.api.set_join_presence(lobby)
             return lobby
         except BaseException:
-            self.leave()
+            if generation == self._generation:
+                self.leave()
             raise
+
+    async def _wait_for_host_membership(self, lobby: int, generation: int) -> set[int]:
+        local = self.api.local_id
+        deadline = time.monotonic() + _LOBBY_TIMEOUT
+        while generation == self._generation and self.lobby == lobby:
+            owner = self.api.lobby_owner(lobby)
+            if owner and owner != local:
+                raise SteamLobbyChanged("The new Steam lobby has a different owner.")
+            if owner == local:
+                members = set(self.api.lobby_members(lobby))
+                if (local in members and len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
+                        and self.api.lobby_owner(lobby) == local):
+                    return members
+
+            # The create result can arrive before Steam populates the member list.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SteamLobbyUnavailable("Steam has not confirmed the new lobby membership yet.")
+            await asyncio.sleep(min(_ROSTER_INTERVAL, remaining))
+        raise SteamLobbyChanged("The Steam lobby closed before hosting was ready.")
 
     @staticmethod
     def _display_name(value: str) -> str:

@@ -606,6 +606,90 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(host.show_invites())
         self.assertEqual(api.left, [])
 
+    async def test_public_host_waits_for_membership_after_the_create_callback(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        guest = await self.start(platform.client(GUEST))
+        owner_read, roster_read = asyncio.Event(), asyncio.Event()
+        snapshot = {"owner": 0, "members": set()}
+
+        def owner(lobby):
+            self.assertEqual(lobby, LOBBY)
+            owner_read.set()
+            return snapshot["owner"]
+
+        def members(lobby):
+            self.assertEqual(lobby, LOBBY)
+            roster_read.set()
+            return snapshot["members"].copy()
+
+        with (patch.object(api, "lobby_owner", side_effect=owner),
+              patch.object(api, "lobby_members", side_effect=members),
+              patch.object(relay, "_ROSTER_INTERVAL", .01),
+              patch.object(relay, "_LOBBY_TIMEOUT", .5)):
+            task = asyncio.create_task(host.host(9123, fingerprint=FINGERPRINT, access="public"))
+            try:
+                await asyncio.wait_for(owner_read.wait(), .5)
+                if task.done():
+                    await task
+                self.assertEqual(platform.metadata, {})
+                self.assertIsNone(api.presence)
+                self.assertEqual(api.left, [])
+
+                snapshot["owner"] = HOST
+                await asyncio.wait_for(roster_read.wait(), .5)
+                if task.done():
+                    await task
+                self.assertEqual(platform.metadata, {})
+                self.assertEqual(api.left, [])
+
+                snapshot["members"].add(HOST)
+                self.assertEqual(await asyncio.wait_for(task, .5), LOBBY)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        listing, = await guest.public_lobbies()
+        route = await guest.join(listing.lobby, public_listing=listing)
+        self.assertEqual((route.peer_id, route.fingerprint), (HOST, FINGERPRINT))
+        self.assertEqual(api.presence, LOBBY)
+        self.assertTrue(host.show_invites())
+        self.assertEqual(api.left, [])
+
+    async def test_host_refuses_confirmed_different_owner_before_advertising(self):
+        platform = Platform()
+        platform.owner = GUEST
+        api = platform.client(HOST)
+        host = await self.start(api)
+
+        with self.assertRaisesRegex(SteamTransportError, "owner"):
+            await host.host(9123, fingerprint=FINGERPRINT, access="public")
+
+        self.assertIsNone(host.lobby)
+        self.assertEqual(platform.metadata, {})
+        self.assertIsNone(api.presence)
+        self.assertEqual(api.left, [LOBBY])
+
+    async def test_unconfirmed_host_membership_times_out_and_can_host_again(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        with (patch.object(api, "lobby_members", return_value=set()),
+              patch.object(relay, "_ROSTER_INTERVAL", .01),
+              patch.object(relay, "_LOBBY_TIMEOUT", .2)):
+            with self.assertRaisesRegex(SteamLobbyUnavailable, "confirmed the new lobby membership"):
+                await host.host(9123, fingerprint=FINGERPRINT, access="public")
+
+        self.assertIsNone(host.lobby)
+        self.assertEqual(api.left, [LOBBY])
+        self.assertEqual(platform.metadata, {})
+        self.assertIsNone(api.presence)
+        self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="invite"), LOBBY)
+        self.assertTrue(host.show_invites())
+        self.assertIsNone(api.presence)
+
     async def test_late_create_without_waiter_releases_only_the_abandoned_lobby(self):
         platform = Platform()
         api = platform.client(HOST)
