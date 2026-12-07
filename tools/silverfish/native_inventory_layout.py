@@ -32,6 +32,7 @@ _STASH_TEXT = re.compile(r"(?:[0-9A-F]{2}){1,7000}")
 _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"
 _RESIDENT_GUEST = "native_resident_guest_status"
 _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
+_PERSONAL_RETRY_DELAY = .75
 _DIALOGUE_TEMPLATE_ATTEMPTS = 3
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
@@ -170,6 +171,7 @@ class PersonalInput:
     action: ClassVar[str]
     result_key: ClassVar[str]
     body_key: ClassVar[str]
+    first_retry_delay: ClassVar[float] = _PERSONAL_RETRY_DELAY
     affects_health: ClassVar[bool] = False
     affects_quest_journal: ClassVar[bool] = False
     journal_note: ClassVar[bool] = False
@@ -403,13 +405,15 @@ class GuestPersonalActions:
             self.task = None
             if self._bypass is not None:
                 if retry:
-                    self._bypass_retry_at = time.monotonic() + .75
+                    delay = _PERSONAL_RETRY_DELAY if self._bypass_retry_at else self._bypass.first_retry_delay
+                    self._bypass_retry_at = time.monotonic() + delay
                 else:
                     self.pending.remove(self._bypass)
                     self._bypass = None
                     self._bypass_retry_at = 0.0
             elif retry:
-                self.next_retry = time.monotonic() + .75
+                delay = _PERSONAL_RETRY_DELAY if self.next_retry else self.pending[0].first_retry_delay
+                self.next_retry = time.monotonic() + delay
             else:
                 self.pending.popleft()
                 self.next_retry = 0.0

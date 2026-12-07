@@ -39,6 +39,67 @@ def recovery(command):
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_impact_retry_is_prompt_then_backs_off_without_reordering(self):
+        save = OWNER.replace("-", "")
+        scope = SESSION, EPOCH, save, AREA, PAWN
+        namespace = UUID(OWNER)
+        shot = combat.ShotInput(scope, 1, SHOT)
+        contact = combat.ContactInput(scope, 2, CONTACT)
+        melee = combat.MeleeContactInput(scope, 3, MELEE_CONTACT)
+        for impact, effect, refusal in (
+            (contact, "damaged", "native_weapon_contact_owner_unavailable"),
+            (melee, "hit", "native_melee_contact_owner_unavailable"),
+        ):
+            with self.subTest(action=impact.action):
+                later_shot = combat.ShotInput(scope, 4, f"{GUID}|7|6")
+                records = iter(([shot, impact, later_shot],))
+                sent = []
+
+                async def deliver(action, operation, target):
+                    report = next(r for r in (shot, impact, later_shot) if r.operation(namespace) == operation)
+                    self.assertEqual((action, target), (report.action, report.target))
+                    sent.append(operation)
+                    if report is impact and sent.count(operation) <= 2:
+                        raise combat.party.RuleError(refusal)
+                    return {report.result_key: {
+                        "session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER,
+                        "sequence": report.sequence, "operation_id": operation, report.body_key: report.body,
+                        "status": "applied", "effect": effect if report is impact else "-",
+                    }}
+
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": save},
+                    stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, PAWN),
+                    invite={"character_id": OWNER}, control=Mock(), gameplay_action=deliver,
+                    bridge=SimpleNamespace(local_bridge=object(), input_namespace=namespace,
+                                           resident_personal_inputs=lambda **_: next(records, []), wake_guest_update=Mock()),
+                )
+                relay = layout.GuestPersonalActions()
+                self.addAsyncCleanup(relay.close)
+                clock = Mock(return_value=10.)
+                with patch.object(layout, "time", SimpleNamespace(monotonic=clock)):
+                    await relay.poll(client, True)
+                    self.assertFalse(await relay.task)
+                    await relay.poll(client, True)
+                    self.assertTrue(await relay.task)
+                    await relay.poll(client, True)
+                    self.assertIsNone(relay.task)
+                    clock.return_value = 10.2
+                    await relay.poll(client, True)
+                    self.assertIsNotNone(relay.task, "A newly available combat owner should be retried promptly")
+                    self.assertTrue(await relay.task)
+                    await relay.poll(client, True)
+                    clock.return_value = 10.8
+                    await relay.poll(client, True)
+                    self.assertIsNone(relay.task, "A persistent refusal should use the normal backoff")
+                    clock.return_value = 11.
+                    await relay.poll(client, True)
+                    self.assertFalse(await relay.task)
+                    await relay.poll(client, True)
+                    self.assertFalse(await relay.task)
+                    self.assertFalse(await relay.poll(client, True))
+                self.assertEqual(sent, [r.operation(namespace) for r in (shot, impact, impact, impact, later_shot)])
+
     async def test_guest_retries_combat_after_an_incomplete_owner_observation(self):
         save = OWNER.replace("-", "")
         scope = SESSION, EPOCH, save, AREA, PAWN

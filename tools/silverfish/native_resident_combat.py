@@ -30,6 +30,8 @@ _BODY_LIMITS = {MELEE: MAX_MELEE_BODY, RELOAD: MAX_RELOAD_BODY}
 _RELOAD_COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
 _MAX_RECEIPTS = 64
 _RECOVERY_WAIT = .125
+# Let a short owner or receipt gap clear before retrying the same impact.
+_FIRST_IMPACT_RETRY = .15
 _REPLY_UNAVAILABLE = "native_weapon_shot_reply_unavailable"
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
@@ -55,6 +57,7 @@ class ContactInput(native_inventory_layout.PersonalInput):
     action = CONTACT
     result_key = "native_resident_weapon_contact"
     body_key = "contact"
+    first_retry_delay = _FIRST_IMPACT_RETRY
 
     def verifies(self, proof, character, operation):
         return super().verifies(proof, character, operation) and _contact_effect(self.body, proof.get("effect"))
@@ -112,6 +115,7 @@ class MeleeContactInput(native_inventory_layout.PersonalInput):
     action = MELEE
     result_key = "native_resident_melee_contact"
     body_key = "contact"
+    first_retry_delay = _FIRST_IMPACT_RETRY
 
     def verifies(self, proof, character, operation):
         return super().verifies(proof, character, operation) and proof.get("effect") in ("hit", "defeated")
