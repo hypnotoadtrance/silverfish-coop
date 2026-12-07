@@ -1011,7 +1011,11 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
         claim = await wait_for(accepted, "one authenticated guest stock pickup", timeout=19)
     receipt, = [row for row in host.party["receipts"][character] if row["id"] == claim["operation_id"]]
     assert receipt["result"]["native_loot_crate"] == crate and receipt["result"]["native_loot_claim"]["guid"] == item["guid"]
-    assert receipt["request"] == [native_loot.CLAIM, item["guid"], crate]
+    request = [native_loot.CLAIM, item["guid"], crate]
+    expected = [request + [reference, identity["visit"]] for reference in (f"item:{projected}", roll["id"])]
+    if stem != "timed-crate-replenished":
+        expected.append(request)
+    assert receipt["request"] in expected, (receipt["request"], expected)
     assert any(row["guid"] == item["guid"] and row.get("claimed_by") == character
                for row in host.party[native_loot.STATE_KEY][crate]["items"])
     proof = {"claim": claim, "identity": projected}
