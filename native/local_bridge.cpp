@@ -6257,7 +6257,7 @@ namespace
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
         const auto adopt_rows = adopting ? resident_adopt_rows(fields) : 0;
-        const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
+        const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size >= 5 && size <= 7
             : replenishment ? size >= 7 && size <= 14
             : recovering_adoption ? size == 6
             : adopting ? size >= adopt_rows && size <= adopt_rows + 21 && (size - adopt_rows) % 3 == 0
@@ -6297,8 +6297,10 @@ namespace
             if (tail.starts_with("ack\t")) tail.remove_prefix(tail.find('\n') + 1);
             const auto requested = split_fixed_fields<4>(fields[3], '@');
             const auto crate = fields[4];
-            const auto vehicle_roll = size == 6 ? title_number<double>(fields[5]) : std::nullopt;
-            const auto observation = active && area == fields[2] && requested && (size == 5 || vehicle_roll)
+            const auto vehicle_roll = size > 5 && fields[5] != "-" ? title_number<double>(fields[5]) : std::nullopt;
+            const auto occurrence = size == 7 ? fields[6] : std::string_view{};
+            const auto observation = active && area == fields[2] && requested &&
+                (size == 5 || vehicle_roll || (size == 7 && fields[5] == "-"))
                 ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
             const auto* connection = observation && observation->phase == session::Phase::connected && observation->connection
                 ? &*observation->connection : nullptr;
@@ -6306,7 +6308,7 @@ namespace
             const bool applied = visit && !connection->pawns.empty() &&
                 *requested == std::array{visit->session, visit->visit, visit->scope, std::string_view{connection->pawns.front().name}} &&
                 tail.starts_with("session\tclient\tconnected\t" + area + "\t") &&
-                loot::project_resident_crate(world, connection->pawns.front().actor, crate, vehicle_roll);
+                loot::project_resident_crate(world, connection->pawns.front().actor, crate, vehicle_roll, occurrence);
             observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock crate projected"}
                 : save::TitleResult{false, false, "native_loot_crate_input_scope_unavailable"});
             append_loot_columns(output, {"schema", "1"});
@@ -6340,7 +6342,10 @@ namespace
                     for (const auto crate : fields.subspan(6))
                     {
                         using State = loot::CrateReplenishment;
-                        const auto state = loot::resident_crate_replenishment(world, stock, crate);
+                        const auto state = crate.starts_with("project:")
+                            ? (loot::retained_streamed_crate_roll(world, stock, crate.substr(8))
+                                ? State::retained : State::unavailable)
+                            : loot::resident_crate_replenishment(world, stock, crate);
                         const auto status = state == State::replenished ? "replenished" :
                             state == State::retained ? "retained" : "unavailable";
                         append_loot_columns(output, {"stock-crate", crate, status});

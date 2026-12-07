@@ -1,5 +1,6 @@
 """Project host-committed stock loot into nearby peers' worlds."""
 
+import asyncio
 import math
 import re
 import time
@@ -187,28 +188,45 @@ def _crate_items(rolls, area, observed):
 
 class ResidentCrateProjection:
     def __init__(self):
+        self.permission_request = None
         self.reset()
 
     def reset(self, scope=None):
+        if self.permission_request is not None:
+            self.permission_request[1].cancel()
+            self.permission_request = None
         self.scope = scope
         self.cursor = ""
         self.projected = {}
         self.retry = {}
+        self.permission = None
 
-    async def sync(self, bridge, game, rolls, scope, *, local_crates=()):
+    async def sync(self, bridge, game, rolls, scope, *, local_crates=(), check_permission=None):
         if scope != self.scope:
             self.reset(scope)
         area = game["map"]
         pawn = game["pawns"]["local"]["name"]
         states = game.get("native_loot_crates", {})
         now = time.monotonic()
+        if self.permission_request is not None and self.permission_request[1].done():
+            (crate, roll_id, occurrence), request = self.permission_request
+            self.permission_request = None
+            if not request.cancelled() and request.result():
+                self.permission = crate, roll_id, occurrence
+            else:
+                angle = rolls.get(crate, {}).get("lid_roll") if native_loot.resident_vehicle(crate, area) else None
+                generation = roll_id, angle, occurrence
+                previous = self.retry.get(crate)
+                delay = min(previous[1] * 2, 8.) if previous and previous[2] == generation else .5
+                self.retry[crate] = now + delay, delay, generation
 
         def needs_projection(crate):
-            state = states.get(crate, {}).get("state")
+            readback = states.get(crate, {})
+            state, occurrence = readback.get("state"), readback.get("occurrence")
             runtime = native_loot.runtime_crate(crate)
             vehicle = not runtime and native_loot.resident_vehicle(crate, area)
             roll = rolls[crate]
-            generation = roll.get("id"), roll.get("lid_roll") if vehicle else None
+            generation = roll.get("id"), roll.get("lid_roll") if vehicle else None, occurrence
             if runtime and state != "ready":
                 self.retry.pop(crate, None)
                 return False
@@ -216,6 +234,9 @@ class ResidentCrateProjection:
                 del self.retry[crate]
             if now < self.retry.get(crate, (0.,))[0]:
                 return False
+            if occurrence and (crate, generation[0], occurrence) != self.permission:
+                if check_permission is None or self.permission_request is not None or crate in local_crates:
+                    return False
             if runtime:
                 return True
             if vehicle:
@@ -239,8 +260,17 @@ class ResidentCrateProjection:
         if lid and not native_loot.valid_lid_angle(lid, angle):
             self.cursor = crate
             return game
-        generation = rolls[crate].get("id"), angle
-        presentation = (str(angle),) if lid else ()
+        occurrence = states.get(crate, {}).get("occurrence")
+        generation = rolls[crate].get("id"), angle, occurrence
+        permission = crate, generation[0], occurrence
+        if occurrence and permission != self.permission:
+            self.permission_request = permission, asyncio.create_task(check_permission(crate, generation[0]))
+            self.cursor = crate
+            return game
+        if occurrence:
+            presentation = str(angle) if lid else "-", occurrence
+        else:
+            presentation = (str(angle),) if lid else ()
         try:
             reply = await bridge.command("native-resident-crate-project", area, scope, crate, *presentation,
                                          timeout=1, update_status=False, skip_if_busy=True)
@@ -260,7 +290,9 @@ class ResidentCrateProjection:
         if lid and reply.get(native_loot.VEHICLE_LOCKS, {}).get(crate) is not False:
             raise RuntimeError("The stock trunk lock did not match its exhausted projection")
         if lid or crate in native_loot.CRATES:
-            self.projected[crate] = generation
+            self.projected[crate] = generation[0], angle, None
+        if occurrence:
+            self.permission = None
         self.retry.pop(crate, None)
         self.cursor = crate
         return reply
@@ -573,7 +605,7 @@ class Projection:
     async def sync(self, bridge, game, rolls, generation, zone, *, active, enemy_frame=None, enemy_rolls=None,
                    player_drops=None, stock_enemy_drops=None, mushroom_frame=None, enemy_motion=None, carried=None,
                    quest_package=None, preview_visit=None, timing=None, resident=None,
-                   resident_drop_motion=None, resident_drop_actors=None, local_crates=()):
+                   resident_drop_motion=None, resident_drop_actors=None, local_crates=(), check_crate_permission=None):
         phase = game.get("state")
         if phase not in {"hosting", "connected"} or not isinstance(zone, str):
             self.previous = None
@@ -609,8 +641,13 @@ class Projection:
                     local_placements = {crate for crate in local_opened if "|" not in crate}
                     game = await self._resident_crates.sync(
                         bridge, game, rolls, resident,
-                        local_crates=set(local_crates) | local_placements | local_previews.keys())
+                        local_crates=set(local_crates) | local_placements | local_previews.keys(),
+                        check_permission=check_crate_permission)
                 local_crates = set(local_crates) | local_previews.keys()
+                readbacks = game.get("native_loot_crates", {})
+                if any(readbacks.get(crate, {}).get("occurrence") for crate in rolls):
+                    rolls = {crate: roll for crate, roll in rolls.items() if crate in local_crates
+                             or not readbacks.get(crate, {}).get("occurrence")}
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self._resident_readbacks = None

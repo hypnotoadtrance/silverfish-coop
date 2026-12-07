@@ -24,7 +24,7 @@
         struct ObservedPlacement
         {
             Unreal::FWeakObjectPtr actor, level;
-            bool streamed{};
+            bool streamed{}, timed{};
             const authored_loot::Profile* vehicle{};
             RuntimeClock::time_point retry_at{};
         };
@@ -283,8 +283,9 @@
             observed.erase(absent);
         }
         auto* level = actor->GetLevel();
+        const bool streamed = level != object_field(world, STR("PersistentLevel"));
         observed.insert_or_assign(std::move(key), ObservedPlacement{actor, level,
-            level != object_field(world, STR("PersistentLevel")), is_resident_vehicle(profile) ? &profile : nullptr});
+            streamed, streamed && crate_replenish_mode(actor) == 1, is_resident_vehicle(profile) ? &profile : nullptr});
     }
 
     static const authored_loot::Profile* resident_runtime_profile(Unreal::UObject* actor)
@@ -460,10 +461,12 @@
                 const bool locked = read_bool(crate, STR("Locked"), true);
                 frame.append(locked ? "1\t" : "0\t");
                 if (const auto roll = exhausted && !locked ? observed_vehicle_lid(crate, *entry.vehicle) : std::nullopt)
-                    frame.append(std::format("{:.6f}\n", *roll));
-                else frame.append("-\n");
+                    frame.append(std::format("{:.6f}", *roll));
+                else frame.push_back('-');
             }
-            else frame.append("-\t-\n");
+            else frame.append("-\t-");
+            if (!host && !exhausted && entry.timed) frame.append("\t").append(crate_occurrence(entry.actor));
+            frame.push_back('\n');
         }
         for (const auto& name : registry.ended)
             frame.append("native-runtime-crate-ended\t").append(registry.area).append("\t").append(name).push_back('\n');

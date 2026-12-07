@@ -1034,7 +1034,7 @@ def _store_crate_state(data: dict, area: str, crate: str, state: str, angle_text
 
 
 def _read_crate_state(data: dict, fields: list[str]) -> None:
-    _, raw_index, state, replenished, locked, angle = fields
+    _, raw_index, state, replenished, locked, angle, *occurrence = fields
     area = data.get("map")
     if raw_index.isascii() and raw_index.isdecimal():
         index = int(raw_index)
@@ -1046,7 +1046,10 @@ def _read_crate_state(data: dict, fields: list[str]) -> None:
     if (not area or data.get("state") not in ("hosting", "connected") or crate_area(crate) != area
             or state not in ("ready", "exhausted") or replenished not in {"0", "1"}
             or locked not in {"-", "0", "1"} or locked != "-" and not lockable_container(crate, area)
-            or crate in data.get("native_loot_crates", {})):
+            or crate in data.get("native_loot_crates", {})
+            or occurrence and (len(occurrence) != 1 or state != "ready" or "|" not in crate
+                               or data["state"] != "connected"
+                               or not re.fullmatch(r"[0-9]{1,10}\.[1-9][0-9]{0,9}", occurrence[0]))):
         raise ValueError("Invalid stock crate state")
     if replenished == "1":
         pawn = data["pawns"].get("local", {}).get("name")
@@ -1054,6 +1057,8 @@ def _read_crate_state(data: dict, fields: list[str]) -> None:
             raise ValueError("Invalid replenished stock crate")
         data.setdefault(native_loot.REPLENISHED, {})[crate] = {"map": area, "crate": crate, "pawn": pawn}
     _store_crate_state(data, area, crate, state, None if angle == "-" else angle)
+    if occurrence:
+        data["native_loot_crates"][crate]["occurrence"] = occurrence[0]
     if locked != "-":
         data.setdefault(native_loot.VEHICLE_LOCKS, {})[crate] = locked == "1"
 

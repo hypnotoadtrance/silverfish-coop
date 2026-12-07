@@ -1538,6 +1538,74 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
             for visit in ("old visit", "old visit", "new visit")
         ])
 
+    async def test_timed_projection_waits_for_the_exact_ready_occurrence_and_roll(self):
+        crate = (f"LootCrate_Small_BP_C /Game/Mods/Loot/Small_Crate.Small_Crate_C "
+                 f"{CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate")
+        game = {"map": CROSSROADS, "state": "connected", "pawns": {"local": {"name": PAWN}}}
+        rolls = {crate: self.roll(CROSSROADS, crate, OPERATION)}
+
+        def ready(token):
+            return {**game, "native_loot_crates": {crate: {"state": "ready", "occurrence": token}}}
+
+        bridge = SimpleNamespace(command=AsyncMock(return_value={**game, "native_loot_crates": {crate: {
+            "map": CROSSROADS, "crate": crate, "state": "exhausted",
+        }}}))
+        view = native_world_loot.ResidentCrateProjection()
+        check = AsyncMock(side_effect=[False, True, True])
+        clock = Mock(return_value=100.)
+        with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=clock)):
+            await view.sync(bridge, ready("14.123"), rolls, "visit", check_permission=check)
+            await view.permission_request[1]
+            await view.sync(bridge, ready("14.123"), rolls, "visit", check_permission=check)
+            bridge.command.assert_not_awaited()
+            clock.return_value += .6
+            await view.sync(bridge, ready("14.123"), rolls, "visit", check_permission=check)
+            await view.permission_request[1]
+            await view.sync(bridge, ready("14.124"), rolls, "visit", check_permission=check)
+            bridge.command.assert_not_awaited()
+            await view.permission_request[1]
+            await view.sync(bridge, ready("14.124"), rolls, "visit", check_permission=check)
+        bridge.command.assert_awaited_once_with("native-resident-crate-project", CROSSROADS, "visit", crate, "-",
+                                               "14.124", timeout=1, update_status=False, skip_if_busy=True)
+        self.assertEqual(check.await_args_list, [call(crate, OPERATION)] * 3)
+
+    async def test_host_qualifies_streamed_projection_by_activation_even_without_a_live_crate(self):
+        crate = (f"LootCrate_Small_BP_C /Game/Mods/Loot/Small_Crate.Small_Crate_C "
+                 f"{CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate")
+        host = self.host(CROSSROADS, {crate: self.roll(CROSSROADS, crate, OPERATION)})
+        host.zone_epoch = "3" * 32
+        host.last_game["save_scope"] = "4" * 32
+        host.native_recipients = lambda: {"guest": {"pawn": "exact guest pawn", "connected": True}}
+        target = f"{host.zone_epoch}@{OPERATION}@{crate}"
+        name = "project:" + crate
+
+        async def command(*args, **kwargs):
+            host.party[native_loot.STATE_KEY][crate]["id"] = "5" * 32
+            return {native_loot.REPLENISHMENT_RESULTS: {name: "retained"}}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{native_loot.REPLENISHMENT_RESULTS: {name: "retained"}}]))
+        result = await native_loot.permit_streamed_projection(host, bridge, "guest", target)
+        self.assertEqual(result, {"native_loot_projection_allowed": True})
+        bridge.command.assert_awaited_once_with(native_loot.REPLENISHMENT_CHECK, CROSSROADS,
+                                                "4" * 32, host.zone_epoch, PAWN, name, timeout=.75,
+                                                update_status=False, skip_if_busy=True)
+        bridge.command.side_effect = command
+        result = await native_loot.permit_streamed_projection(host, bridge, "guest", target)
+        self.assertEqual(result, {"native_loot_projection_allowed": False})
+
+    def test_compact_crate_occurrence_belongs_to_a_ready_streamed_guest(self):
+        crate = (f"LootCrate_Small_BP_C /Game/Mods/Loot/Small_Crate.Small_Crate_C "
+                 f"{CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate")
+        row = ["native-loot-crate-state", crate, "ready", "0", "-", "-", "14.123"]
+        guest = {"map": CROSSROADS, "state": "connected"}
+        runtime._read_crate_state(guest, row)
+        self.assertEqual(guest["native_loot_crates"][crate]["occurrence"], "14.123")
+        for state, invalid in (("hosting", row), ("connected", row[:-1] + ["14.0"]),
+                               ("connected", [*row[:2], "exhausted", *row[3:]]),
+                               ("connected", [row[0], LEGACY_CRATE, *row[2:]])):
+            with self.subTest(state=state, row=invalid), self.assertRaises(ValueError):
+                runtime._read_crate_state({"map": CROSSROADS, "state": state}, invalid)
+
     def test_snapshot_reads_multiple_exact_crates_with_legacy_field(self):
         unsupported = full_name(CROSSROADS, "LootCrate_Small_BP_C_99999")
         data = [

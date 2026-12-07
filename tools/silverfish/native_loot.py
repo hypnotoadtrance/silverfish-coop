@@ -401,6 +401,33 @@ def parse_replenishment_reply(raw, request):
     return {REPLENISHMENT_RESULTS: results if rows[0][7] == "accepted" else None}
 
 
+async def permit_streamed_projection(host, bridge, character, target):
+    parts = target.split("@", 2) if isinstance(target, str) else ()
+    scope = _replenishment_scope(host)
+    if len(parts) != 3 or not all(scope):
+        raise party.RuleError("native_loot_projection_scope_unavailable")
+    epoch, roll_id, crate = parts
+
+    def matches():
+        return (_replenishment_scope(host) == scope and host.last_game.get("state") == "hosting"
+                and not (host.transitioning or host.stopping or host.native_checkpoint_unsafe)
+                and _scope(host, character) == pawn
+                and host.party.get(STATE_KEY, {}).get(crate, {}).get("id") == roll_id)
+
+    pawn = _scope(host, character)
+    if (not pawn or scope[2] != epoch or not party.REQUEST_ID.fullmatch(roll_id) or "|" not in crate
+            or not resident_placed_crate(crate) or crate_area(crate) != scope[0] or not matches()):
+        raise party.RuleError("native_loot_projection_scope_unavailable")
+    source = "project:" + crate
+    try:
+        reply = await bridge.command(REPLENISHMENT_CHECK, *scope, source, timeout=.75,
+                                     update_status=False, skip_if_busy=True)
+    except (LocalCommandNotSubmitted, TimeoutError):
+        return {"native_loot_projection_allowed": False}
+    results = reply.get(REPLENISHMENT_RESULTS) or {}
+    return {"native_loot_projection_allowed": results.get(source) == "retained" and matches()}
+
+
 class ResidentCrateReplenishment:
     """Verify saved rolls on entry and when a streamed crate becomes ready."""
 

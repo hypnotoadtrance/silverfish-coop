@@ -82,6 +82,8 @@ namespace silverfish::shared_loot
     std::wstring timed_crate_activation_key(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     CrateReplenishment resident_crate_replenishment(
         RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical, std::string_view exact_name);
+    bool retained_streamed_crate_roll(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+        std::string_view exact_name);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
         ResidentOpenPhases* phases = nullptr);
@@ -96,7 +98,7 @@ namespace silverfish::shared_loot
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn, std::optional<double> vehicle_roll = {});
     bool project_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name,
-        std::optional<double> vehicle_roll = {});
+        std::optional<double> vehicle_roll = {}, std::string_view occurrence = {});
     void append_resident_host_vehicle_lid(std::string& frame, RC::Unreal::UWorld* world);
     void append_resident_runtime_crates(std::string&, const session_observation::Snapshot&,
         session_observation::Seat, std::string_view visit);

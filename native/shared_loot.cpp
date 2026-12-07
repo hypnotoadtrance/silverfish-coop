@@ -243,17 +243,25 @@ namespace
 
     using silverfish::stock_activations::TemporaryActivations;
 
+    std::wstring streamed_crate_activation_key(std::string_view map, std::wstring_view path)
+    {
+        if (!silverfish::world_path::package(map) || path.empty() || path.size() > 512 ||
+            path.find_first_of(STR("|\t\r\n")) != path.npos) return {};
+        return STR("SFCoopCrate|") + RC::to_wstring(map) + STR("|") + std::wstring{path};
+    }
+
     std::wstring streamed_crate_activation_key(Unreal::UWorld* world, Unreal::AActor* crate)
     {
         if (!live(world) || !live(crate) || !crate->HasAnyFlags(Unreal::RF_WasLoaded)) return {};
         auto* level = crate->GetLevel();
         if (!live(level) || level == object_field(world, STR("PersistentLevel")) || crate->GetOuterPrivate() != level ||
             object_field(level, STR("OwningWorld")) != world) return {};
-        const auto map = silverfish::session_observation::world_package(world);
-        const auto path = crate->GetPathName();
-        if (!silverfish::world_path::package(std::string_view{map}) || path.size() > 512 ||
-            path.find_first_of(STR("|\t\r\n")) != path.npos) return {};
-        return STR("SFCoopCrate|") + RC::to_wstring(map) + STR("|") + path;
+        return streamed_crate_activation_key(silverfish::session_observation::world_package(world), crate->GetPathName());
+    }
+
+    std::string crate_occurrence(const Unreal::FWeakObjectPtr& actor)
+    {
+        return std::format("{}.{}", actor.ObjectIndex, actor.ObjectSerialNumber);
     }
 
     struct GuestCrateActivation
@@ -2335,6 +2343,28 @@ namespace silverfish::shared_loot
         return activations.find(rows, id) < 0 ? Result::replenished : Result::retained;
     }
 
+    bool retained_streamed_crate_roll(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(save) || name.size() > 896 ||
+            save->GetClassPrivate() != find<Unreal::UClass>(save_class)) return false;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        if (!live(instance) || object_field(instance, STR("SaveSlot_Ref")) != save) return false;
+        const auto area = session_observation::world_package(world);
+        const auto space = name.rfind(' ');
+        if (space == name.npos) return false;
+        const auto source = name.substr(space + 1);
+        const auto separator = source.find('|');
+        if (separator == source.npos || source.substr(0, separator) != area) return false;
+        const auto key = streamed_crate_activation_key(area, RC::to_wstring(source.substr(separator + 1)));
+        const auto enabled = replenish_enabled(save);
+        if (!enabled || key.empty()) return false;
+        if (!*enabled) return true;
+        const TemporaryActivations activations{field<Unreal::FArrayProperty>(save, STR("TempActivations"))};
+        if (!activations) return false;
+        auto rows = activations.rows(save);
+        return rows.Num() >= 0 && rows.Num() <= TemporaryActivations::max_count && activations.find(rows, key) >= 0;
+    }
+
     bool capturing_resident_vehicle_lid()
     {
         return active_vehicle_lid && opening;
@@ -2770,9 +2800,12 @@ namespace silverfish::shared_loot
     }
 
     bool project_resident_crate(Unreal::UWorld* world, Unreal::UObject* pawn, std::string_view name,
-        std::optional<double> vehicle_roll)
+        std::optional<double> vehicle_roll, std::string_view occurrence)
     {
         auto* crate = find_resident_crate(world, name, vehicle_roll.has_value());
+        if (crate && !read_bool(crate, STR("Looted"), true) && crate_replenish_mode(crate) == 1 &&
+            !streamed_crate_activation_key(world, static_cast<Unreal::AActor*>(crate)).empty() &&
+            occurrence != crate_occurrence(Unreal::FWeakObjectPtr{crate})) return false;
         return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) == VehicleProjection::applied :
             exhaust_resident_crate(world, crate, pawn, true).empty());
     }

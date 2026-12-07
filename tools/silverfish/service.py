@@ -3593,6 +3593,8 @@ class Host:
                 result = await native_guest_consumable.use_cooked_meal(self, bridge, character, target, request["operation_id"])
             elif action in native_guest_consumable.RESULT:
                 result = await native_guest_consumable.use(self, bridge, character, target, request["operation_id"], action=action)
+            elif action == "native-loot-inspect" and self.resident_native_host:
+                result = await native_loot.permit_streamed_projection(self, bridge, character, target)
             elif action in ("native-loot-inspect", "native-loot-open", "native-loot-claim"):
                 result = await native_loot.perform(self, bridge, character, action.removeprefix("native-loot-"),
                                                    target, request["operation_id"], defer_save=True,
@@ -10176,6 +10178,17 @@ class Client:
         while not self.stopping:
             await self.dispatch_stock_interaction(*(await queue.get()))
 
+    async def check_resident_crate_projection(self, scope, crate, roll):
+        if self.stock_interaction_scope() != scope or not isinstance(roll, str) or not party.REQUEST_ID.fullmatch(roll):
+            return False
+        try:
+            reply = await self.gameplay_action("native-loot-inspect", uuid.uuid4().hex, f"{scope[1]}@{roll}@{crate}")
+            return self.stock_interaction_scope() == scope and reply.get("native_loot_projection_allowed") is True
+        except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS):
+            return False
+        finally:
+            self.world_loot_wake.set()
+
     async def project_world_loot(self) -> None:
         timing = {"worker_frame_start_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else None
         game = self.last_game
@@ -10227,7 +10240,7 @@ class Client:
                     player_drops=drops, mushroom_frame=gameplay.get(native_mushrooms.KEY),
                     resident_drop_actors={key: row["local_actor"] for key, row in drops.items() if "local_actor" in row},
                     resident_drop_motion={key: row["moving"] for key, row in drops.items() if "moving" in row},
-                    local_crates=local_crates)
+                    local_crates=local_crates, check_crate_permission=partial(self.check_resident_crate_projection, scope))
             else:
                 snapshot = await self.world_loot.sync(
                     self.bridge, game, rolls, generation, zone, active=fresh,
