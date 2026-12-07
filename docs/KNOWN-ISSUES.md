@@ -10,6 +10,8 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 On `rc-e099eb5`, four-guest replays spent 12–14% less time building, encoding, decoding, and applying party snapshots. The snapshot bytes stayed the same in all three workloads. During the next Steam timing capture, try looting and moving props in a busy area. Compare frame timing with the party HUD enabled and disabled on the same route.
 
+On `rc-271eefe`, moving stock drops send fewer pose packets when guests are spread out. In the no-loss simulated Steam replay, host tunnel traffic fell by about 18%. Large replies still showed delays under congestion. Have a guest walk into view of a moving drop and confirm that its movement and final position agree with the nearby observer's view. [Replay results](NATIVE-INTEGRATION.md)
+
 Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. For a door or container, report when the animation, sound, or loot first appeared and when the new state became usable. In the 92 ms Direct IP delay test, the local previews arrived within 100 ms and confirmed state could take longer. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
 ## Open defects and targeted follow-ups
