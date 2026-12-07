@@ -175,7 +175,7 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     const auto report = separator == claim.npos ? std::nullopt : read_photo_report(claim.substr(separator + 1),
         reference == photo_flag_reference);
     if (separator != claim.npos && !report) return "stock_photo_invalid_target";
-    if (!loaded && (!report || !unloaded_trigger_level(host.world, actor))) return "stock_photo_target_unavailable";
+    if (!loaded && (!report || !inactive_quest_level(host.world, actor))) return "stock_photo_target_unavailable";
 
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";

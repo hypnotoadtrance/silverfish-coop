@@ -672,7 +672,7 @@
         return "applied";
     }
 
-    bool unloaded_trigger_level(U::UWorld* world, std::string_view path)
+    bool inactive_quest_level(U::UWorld* world, std::string_view path)
     {
         constexpr std::string_view separator{":PersistentLevel."};
         const auto level = path.find(separator);
@@ -684,7 +684,7 @@
         const auto package = owner.substr(0, owner.find('.'));
         const auto current = RC::to_utf8_string(world->GetPathName());
         return silverfish::world_path::package(package) && package != std::string_view{current}.substr(0, current.find('.')) &&
-            !silverfish::native_zone::streamed_level_loaded(world, package);
+            !silverfish::native_zone::streamed_level_visible(world, package);
     }
 
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
@@ -717,7 +717,7 @@
         auto* actor = quest_trigger_actor(placed_script_actor(world, path), world);
         if (!actor)
         {
-            if (required && unloaded_trigger_level(world, path))
+            if (required && inactive_quest_level(world, path))
                 return settle_reported_trigger(world, save, id, *before, *after, table, rewards, StreamedTrigger{occurrence, *required});
             return "stock_dialogue_trigger_unavailable";
         }
