@@ -9,6 +9,7 @@
 #include "guest_join.hpp"
 #include "host_resume.hpp"
 #include "loot_escrow.hpp"
+#include "resident_wallet.hpp"
 #include "loaded_object.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
@@ -71,9 +72,11 @@ namespace silverfish::shared_loot
         const authored_loot::Profile&, std::string_view name);
     static RC::Unreal::UObject* find_runtime_container(RC::Unreal::UWorld*, std::string_view);
     static const authored_loot::Profile* resident_runtime_profile(RC::Unreal::UObject*);
+    static bool restore_detached_crate_roll(RC::Unreal::UWorld*, RC::Unreal::UObject*, std::string_view);
     namespace
     {
         RC::Unreal::UWorld* crate_level_world(RC::Unreal::AActor*);
+        const authored_loot::StockClass* container_family(RC::Unreal::UClass* type, bool placed = false);
     }
     static RC::Unreal::UWorld* stock_prop_container_world(RC::Unreal::UObject* spawner,
         RC::Unreal::FFrame& graph);
@@ -2219,6 +2222,17 @@ namespace silverfish::shared_loot
             return std::ranges::find(families, family) != families.end();
         }
 
+        bool discoverable_container_family(const authored_loot::StockClass* stock, bool placed)
+        {
+            const auto* presentation = authored_loot::presentation_for(stock);
+            const bool vehicle = stock == &authored_loot::car_01 || stock == &authored_loot::car_02;
+            const bool supported_lock = placed && (stock == &authored_loot::small_locker || vehicle);
+            // ClearLoot handles the observer's lid animation for supported containers.
+            const bool needs_lid_projection = presentation && presentation->random_lid && !has_stock_clear(stock)
+                && !(placed && vehicle);
+            return (!stock->pry_entry || supported_lock) && !needs_lid_projection;
+        }
+
         const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world,
             bool include_vehicle = false)
         {
@@ -2319,6 +2333,7 @@ namespace silverfish::shared_loot
         using Result = CrateReplenishment;
         if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(save) ||
             save->GetClassPrivate() != find<Unreal::UClass>(save_class)) return Result::unavailable;
+        if (restore_detached_crate_roll(world, save, name)) return Result::retained;
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* crate = Unreal::Cast<Unreal::AActor>(find_resident_crate(world, name, true));
         if (!live(instance) || object_field(instance, STR("SaveSlot_Ref")) != save ||
@@ -2845,7 +2860,7 @@ namespace silverfish::shared_loot
             return nullptr;
         }
 
-        const authored_loot::StockClass* container_family(Unreal::UClass* type, bool placed = false)
+        const authored_loot::StockClass* container_family(Unreal::UClass* type, bool placed)
         {
             static const auto families = [] {
                 std::unordered_map<std::basic_string_view<Unreal::TCHAR>, const authored_loot::StockClass*> result;
@@ -2855,16 +2870,7 @@ namespace silverfish::shared_loot
             for (auto* current = type; live(current); current = current->GetSuperClass())
             {
                 if (const auto family = families.find(current->GetPathName()); family != families.end())
-                {
-                    const auto* stock = family->second;
-                    const auto* presentation = authored_loot::presentation_for(stock);
-                    const bool vehicle = stock == &authored_loot::car_01 || stock == &authored_loot::car_02;
-                    const bool supported_lock = placed && (stock == &authored_loot::small_locker || vehicle);
-                    // ClearLoot handles the observer's lid animation for supported containers.
-                    const bool needs_lid_projection = presentation && presentation->random_lid && !has_stock_clear(stock)
-                        && !(placed && vehicle);
-                    return (stock->pry_entry && !supported_lock) || needs_lid_projection ? nullptr : stock;
-                }
+                    return discoverable_container_family(family->second, placed) ? family->second : nullptr;
                 // A data-only child can change defaults and meshes while retaining the stock graph.
                 const Unreal::TFieldRange<Unreal::UFunction> functions(current, Unreal::EFieldIterationFlags::None);
                 if (!current->HasAnyClassFlags(Unreal::CLASS_CompiledFromBlueprint) ||

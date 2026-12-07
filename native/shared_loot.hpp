@@ -88,6 +88,12 @@ namespace silverfish::shared_loot
         std::string_view exact_name, std::optional<double> lid_roll);
     std::string_view activate_timed_crate_rollover(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
         std::string_view exact_name, std::optional<double> lid_roll, const JunkSlots& junk);
+    std::size_t detached_crate_capacity(RC::Unreal::UWorld* world, std::string_view exact_name,
+        std::optional<double> lid_roll);
+    std::size_t retained_detached_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+        std::string_view exact_name);
+    std::string_view remember_detached_crate_roll(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+        std::string_view exact_name, std::optional<double> lid_roll, const JunkSlots& junk);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
         ResidentOpenPhases* phases = nullptr);

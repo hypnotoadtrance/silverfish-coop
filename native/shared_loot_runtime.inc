@@ -28,6 +28,7 @@
                 Unreal::FWeakObjectPtr save, previous;
                 std::optional<double> lid;
                 JunkSlots junk;
+                bool first_roll{};
             };
             Unreal::FWeakObjectPtr actor, level;
             bool streamed{}, timed{};
@@ -286,7 +287,9 @@
         auto key = std::string{name};
         if (observed.size() >= crate_runtime_limit && !observed.contains(key))
         {
-            const auto absent = std::ranges::find_if(observed, [](const auto& row) { return !row.second.actor.Get(); });
+            const auto absent = std::ranges::find_if(observed, [](const auto& row) {
+                return !row.second.actor.Get() && !row.second.pending;
+            });
             if (absent == observed.end()) return;
             observed.erase(absent);
         }
@@ -300,18 +303,48 @@
         entry.vehicle = is_resident_vehicle(profile) ? &profile : nullptr;
         entry.slots = profile.stock_class->slots;
         entry.retry_at = {};
-        if (!entry.timed) entry.pending.reset();
+        if (!entry.timed && entry.pending && !entry.pending->first_roll) entry.pending.reset();
+    }
+
+    static Unreal::FName detached_crate_flag(std::string_view name, Unreal::EFindName find_name)
+    {
+        if (name.size() > max_container_identity || !name.contains('|')) return {};
+        const auto key = STR("SFCoopPendingCrate|") + RC::to_wstring(name);
+        return Unreal::FName{key.c_str(), find_name};
+    }
+
+    static bool restore_detached_crate_roll(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    {
+        if (!runtime_scope(world) || runtime_crates.seat != RuntimeSeat::host ||
+            object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save) return false;
+        auto& placements = runtime_crates.placements;
+        const auto key = std::string{name};
+        const auto observed = placements.find(key);
+        if (observed != placements.end() && observed->second.pending && observed->second.pending->first_roll)
+            return observed->second.pending->save.Get() == save;
+        const auto flag = detached_crate_flag(name, Unreal::FNAME_Find);
+        resident_wallet::detail::Flags flags;
+        if (flag.IsNone() || !flags.bind(save)) return false;
+        const auto value = flags.read(flag);
+        if (!value || (observed == placements.end() && placements.size() >= crate_runtime_limit)) return false;
+        auto& placement = placements[key];
+        placement.streamed = true;
+        const auto lid = *value ? std::optional<double>{*value / 1000000.} : std::nullopt;
+        placement.pending.emplace(ObservedPlacement::Presentation{save, {}, lid, {}, true});
+        return true;
     }
 
     CrateReplenishment streamed_crate_roll_status(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
     {
         if (!Unreal::IsInGameThreadRaw() || !live(world)) return CrateReplenishment::unavailable;
+        if (restore_detached_crate_roll(world, save, name)) return CrateReplenishment::retained;
+        const auto known = runtime_crates.placements.find(std::string{name});
+        const bool observed = runtime_scope(world) && runtime_crates.seat == RuntimeSeat::host &&
+            known != runtime_crates.placements.end();
         const auto key = named_crate_activation(session_observation::world_package(world), name);
         const auto status = read_streamed_crate_roll(world, save, key);
         if (status != CrateReplenishment::expired) return status;
-        const auto known = runtime_crates.placements.find(std::string{name});
-        if (!runtime_scope(world) || runtime_crates.seat != RuntimeSeat::host ||
-            known == runtime_crates.placements.end()) return CrateReplenishment::unavailable;
+        if (!observed) return CrateReplenishment::unavailable;
         return known->second.timed ? status : CrateReplenishment::retained;
     }
 
@@ -345,6 +378,71 @@
         if (angle || std::ranges::any_of(junk, [](const auto& item) { return !item.empty(); }))
             placement.pending.emplace(ObservedPlacement::Presentation{save, placement.actor, angle, junk});
         else placement.pending.reset();
+        return {};
+    }
+
+    static const authored_loot::StockClass* detached_crate_family(Unreal::UWorld* world, std::string_view name)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !runtime_scope(world) || runtime_crates.seat != RuntimeSeat::host ||
+            name.size() > max_container_identity) return nullptr;
+        const auto family_end = name.find(' ');
+        if (family_end == name.npos) return nullptr;
+        const auto class_end = name.find(' ', family_end + 1);
+        if (class_end == name.npos) return nullptr;
+        const auto class_path = name.substr(family_end + 1, class_end - family_end - 1);
+        const auto source = name.substr(class_end + 1);
+        const auto separator = source.find('|');
+        if (!content_paths::object_path(class_path, 512) || !class_path.ends_with("_C") ||
+            separator == source.npos || source.substr(0, separator) != runtime_crates.area ||
+            !native_zone::registered_streamed_actor_unavailable(world, source.substr(separator + 1))) return nullptr;
+
+        const auto declared = name.substr(0, family_end);
+        const auto stock = std::ranges::find_if(authored_loot::stock_classes, [declared](const auto* entry) {
+            const std::basic_string_view<Unreal::TCHAR> path{entry->actor_class};
+            return RC::to_utf8_string(path.substr(path.rfind(STR('.')) + 1)) == declared;
+        });
+        if (stock == authored_loot::stock_classes.end() || !discoverable_container_family(*stock, true)) return nullptr;
+        auto* declared_type = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
+        return !declared_type || container_family(declared_type, true) == *stock ? *stock : nullptr;
+    }
+
+    std::size_t detached_crate_capacity(Unreal::UWorld* world, std::string_view name, std::optional<double> angle)
+    {
+        const auto* stock = detached_crate_family(world, name);
+        if (!stock) return 0;
+        const bool vehicle = stock == &authored_loot::car_01 || stock == &authored_loot::car_02;
+        if (vehicle != angle.has_value() ||
+            (angle && !vehicle_roll_valid(authored_loot::Profile{.stock_class = stock}, *angle))) return 0;
+        const auto& placements = runtime_crates.placements;
+        return placements.size() < crate_runtime_limit || placements.contains(std::string{name}) ? stock->slots : 0;
+    }
+
+    std::size_t retained_detached_crate_capacity(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    {
+        const auto* stock = detached_crate_family(world, name);
+        return stock && streamed_crate_roll_status(world, save, name) == CrateReplenishment::retained ? stock->slots : 0;
+    }
+
+    std::string_view remember_detached_crate_roll(Unreal::UWorld* world, Unreal::UObject* save,
+        std::string_view name, std::optional<double> angle, const JunkSlots& junk)
+    {
+        const auto capacity = detached_crate_capacity(world, name, angle);
+        if (!capacity || !live(save) || object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save)
+            return "native_loot_outcome_crate_unavailable";
+        const auto known = runtime_crates.placements.find(std::string{name});
+        if (known != runtime_crates.placements.end() && known->second.timed && replenish_enabled(save) == true)
+            return activate_timed_crate_rollover(world, save, name, angle, junk);
+        const auto flag = detached_crate_flag(name, Unreal::FNAME_Add);
+        resident_wallet::detail::Flags flags;
+        if (flag.IsNone() || !flags.bind(save) || flags.read(flag)) return "native_loot_outcome_crate_unavailable";
+        // Keep the accepted result on the in-memory stock save. A normal save
+        // can carry it across visits even if no host actor has loaded yet.
+        const auto value = angle ? static_cast<int>(std::lround(*angle * 1000000.)) : 0;
+        if (!flags.write(flag, value)) return "mutation_unverified_native_loot_outcome_crate_flag";
+        auto& placement = runtime_crates.placements[std::string{name}];
+        placement.streamed = true;
+        placement.slots = capacity;
+        placement.pending.emplace(ObservedPlacement::Presentation{save, {}, angle, junk, true});
         return {};
     }
 
@@ -513,8 +611,32 @@
                 if (!find_resident_crate(world, name, true) || !visible()) continue;
             }
             auto* crate = Unreal::Cast<Unreal::AActor>(entry.actor.Get());
-            const bool exhausted = read_bool(crate, STR("Looted"), true);
-            if (host && sampling && exhausted && entry.pending && entry.pending->previous.Get() != crate)
+            bool exhausted = read_bool(crate, STR("Looted"), true);
+            if (host && sampling && entry.pending && entry.pending->first_roll && entry.pending->previous.Get() != crate)
+            {
+                const auto& local = connection.pawns.front();
+                if (entry.pending->save.Get() != local.save) entry.pending.reset();
+                else if (!read_bool(crate, STR("Locked"), true) ||
+                    native_loot_crate_input::apply_detached_crate_unlock(world, crate))
+                {
+                    const auto adoption = exhausted ? std::string_view{} :
+                        adopt_resident_crate(world, crate, local.actor, entry.pending->lid);
+                    if (adoption.empty() && (!exhausted || !entry.pending->lid ||
+                        project_vehicle_lid(world, crate, local.actor, *entry.pending->lid, false) == VehicleProjection::applied))
+                    {
+                        exhausted = true;
+                        resident_wallet::detail::Flags flags;
+                        const auto flag = detached_crate_flag(name, Unreal::FNAME_Find);
+                        if (!flag.IsNone() && flags.bind(local.save) && flags.write(flag, {}))
+                        {
+                            queue_resident_junk(world, connection.driver, local.save, crate, visit, entry.pending->junk);
+                            entry.pending.reset();
+                        }
+                    }
+                    else if (adoption.starts_with("mutation_unverified_")) entry.pending->previous = crate;
+                }
+            }
+            if (host && sampling && exhausted && entry.pending && !entry.pending->first_roll && entry.pending->previous.Get() != crate)
             {
                 auto* save = entry.pending->save.Get();
                 if (save != connection.pawns.front().save ||

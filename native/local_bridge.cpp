@@ -5754,7 +5754,7 @@ namespace
         loot::JunkSlots junk;
         std::string split_source;
         int split_remaining{};
-        std::size_t detached_rollover_capacity{};
+        std::size_t detached_capacity{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
     struct ResidentDropBodyBinding
@@ -5873,7 +5873,10 @@ namespace
             (!crate || silverfish::weather_reflection::flag(crate, STR("Looted")) == true);
         const auto rollover_capacity = rollover ? loot::timed_crate_rollover_capacity(roster.world, stock, crate_name, angle) : 0;
         if (rollover && !rollover_capacity) return "native_loot_replenishment_pending";
-        const auto capacity = detached_rollover ? rollover_capacity : loot::resident_crate_capacity(roster.world, crate, angle);
+        const bool detached_first = !crate && !rollover;
+        const auto capacity = detached_rollover ? rollover_capacity :
+            detached_first ? loot::detached_crate_capacity(roster.world, crate_name, angle) :
+            loot::resident_crate_capacity(roster.world, crate, angle);
         const auto typed_count = (fields.size() - rows_offset) / 3;
         if (!capacity || typed_count > capacity)
             return "native_loot_outcome_crate_unavailable";
@@ -5917,14 +5920,19 @@ namespace
         }
         auto error = escrow::import_stock_rows(prepared.save, capacity, resident_escrows.back().rows);
         if (error.empty())
-            error = detached_rollover ? loot::activate_timed_crate_rollover(roster.world, stock, crate_name, angle,
-                                                                           resident_escrows.back().junk)
-                                      : loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
+        {
+            const auto& selection = resident_escrows.back().junk;
+            if (detached_rollover)
+                error = loot::activate_timed_crate_rollover(roster.world, stock, crate_name, angle, selection);
+            else if (detached_first)
+                error = loot::remember_detached_crate_roll(roster.world, stock, crate_name, angle, selection);
+            else error = loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
+        }
         if (error.empty())
         {
             resident_escrows.back().adopted = true;
-            if (detached_rollover) resident_escrows.back().detached_rollover_capacity = capacity;
-            if (!detached_rollover && rows_offset > junk_offset && crate && source.Get() == crate)
+            if (detached_rollover || detached_first) resident_escrows.back().detached_capacity = capacity;
+            if (!detached_rollover && !detached_first && rows_offset > junk_offset && crate && source.Get() == crate)
                 loot::queue_resident_junk(roster.world, roster.driver, stock, crate, scope, resident_escrows.back().junk);
         }
         else if (save::reference_detached_guest_save(instance, prepared.save, false)) resident_escrows.pop_back();
@@ -6107,7 +6115,7 @@ namespace
                 return {false, "native_loot_claim_escrow_scope"};
             if (!crate)
             {
-                detached_capacity = entry->detached_rollover_capacity;
+                detached_capacity = entry->detached_capacity;
                 if (!detached_capacity || loot::streamed_crate_roll_status(roster.world, stock, crate_name) !=
                     loot::CrateReplenishment::retained)
                     return {false, "native_loot_claim_visit_unavailable"};
@@ -6116,7 +6124,11 @@ namespace
         }
         else
         {
-            if (!crate) return {false, "native_loot_claim_visit_unavailable"};
+            if (!crate)
+            {
+                detached_capacity = loot::retained_detached_crate_capacity(roster.world, stock, crate_name);
+                if (!detached_capacity) return {false, "native_loot_claim_visit_unavailable"};
+            }
             const auto loaded = save::prepare_detached_guest_generation(roster.world, roster.controller, roster.pawn,
                 stock, scope, slot);
             if (!loaded.save) return {false, loaded.reason};

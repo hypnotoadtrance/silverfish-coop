@@ -1357,6 +1357,14 @@ namespace silverfish::native_loot_crate_input
         return true;
     }
 
+    bool apply_detached_crate_unlock(U::UWorld* world, U::UObject* crate)
+    {
+        if (!ready() || !lockpick_crate_target(crate, world) || !has_role(crate, 3) ||
+            !boolean(crate, STR("Locked"), true)) return false;
+        auto* action = stock_pick_lock(crate, false);
+        return action && apply_stock_pick(crate, action);
+    }
+
     void observe_hinged_unlock_before_latch(U::UWorld* world, U::UObject* door)
     {
         if (!ready() || !world || unlock_world.Get() != world || crate_unlocks.empty() ||
