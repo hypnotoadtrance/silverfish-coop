@@ -26,7 +26,7 @@ from tools.silverfish.steam_transport import (
 from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_form_model import GuestCharacter
 from tools.silverfish.title_join_forms import JoinForms
-from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings
+from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings, _DraftError
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
 from tools.silverfish.travel import OBSERVATORY
 
@@ -1604,6 +1604,97 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.connect_native.await_count, 2)
         self.assertIsNone(guest.transport.lobby)
 
+    async def test_initial_steam_catalogue_recovers_only_the_same_lobby_identity(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        store = self.enterContext(CampaignStore(self.directory / "catalogue-recovery"))
+        control = self.enterContext(Control(self.directory / "catalogue-host", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True},
+                                          "", steam_profile=host.transport.peer_profile)
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, authority.admit,
+                                       authority.disconnected, on_request=authority.guest_request, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        profile = self.directory / "catalogue-guest"
+        saved = profile / "Saved"
+        saved.mkdir(parents=True)
+        generation = "a" * 32
+        with patch.object(runtime, "private_native_stage", return_value=False):
+            _, settings = embedded_startup._resident_direct_join_plan(
+                self.directory, profile, mailbox, saved, False, available={}, steam=guest, native_title=True,
+            )
+        self.addAsyncCleanup(settings.close)
+        forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        connect = settings.connect_native
+        join_lobby = guest_api.join_lobby
+        lobby_key = f"lobby-{LOBBY}"
+        async with host.playing(role="host"):
+            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+            for phase in ("lost-reply", "closed-after-reply", "retry-after-delay", "changed-certificate"):
+                with self.subTest(phase=phase):
+                    await forms.open("steam-public")
+                    routes = []
+                    delayed = False
+                    marker = self.platform.metadata[_METADATA_KEY]
+
+                    def join_after_delay(lobby):
+                        nonlocal delayed
+                        if routes and phase == "retry-after-delay" and not delayed:
+                            delayed = True
+                            return 0
+                        return join_lobby(lobby)
+
+                    async def observe_lookup(offer, address, port, password, certificate):
+                        route = guest._route
+                        routes.append(route)
+                        self.assertEqual((offer, address, port, password, certificate),
+                                         (generation, route.host, str(route.port), "", fingerprint))
+                        if len(routes) > 1:
+                            return await connect(offer, address, port, password, certificate)
+                        result = (await connect(offer, address, port, password, certificate)
+                                  if phase == "closed-after-reply" else None)
+                        self.platform.members.remove(GUEST)
+                        guest.transport._callback(
+                            steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0,
+                        )
+                        self.assertIsNone(guest.transport.lobby)
+                        self.assertTrue(guest.transport.guest_can_retry(LOBBY))
+                        if phase == "changed-certificate":
+                            self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"
+                        if result is not None:
+                            return result
+                        raise _DraftError("catalog_unavailable")
+
+                    try:
+                        with (patch.object(service, "staged_build", return_value=BUILD),
+                              patch.object(service, "guest_engine_options", return_value={}),
+                              patch.object(settings, "connect_native", side_effect=observe_lookup),
+                              patch.object(guest_api, "join_lobby", side_effect=join_after_delay)):
+                            page = await forms.handle(lobby_key, {})
+                            if phase == "retry-after-delay":
+                                self.assertEqual((page.name, page.focus), ("join-steam-retry", "connect"))
+                                self.assertEqual(len(routes), 1)
+                                page = await forms.handle("connect", {})
+                        if phase == "changed-certificate":
+                            self.assertEqual(page.name, "join-steam-public")
+                            self.assertEqual(len(routes), 1)
+                            self.assertIsNone(guest.transport.lobby)
+                            self.assertNotIn(lobby_key, {choice.key for choice in page.choices})
+                        else:
+                            self.assertEqual((page.name, page.fields), ("join-catalogue", ()), page.note)
+                            previous, recovered = routes
+                            self.assertIsNot(previous, recovered)
+                            self.assertEqual((recovered.lobby, recovered.peer_id, recovered.fingerprint),
+                                             (LOBBY, HOST, fingerprint))
+                        self.assertEqual(host.transport.lobby, LOBBY)
+                    finally:
+                        self.platform.metadata[_METADATA_KEY] = marker
+                        await forms.close()
+
     async def test_native_public_refresh_follows_the_current_page(self):
         _, host, _ = await self.start(HOST, native_title=True)
         _, guest, _ = await self.start(GUEST, native_title=True)
@@ -1966,8 +2057,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
                 await self.ready(guest.title_join.poll_invite)
                 self.assertEqual((await forms.open("steam-invite")).name, "join-password")
+                password_relay = guest._route
+                lose_membership()
                 catalogue = await forms.handle("connect", {"password": "fixture password"})
                 self.assertEqual(catalogue.name, "join-catalogue", catalogue.note)
+                self.assertIsNot(guest._route, password_relay)
                 await forms.handle("new-character", {})
                 created = GuestCharacter("Returning scout", "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3",
                                          "kit0|-|1.0000|-|-|-||-")
