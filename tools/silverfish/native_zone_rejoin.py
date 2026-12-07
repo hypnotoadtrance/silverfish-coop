@@ -202,6 +202,8 @@ class EmptyZoneRetry:
                     and snapshot.get("mode") == mode and snapshot.get("server_connection") is False
                     and snapshot.get("remote_clients") == 0
                     and preserves_private_scope(client, snapshot)
+                    and (snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
+                         or snapshot.get("save_scope") == client.invite["character_id"].replace("-", ""))
                     and (self._ejected_scope is None or snapshot.get("save_scope") == self._ejected_scope)
                     and (client.transport.game_packets_sent, client.transport.game_packets_received) == (0, 0))
 
@@ -217,7 +219,9 @@ class EmptyZoneRetry:
             return False
 
         seen = client.gameplay_seen
-        await client.refresh_gameplay()
+        # The join watcher may have just consumed a snapshot. Verify the current visit
+        # without waiting for the next periodic read before rotating the local endpoint.
+        await client.refresh_gameplay(project=False, force=True)
         snapshot = client.bridge.snapshot()
         if (client.gameplay_seen <= seen or not self._current(client, target)
                 or not self._empty_title(client, snapshot, "joining", "client")):
