@@ -270,7 +270,8 @@ class PartyMembers:
                 continue
             name, controller = raw.get("name"), raw.get("controller")
             if isinstance(name, str) and isinstance(controller, str):
-                remote_rows.setdefault((name, controller), []).append((alias, raw))
+                key = name, controller
+                remote_rows[key] = None if key in remote_rows else (alias, raw)
 
         result = {}
         now = self.clock()
@@ -279,10 +280,10 @@ class PartyMembers:
             if (binding is None or (not include_expired and not member.in_grace(now)) or binding.driver != census.driver
                     or RosterEnrollment._binding_problem(census, binding)):
                 continue
-            matches = remote_rows.get((binding.pawn, binding.controller), [])
-            if len(matches) != 1:
+            match = remote_rows.get((binding.pawn, binding.controller))
+            if match is None:
                 continue
-            alias, raw = matches[0]
+            alias, raw = match
             location = raw.get("location")
             health, max_health = raw.get("health"), raw.get("max_health")
             if (not isinstance(location, (list, tuple)) or len(location) != 3

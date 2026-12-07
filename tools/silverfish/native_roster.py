@@ -195,7 +195,8 @@ class RosterEnrollment:
         connection = census.connections.get(binding.connection_id)
         if connection is None:
             return "known_connection_missing"
-        if connection != _Connection("ready", binding.connection, binding.controller, binding.pawn):
+        if (connection.state != "ready" or connection.name != binding.connection
+                or connection.controller != binding.controller or connection.pawn != binding.pawn):
             return "known_connection_changed"
         return None
 

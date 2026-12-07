@@ -2,6 +2,7 @@
 
 from collections import Counter
 import math
+import re
 
 from .native_footsteps import PLAYER_ROWS
 
@@ -10,10 +11,11 @@ HOST_NAME = "native-resident-party-host-name"
 KEY = "native_resident_party_hud"
 ROW_LIMIT = 5
 NAME_LIMIT = 256
+_NAME_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def valid_name(value):
-    if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+    if not isinstance(value, str) or not value.strip() or _NAME_CONTROL.search(value):
         return False
     try:
         return len(value.encode("utf-8")) <= NAME_LIMIT
