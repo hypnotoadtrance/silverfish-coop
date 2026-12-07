@@ -2006,6 +2006,74 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(*(arrived.wait() for arrived in arrivals)), 1)
         self.assertTrue(all(client.gameplay_changed(shared_visit) for client in clients))
 
+    async def test_snapshot_covers_delayed_notice_but_not_a_change_during_the_read(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        visit = "a" * 32
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def respond(_guest, _payload):
+            entered.set()
+            await release.wait()
+            return {"ok": True, "zone_epoch": visit, "gameplay": {"switch": "on"}}
+
+        self.application_handler = respond
+        server = self.host._protocols[self.request["guest_id"]]
+        delayed = []
+
+        def hold(header, frames, _allowed):
+            self.assertEqual(header, link._GAMEPLAY_CHANGE_HEADER)
+            (body,) = frames
+            delayed.append(DatagramFrameReceived(header + body))
+            return True
+
+        with patch.object(server, "defer_presentation", side_effect=hold):
+            self.host.send_gameplay_change(visit)
+            request = asyncio.create_task(self.client.request({"action": "snapshot"}))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                self.host.send_gameplay_change(visit)
+            finally:
+                release.set()
+                reply = await request
+        self.assertEqual(reply[link._GAMEPLAY_NOTICE_REPLY], 1)
+        protocol = self.client._protocol
+        notify = Mock()
+        self.client.set_gameplay_change_handler(notify)
+        protocol.quic_event_received(delayed[0])
+        self.assertTrue(self.client.gameplay_changed(visit))
+        self.client.acknowledge_gameplay_snapshot(dict(reply))
+        self.assertTrue(self.client.gameplay_changed(visit))
+        self.client.acknowledge_gameplay_snapshot(reply)
+        self.assertFalse(self.client.gameplay_changed(visit))
+        protocol.quic_event_received(delayed[0])
+        notify.assert_called_once_with()
+        protocol.quic_event_received(delayed[1])
+        self.assertTrue(self.client.gameplay_changed(visit))
+        protocol.quic_event_received(delayed[0])
+        self.assertEqual(notify.call_count, 2)
+
+    async def test_previous_compact_peer_still_gets_unsequenced_gameplay_notices(self):
+        configure = link._configuration
+
+        def previous_client(*, is_client):
+            configuration = configure(is_client=is_client)
+            if is_client:
+                configuration.alpn_protocols = [link._COMPACT_GAME_ALPN]
+            return configuration
+
+        with patch.object(link, "_configuration", previous_client):
+            self.assertTrue((await self.connect_guest())["accepted"])
+        visit = "a" * 32
+        arrived = asyncio.Event()
+        self.client.set_gameplay_change_handler(arrived.set)
+        self.host.send_gameplay_change(visit)
+        await asyncio.wait_for(arrived.wait(), 1)
+        self.application_handler = AsyncMock(return_value={"ok": True, "zone_epoch": visit, "gameplay": {}})
+        reply = await self.client.request({"action": "snapshot"})
+        self.assertNotIn(link._GAMEPLAY_NOTICE_REPLY, reply)
+        self.client.acknowledge_gameplay_snapshot(reply)
+        self.assertTrue(self.client.gameplay_changed(visit))
+
     async def test_prop_pose_reaches_only_the_current_authenticated_game_route(self):
         guest_id = self.request["guest_id"]
         received = asyncio.Queue()

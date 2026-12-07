@@ -64,6 +64,7 @@ host_action_current: ContextVar[Callable[[], bool] | None] = ContextVar("host_ac
 _ALPN = "silverfish-coop-direct/1"
 _COMPRESSED_REQUEST_ALPN = "silverfish-coop-direct/2"
 _COMPACT_GAME_ALPN = "silverfish-coop-direct/3"
+_GAMEPLAY_NOTICE_ALPN = "silverfish-coop-direct/4"
 _TLS_NAME = "silverfish-coop.invalid"
 _ADMISSION_STREAM = 0
 _END_SESSION_STREAM = 1
@@ -177,6 +178,8 @@ _PROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 3)
 _AVATAR_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 4)
 _FOOTSTEP_HEADER = _FRAGMENT_HEADER.pack(0, 0, 5)
 _GAMEPLAY_CHANGE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 6)
+_GAMEPLAY_NOTICE = struct.Struct("!16sQ")
+_GAMEPLAY_NOTICE_REPLY = "notice_revision"
 _DROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 7)
 _HEARTBEAT_HEADER = _FRAGMENT_HEADER.pack(0, 0, 8)
 _HEARTBEAT_SEQUENCE = struct.Struct("!Q")
@@ -194,6 +197,7 @@ _DATAGRAM_FRAME_KINDS = {
 # The stock drop record begins with its version tag, visit and item identity.
 _DROP_POSE_KEY_SIZE = 36
 _GAMEPLAY_CHANGE_MAX_AGE = .25
+_GAMEPLAY_NOTICE_REPLY_MAX_AGE = 1.
 _FOOTSTEP_MAX_AGE = .20
 _FOOTSTEP_MAX_SIZE = 48
 _WEAPON_SHOT_MAX_AGE = .25
@@ -513,7 +517,7 @@ def _configuration(is_client: bool) -> QuicConfiguration:
     packet_mix = _packet_mix_logger.get()
     return QuicConfiguration(
         is_client=is_client,
-        alpn_protocols=[_COMPACT_GAME_ALPN, _COMPRESSED_REQUEST_ALPN, _ALPN],
+        alpn_protocols=[_GAMEPLAY_NOTICE_ALPN, _COMPACT_GAME_ALPN, _COMPRESSED_REQUEST_ALPN, _ALPN],
         idle_timeout=PEER_IDLE_TIMEOUT,
         max_data=_MAX_ADMISSION + _MAX_ACTION_FRAME * (_MAX_ACTIONS - 1) + frame,
         max_stream_data=frame,
@@ -1165,6 +1169,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         self.game_access = False
         self.compressed_requests = False
         self.compact_game = False
+        self.gameplay_notice_revisions = False
         self._admission_buffer = bytearray()
         self._admission_finished = False
         self._reassembler: _Reassembler | None = None
@@ -1215,8 +1220,9 @@ class _LinkProtocol(QuicConnectionProtocol):
             self._quic._ack_delay = _GAME_ACK_DELAY
 
     def _negotiate_capabilities(self, alpn: str | None) -> None:
-        self.compressed_requests = alpn in (_COMPRESSED_REQUEST_ALPN, _COMPACT_GAME_ALPN)
-        self.compact_game = alpn == _COMPACT_GAME_ALPN
+        self.gameplay_notice_revisions = alpn == _GAMEPLAY_NOTICE_ALPN
+        self.compact_game = self.gameplay_notice_revisions or alpn == _COMPACT_GAME_ALPN
+        self.compressed_requests = self.compact_game or alpn == _COMPRESSED_REQUEST_ALPN
 
     def send_admission(self, payload: bytes) -> None:
         self._quic.send_stream_data(_ADMISSION_STREAM, payload, end_stream=True)
@@ -1575,6 +1581,7 @@ class _HostProtocol(_LinkProtocol):
         self._end_ack_bytes = bytearray()
         self._deferred_presentation: list[tuple[bytes, bytes, _GameRoute, int, float, Callable[[str], bool] | None]] = []
         self._latest_heartbeat = 0
+        self._latest_gameplay_notice: tuple[str, int, float] | None = None
 
     def defer_presentation(self, header: bytes, frames: Sequence[bytes],
                            allowed: Callable[[str], bool] | None = None) -> bool:
@@ -1799,6 +1806,7 @@ class HostLink:
         self._native_admission: frozenset[str] | None = None
         self._game_route_holds = 0
         self._game_route_generation = 0
+        self._gameplay_notice_revision = 0
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -2056,6 +2064,7 @@ class HostLink:
             return _encode_action({"error": "catalog_only"})
         action.snapshot = payload.get("action") == "snapshot"
         self._stats.snapshot_requests_received += action.snapshot
+        notice = protocol._latest_gameplay_notice if action.snapshot else None
         token = host_action_current.set(current)
         try:
             async with asyncio.timeout(checkpoint_action_timeout(payload) or _ACTION_TIMEOUT):
@@ -2066,6 +2075,13 @@ class HostLink:
                     return None
                 if not isinstance(result, dict):
                     raise LinkError("invalid application callback response")
+                # Only acknowledge notices queued before the authoritative read.
+                # A newer notice may refer to a change made while it awaited.
+                if (notice and result.get("zone_epoch") == notice[0] and result.get("ok") is True
+                        and result.get("travel_in_progress") is not True
+                        and ("gameplay" in result or GAMEPLAY_DELTA in result)
+                        and protocol._loop.time() - notice[2] <= _GAMEPLAY_NOTICE_REPLY_MAX_AGE):
+                    result = {**result, _GAMEPLAY_NOTICE_REPLY: notice[1]}
                 return _encode_response(result, snapshot=action.snapshot, snapshot_limit=snapshot_limit,
                                         compress_interaction=protocol.game_access, stats=self._stats)
         except TimeoutError:
@@ -2228,14 +2244,23 @@ class HostLink:
 
     def send_gameplay_change(self, epoch: str, *, allowed: Callable[[str], bool] | None = None) -> None:
         """Hint that the current visit has newer authoritative snapshot state."""
-        self._send_presentation(_GAMEPLAY_CHANGE_HEADER, (bytes.fromhex(epoch),),
-                                allowed if allowed is not None else lambda _: True)
+        visit = bytes.fromhex(epoch)
+        if len(visit) != 16:
+            return
+        self._gameplay_notice_revision += 1
+        revision = self._gameplay_notice_revision
+        self._send_presentation(_GAMEPLAY_CHANGE_HEADER, (_GAMEPLAY_NOTICE.pack(visit, revision),),
+                                allowed if allowed is not None else lambda _: True, notice=(epoch, revision))
 
-    def _send_presentation(self, header: bytes, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
+    def _send_presentation(self, header: bytes, frames: Sequence[bytes], allowed: Callable[[str], bool], *,
+                           notice: tuple[str, int] | None = None) -> None:
         for guest_id, protocol in self._protocols.items():
             if self.connected(guest_id) and self._native_route_permitted(guest_id) and allowed(guest_id):
                 if header in _POSE_HEADERS or header in (_LOOT_MOTION_HEADER, _GAMEPLAY_CHANGE_HEADER):
-                    protocol.defer_presentation(header, frames, allowed)
+                    if notice is not None and not protocol.gameplay_notice_revisions:
+                        protocol.defer_presentation(header, (frames[0][:16],), allowed)
+                    elif protocol.defer_presentation(header, frames, allowed) and notice is not None:
+                        protocol._latest_gameplay_notice = *notice, protocol._loop.time()
                     continue
                 queued = False
                 for data in frames:
@@ -2307,7 +2332,8 @@ class _ClientProtocol(_LinkProtocol):
         self.session_end: tuple[str, int] | None = None
         self.session_recovery = False
         self.avatar_pose: tuple[float, bytes] | None = None
-        self.gameplay_change: tuple[float, str] | None = None
+        self.gameplay_change: tuple[float, str, int] | None = None
+        self._latest_gameplay_notice = 0
         self.keepalive_rtt_us = -1
         self._keepalive_serial = 0
         self._keepalive_latest_ack = 0
@@ -2394,8 +2420,19 @@ class _ClientProtocol(_LinkProtocol):
             if header == _GAMEPLAY_CHANGE_HEADER:
                 payload = event.data[_FRAGMENT_HEADER.size:]
                 if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
-                        and self.session_end is None and len(payload) == 16):
-                    self.gameplay_change = (self._loop.time(), payload.hex())
+                        and self.session_end is None):
+                    if self.gameplay_notice_revisions:
+                        if len(payload) != _GAMEPLAY_NOTICE.size:
+                            return
+                        epoch, revision = _GAMEPLAY_NOTICE.unpack(payload)
+                        if revision <= self._latest_gameplay_notice:
+                            return
+                        self._latest_gameplay_notice = revision
+                    elif len(payload) == 16:
+                        epoch, revision = payload, 0
+                    else:
+                        return
+                    self.gameplay_change = (self._loop.time(), epoch.hex(), revision)
                     if handler := self.client._gameplay_change_handler:
                         handler()
                 return
@@ -2639,6 +2676,7 @@ class ClientLink:
         self._drop_poses: deque[tuple[float, bytes]] = deque(maxlen=16)
         self._drop_pose_handler: Callable[[], None] | None = None
         self._gameplay_change_handler: Callable[[], None] | None = None
+        self._snapshot_notice_receipt: tuple[_ClientProtocol, Action] | None = None
         self.game_local_datagrams = 0
         self.game_packets_sent = 0
         self.game_packets_received = 0
@@ -2752,7 +2790,10 @@ class ClientLink:
         snapshot = isinstance(payload, dict) and payload.get("action") == "snapshot"
         body = _encode_request(payload, compress=protocol.game_access and protocol.compressed_requests and not snapshot,
                                stats=self._stats)
-        return await protocol.request(body, timeout, snapshot=snapshot)
+        response = await protocol.request(body, timeout, snapshot=snapshot)
+        if snapshot:
+            self._snapshot_notice_receipt = ((protocol, response) if _GAMEPLAY_NOTICE_REPLY in response else None)
+        return response
 
     def _from_game(self, data: bytes, address: Address) -> None:
         self.game_local_datagrams += 1
@@ -2895,8 +2936,22 @@ class ClientLink:
         protocol = self._protocol
         if not self.game_access or protocol is None or protocol.session_end is not None or not protocol.gameplay_change:
             return False
-        received, changed_epoch = protocol.gameplay_change
+        received, changed_epoch, _ = protocol.gameplay_change
         return changed_epoch == epoch and protocol._loop.time() - received <= _GAMEPLAY_CHANGE_MAX_AGE
+
+    def acknowledge_gameplay_snapshot(self, reply: Action) -> None:
+        """Discard an older notice after the guest validates the covering snapshot."""
+        receipt = self._snapshot_notice_receipt
+        if not receipt or receipt[1] is not reply:
+            return
+        self._snapshot_notice_receipt = None
+        protocol = receipt[0]
+        revision = reply.get(_GAMEPLAY_NOTICE_REPLY)
+        if self._protocol is not protocol or type(revision) is not int or not 0 < revision < 2**64:
+            return
+        protocol._latest_gameplay_notice = max(protocol._latest_gameplay_notice, revision)
+        if (notice := protocol.gameplay_change) and notice[1] == reply.get("zone_epoch") and 0 < notice[2] <= revision:
+            protocol.gameplay_change = None
 
     def set_drop_pose_handler(self, handler: Callable[[], None] | None) -> None:
         self._drop_pose_handler = handler
@@ -2922,6 +2977,7 @@ class ClientLink:
         return frames
 
     async def _disconnect_locked(self) -> None:
+        self._snapshot_notice_receipt = None
         self._weapon_shots.clear()
         self._weapon_shots_received.clear()
         self._footsteps.clear()

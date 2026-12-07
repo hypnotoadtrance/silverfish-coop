@@ -9113,6 +9113,8 @@ class Client:
                     self.loose_pickup_view.reconcile(gameplay, visit)
                     self.crate_roll_view.reconcile(gameplay, visit)
                     self.gameplay = gameplay
+                    if isinstance(self.transport, link.ClientLink):
+                        self.transport.acknowledge_gameplay_snapshot(reply)
                     viewer = reply.get("viewer_role")
                     if viewer in ("guest", "guest2", "guest3", "guest4"):
                         self.viewer_role = viewer
