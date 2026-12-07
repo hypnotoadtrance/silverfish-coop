@@ -174,6 +174,8 @@ Check guest status from another terminal. A ready gameplay session reports `stat
 
 If **Retry Character Creation** appears after the stock editor closes, the game still has the finished character in memory. Retry when Steam can reach the same lobby to submit the original creation request.
 
+If a Steam lobby lookup times out, return to the Public list or accept a fresh invite. Starting with `rc-992539c`, an unanswered lobby request stops blocking new attempts after 24 seconds.
+
 If Steam closes the lobby while the host is still playing, the mod tries to publish a replacement with the same access settings. Guests can find a replacement Public lobby or accept a fresh invite and choose their existing character.
 
 If a running guest loses Steam lobby membership and the same lobby is still available, the mod can rejoin it in place and keep the existing game connection. If the guest unexpectedly reaches the title while the host keeps playing, the mod tries to reconnect them to the same character. After three distinct returns within 90 seconds in the same map visit, or about 90 seconds without recovering, the guest can rejoin from **Multiplayer**. A confirmed closure of the Steam relay returns an active guest to **Multiplayer** as soon as the game releases the session. An eligible invite accepted during the interruption remains available at title. During a first join, three accepted attempts that return to title also reopen **Multiplayer**, including when the destination never finishes loading.
