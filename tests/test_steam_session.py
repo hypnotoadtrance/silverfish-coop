@@ -2248,10 +2248,19 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(verified["characters"], [{"character_id": character, "name": created.name}])
                     return "guest_left"
 
+                steam_join = guest_api.join_lobby
+
+                def briefly_unavailable(lobby):
+                    if rejoin.call_count == 1:
+                        return 0
+                    return steam_join(lobby)
+
                 with (patch.object(embedded_startup, "EmbeddedEngine", return_value=engine),
                       patch.object(service, "join_game", side_effect=start_game) as start,
-                      patch.object(direct_ip, "connect", wraps=direct_ip.connect) as enroll_again):
+                      patch.object(direct_ip, "connect", wraps=direct_ip.connect) as enroll_again,
+                      patch.object(guest_api, "join_lobby", side_effect=briefly_unavailable) as rejoin):
                     await resolved.start()
+                self.assertEqual(rejoin.call_args_list, [call(LOBBY), call(LOBBY)])
                 start.assert_awaited_once()
                 engine.observe_title.assert_awaited_once()
                 enroll_again.assert_not_awaited()
@@ -2277,7 +2286,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SteamLobbyChanged):
                 async with guest.playing(original.host, original.port, role="guest"):
                     self.fail("A failed Steam reconnect must not start the game")
-            join.assert_called_once_with(LOBBY)
+            self.assertEqual(join.call_args_list, [call(LOBBY), call(LOBBY)])
         self.assertTrue(guest.title_join.poll_invite())
         self.assertEqual(guest.title_join._invite[0], newer)
         self.assertIsNone(guest.transport.lobby)

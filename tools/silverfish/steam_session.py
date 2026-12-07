@@ -15,7 +15,10 @@ import zlib
 from . import native_session_exit, runtime, steam_browser, steam_network_report
 from .campaign import DEFAULT_RECONNECT_GRACE, valid_steam_account
 from .embedded_engine import _exact_existing
-from .steam_transport import PublicLobby, SteamBuildMismatch, SteamInvite, SteamLobbyChanged, SteamRoute, SteamTransportError
+from .steam_transport import (
+    PublicLobby, SteamBuildMismatch, SteamInvite, SteamLobbyChanged, SteamLobbyUnavailable, SteamRoute,
+    SteamTransportError,
+)
 
 
 APP_ID = 2941710
@@ -32,6 +35,7 @@ JOIN_OPENED = "steam-coop-join-opened.tsv"
 _DEFERRED_INVITE_TIMEOUT = 12.0
 _TITLE_OFFER_LIFETIME = 60.0
 _HOST_LOBBY_RETRY_DELAY = 5.0
+_HANDOFF_RETRY_DELAY = 1.0
 
 
 def _status(bridge: Path, state: str, **details):
@@ -385,10 +389,17 @@ class SteamSession:
                 # A confirmed Steam endpoint can outlive its relay before the title hands off.
                 # Keep its lobby identity so cleanup can retain a replacement invite.
                 if guest_route is not None and self.title_join is not None and not self.title_join.route_available(guest_route):
-                    try:
-                        replacement = await self._reopen_guest_route(guest_route)
-                    except (OSError, RuntimeError, ValueError):
-                        replacement = None
+                    replacement = None
+                    for attempt in range(2):
+                        try:
+                            replacement = await self._reopen_guest_route(guest_route)
+                        except SteamLobbyUnavailable:
+                            if attempt == 0:
+                                await asyncio.sleep(_HANDOFF_RETRY_DELAY)
+                                continue
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                        break
                     if replacement is None:
                         raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
                     guest_route = replacement

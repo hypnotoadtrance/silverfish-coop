@@ -88,12 +88,13 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                     await relay.poll(client, True)
                     self.assertIsNotNone(relay.task, "A newly available combat owner should be retried promptly")
                     self.assertTrue(await relay.task)
-                    await relay.poll(client, True)
+                    await relay.poll(client, False)
                     clock.return_value = 10.8
                     await relay.poll(client, True)
-                    self.assertIsNone(relay.task, "A persistent refusal should use the normal backoff")
+                    self.assertIsNone(relay.task, "A persistent refusal should use the remaining backoff")
                     clock.return_value = 11.
                     await relay.poll(client, True)
+                    self.assertIsNotNone(relay.task, "Time spent disconnected should count toward retry backoff")
                     self.assertFalse(await relay.task)
                     await relay.poll(client, True)
                     self.assertFalse(await relay.task)

@@ -403,21 +403,15 @@ class GuestPersonalActions:
         if self.task is not None and self.task.done():
             retry = self.task.result()
             self.task = None
-            if self._bypass is not None:
-                if retry:
-                    delay = _PERSONAL_RETRY_DELAY if self._bypass_retry_at else self._bypass.first_retry_delay
-                    self._bypass_retry_at = time.monotonic() + delay
-                else:
+            if not retry:
+                if self._bypass is not None:
                     self.pending.remove(self._bypass)
                     self._bypass = None
                     self._bypass_retry_at = 0.0
-            elif retry:
-                delay = _PERSONAL_RETRY_DELAY if self.next_retry else self.pending[0].first_retry_delay
-                self.next_retry = time.monotonic() + delay
-            else:
-                self.pending.popleft()
-                self.next_retry = 0.0
-                self.dialogue_template_attempts = 0
+                else:
+                    self.pending.popleft()
+                    self.next_retry = 0.0
+                    self.dialogue_template_attempts = 0
         room = _PERSONAL_BACKLOG_LIMIT - len(self.pending)
         if room:
             # A delayed receipt must not leave personal inputs clogging the shared native queue.
@@ -428,7 +422,7 @@ class GuestPersonalActions:
                     if record.affects_health and record.action == "native-resident-personal-consumable":
                         self.last_vitals_use = record.sequence
         if self.task is None and self.pending and (record := self._next_report(time.monotonic())) is not None:
-            self.task = asyncio.create_task(self._send(client, record))
+            self.task = asyncio.create_task(self._send_with_backoff(client, record))
             self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())
         return bool(self.pending)
 
@@ -456,6 +450,19 @@ class GuestPersonalActions:
             return False
         return (not self.health_after or isinstance(frame, dict) and type(frame.get("sequence")) is int
                 and frame["sequence"] > self.health_after)
+
+    async def _send_with_backoff(self, client, record: PersonalInput) -> bool:
+        retry = await self._send(client, record)
+        if retry:
+            # The game may suspend polling until the connection is ready again.
+            now = time.monotonic()
+            if record is self._bypass:
+                delay = _PERSONAL_RETRY_DELAY if self._bypass_retry_at else record.first_retry_delay
+                self._bypass_retry_at = now + delay
+            else:
+                delay = _PERSONAL_RETRY_DELAY if self.next_retry else record.first_retry_delay
+                self.next_retry = now + delay
+        return retry
 
     async def _send(self, client, record: PersonalInput) -> bool:
         if self.current_scope(client) != record.scope:
