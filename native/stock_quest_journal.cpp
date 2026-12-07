@@ -298,6 +298,30 @@ namespace
             RC::to_utf8_string(table->GetPathName()) == path ? table : nullptr;
     }
 
+    U::UDataTable* load_cooked_quest_table(std::string_view path)
+    {
+        if (!valid_table_path(path)) return nullptr;
+        auto* type = find<U::UClass>(STR("/Script/Engine.DataTable"));
+        auto* package = type ? type->GetOuterPrivate() : nullptr;
+        auto* registry = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        auto* registry_type = find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
+        // The engine can expose the registry through its default object.
+        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        if (!package || !registry || !registry_type || !registry->IsA(registry_type) ||
+            registry->IsUnreachable() || registry->HasAnyFlags(destroyed)) return nullptr;
+        const auto wide = RC::to_wstring(path);
+        auto data = static_cast<U::UAssetRegistry*>(registry)->GetAssetByObjectPath(
+            U::FName{wide.c_str(), U::FNAME_Add}, true);
+        const auto export_separator = wide.rfind(STR('.'));
+        if (data.PackageName().ToString() != wide.substr(0, export_separator) ||
+            data.AssetName().ToString() != wide.substr(export_separator + 1) ||
+            data.AssetClassPath().GetPackageName() != package->GetFName() ||
+            data.AssetClassPath().GetAssetName() != type->GetFName()) return nullptr;
+        auto* loaded = U::UAssetRegistryHelpers::GetAsset(data);
+        return live(loaded) && loaded->GetClassPrivate() == type && loaded->GetPathName() == wide
+            ? static_cast<U::UDataTable*>(loaded) : nullptr;
+    }
+
     struct LoadedQuestTable
     {
         U::UDataTable* table;
@@ -750,8 +774,16 @@ namespace
                 return entry.quest.id == id;
             });
             const auto* local_row = quests.row->ContainerPtrToValuePtr<void>(existing);
-            const bool provisional = activation_scope && activation != photo_guest.dialogue.end() &&
-                quests.same_definition(local_row, journal::loaded_template(quests.type, id, activation->quest.table));
+            bool provisional = false;
+            if (activation_scope && activation != photo_guest.dialogue.end())
+            {
+                const auto& path = activation->quest.table;
+                const auto* source = journal::loaded_template(quests.type, id, path);
+                // The report was only queued after comparing the live row with its
+                // authored definition. Keep the same row while that table is unloaded.
+                provisional = quests.same_definition(local_row, source) || (activation->sequence &&
+                    !find<U::UObject>(RC::to_wstring(path).c_str()) && quests.valid_details(local_row));
+            }
             if (provisional)
             {
                 // A host frame can be older than the guest's activation. Keep

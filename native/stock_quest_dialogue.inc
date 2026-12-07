@@ -294,16 +294,23 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
 
     QuestMap quests;
     if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
-    const auto key = known_name(id);
     const auto* source = loaded_template(quests.type, id, path);
     if (!source)
     {
-        // The card's exact table may be in a room only the guest has loaded.
-        // Leave the receipt uncommitted so a later report can resolve that table.
         const auto object_path = RC::to_wstring(path);
-        return find<U::UObject>(object_path.c_str()) ? "stock_dialogue_template_unavailable" :
-            "stock_dialogue_template_pending";
+        if (find<U::UObject>(object_path.c_str())) return "stock_dialogue_template_unavailable";
+        // Resolve the one installed table requested by this activation. Ordinary
+        // journal snapshots and board previews never load packages on demand.
+        if (!load_cooked_quest_table(path))
+            return find<U::UObject>(object_path.c_str()) ? "stock_dialogue_template_unavailable" :
+                "stock_dialogue_template_pending";
+        if (host_save(host) != save || photo_host.visit != visit || photo_host.save.Get() != save ||
+            photo_host.world.Get() != host.world) return "stock_dialogue_scope_unavailable";
+        if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
+        source = loaded_template(quests.type, id, path);
+        if (!source) return "stock_dialogue_template_unavailable";
     }
+    const auto key = known_name(id);
     if (!key || *step > quests.final->GetPropertyValueInContainer(source))
         return "stock_dialogue_template_unavailable";
     auto* active = quests.entries.data(save);
