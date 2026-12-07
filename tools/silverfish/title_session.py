@@ -15,7 +15,7 @@ from . import native_session_exit, native_title_entry, runtime
 from .campaign import CampaignReadBusyError
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
-from .join_admission import JoinRefused
+from .join_admission import HOST_MAP_REFUSALS, JoinRefused
 from .steam_transport import SteamLobbyChanged
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
@@ -545,10 +545,13 @@ class TitleSession:
                             await asyncio.wait((task,), timeout=self._poll_interval)
                         try:
                             reason = await task
-                        except Exception:
+                        except Exception as failure:
                             if not self._resident:
                                 raise
-                            error = "session_failed"
+                            if claim.action == "join" and isinstance(failure, JoinRefused) and failure.reason is not None:
+                                error, admission_reason = "join_refused", failure.reason
+                            else:
+                                error = "session_failed"
                             break
                         if self._resident:
                             error = None
@@ -614,7 +617,7 @@ class TitleSession:
                     await self._wait_for_solo_return(original_title[0])
                 except TimeoutError:
                     if not (cleanup_proven and self._native_forms is not None
-                            and reason in native_session_exit.RECOVERY_REASONS):
+                            and (reason in native_session_exit.RECOVERY_REASONS or admission_reason in HOST_MAP_REFUSALS)):
                         raise
                     # Cleanup has finished. Keep the offer closed while the stock title catches up.
                     self._publish("waiting_title", attempt=attempt, progress="returning")
@@ -629,14 +632,17 @@ class TitleSession:
                     self._publish("stopped", attempt=attempt)
                     return False
                 if retired:
-                    if claim.action == "join" and reason in native_session_exit.GUEST_REJOIN_REASONS:
+                    if admission_reason is not None and self._native_forms is not None:
+                        self._notice = f"refusal-{admission_reason}-join"
+                    elif claim.action == "join" and reason in native_session_exit.GUEST_REJOIN_REASONS:
                         self._notice = {
                             native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED: "retry-guest-join",
                             native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED: "retry-initial-join",
                         }.get(reason, "reconnect-join")
                     else:
                         self._notice = f"recover-{claim.action}"
-                    error = "session_failed"
+                    if admission_reason is None:
+                        error = "session_failed"
                     if (reason in native_session_exit.HOST_RECOVERY_REASONS and claim.action == "host"
                             and self._native_forms is not None and plan.recover_host is not None):
                         # The recovery plan revalidates the committed checkpoint after

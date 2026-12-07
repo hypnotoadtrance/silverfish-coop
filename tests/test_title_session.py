@@ -576,11 +576,15 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         handoff.queue_form.assert_not_called()
 
     async def test_native_join_failure_returns_to_title_with_the_reason_and_can_retry(self):
-        for error, code, hint in ((JoinRefused("wipe_in_progress"), "join_refused", "after they respawn"),
-                                  (JoinRefused("host_map_unavailable"), "join_refused", "Install the same map"),
-                                  (JoinRefused("host_map_unconfirmed"), "join_refused", "could not check the host's map"),
-                                  (SteamLobbyChanged(), "steam_lobby_closed", "The Steam lobby closed")):
-            with self.subTest(code=code, reason=getattr(error, "reason", None)):
+        for error, code, hint, warm in (
+            (JoinRefused("wipe_in_progress"), "join_refused", "after they respawn", False),
+            (JoinRefused("host_map_unavailable"), "join_refused", "Install the same map", False),
+            (JoinRefused("host_map_unconfirmed"), "join_refused", "could not check the host's map", False),
+            (JoinRefused("host_map_unavailable"), "join_refused", "Install the same map", True),
+            (JoinRefused("host_map_unconfirmed"), "join_refused", "could not check the host's map", True),
+            (SteamLobbyChanged(), "steam_lobby_closed", "The Steam lobby closed", False),
+        ):
+            with self.subTest(code=code, reason=getattr(error, "reason", None), warm=warm):
                 child = Child("join")
                 saved = self.directory.resolve()
                 wire = Mock(lease=7)
@@ -597,10 +601,14 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                 forms.snapshot = title_frame
 
                 async def fail():
+                    if warm:
+                        child.ready()
+                        await self.wait(lambda: self.status().get("state") == "ready")
                     child.publish("failed", cleanup_failed=False)
                     raise error
 
-                plan = SessionPlan(fail, lambda: child.state, lambda _: False)
+                plan = SessionPlan(fail, lambda: child.state, lambda _: warm,
+                                   read_game=lambda: (child.state or {}).get("game"))
                 session = TitleSession(self.bridge, {"join": plan}, resident=True, native_forms=forms,
                                        title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
                 with patch.object(session, "_wait_for_solo_return", wraps=session._wait_for_solo_return) as returned:

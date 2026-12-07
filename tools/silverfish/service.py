@@ -35,7 +35,9 @@ from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
 from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
-from .join_admission import ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
+from .join_admission import (
+    ENROLLMENT_PENDING, ENROLLMENT_WAIT, HOST_MAP_REFUSALS, HOST_MAP_UNAVAILABLE, HOST_MAP_UNCONFIRMED, JoinRefused,
+)
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
                            GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
                            LocalCommandReplyUnavailable)
@@ -7544,7 +7546,7 @@ class Client:
                 if not self.transport.game_access:
                     reason = "host_unavailable"
                 else:
-                    reason = "host_map_unavailable" if installed is False else "host_map_unconfirmed"
+                    reason = HOST_MAP_UNAVAILABLE if installed is False else HOST_MAP_UNCONFIRMED
                 await self.transport.disconnect()
                 package = destination if native_map_preflight.valid_campaign_package(destination) else None
                 self.control.event("guest_map_preflight_refused", package=package, reason=reason)
@@ -10903,6 +10905,8 @@ class Client:
                 except native_zone_rejoin.InitialEntryFailed:
                     raise
                 except (OSError, RuntimeError) as error:
+                    if isinstance(error, JoinRefused) and error.reason in HOST_MAP_REFUSALS:
+                        raise
                     self.control.event("reconnect_retry", error_type=type(error).__name__, reason=str(error)[:200])
                     self.next_retry = time.monotonic() + self.auto_delay
             if self.stopping:

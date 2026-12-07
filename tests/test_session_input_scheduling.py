@@ -84,6 +84,36 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(area, client.allowed_maps)
         client.transport.disconnect.assert_awaited_once()
 
+    async def test_guest_reconnect_surfaces_mounted_map_refusals_without_retrying_admission(self):
+        destination = "/CommunityPack/Maps/Shelter"
+        for verdict, reason in ((False, "host_map_unavailable"), (None, "host_map_unconfirmed")):
+            with self.subTest(verdict=verdict):
+                client = self.guest(AsyncMock())
+                client.invite.update(guest_id="peer", credential="secret", game_build="build")
+                client.host_session, client.zone_epoch, client.expected_zone = "a" * 32, "b" * 32, OBSERVATORY
+                client.game_visit = (client.host_session, client.zone_epoch, OBSERVATORY)
+                client.transport.connected = False
+                client.transport.runtime_id = None
+                client.transport.game_access = True
+                client.transport.disconnect = AsyncMock()
+                client.dynamic_maps = True
+                client.bridge.process.poll.return_value = None
+                client.bridge.snapshot.return_value = {"state": "disconnected", "map": OBSERVATORY}
+                client.service_requests = AsyncMock()
+                client.guest_inventory_bootstrap.sync = AsyncMock(
+                    side_effect=AssertionError("A refused map must end reconnect before gameplay resumes"))
+                admission = {"accepted": True, "resumed": True, "session_id": client.host_session,
+                             "zone_epoch": "c" * 32, "character_id": "guest", "zone": destination}
+                with (patch.object(service, "open_admission", AsyncMock(return_value=admission)) as check,
+                      patch.object(service.native_map_preflight, "wait_for_package", AsyncMock(return_value=verdict))):
+                    with self.assertRaises(JoinRefused) as refused:
+                        await client.run_session()
+                self.assertEqual(refused.exception.reason, reason)
+                check.assert_awaited_once()
+                client.transport.disconnect.assert_awaited_once()
+                self.assertEqual(client.expected_zone, OBSERVATORY)
+                self.assertNotIn(destination, client.allowed_maps)
+
     async def test_guest_worker_failure_does_not_interrupt_session_or_leave_cleanup(self):
         client = self.guest(AsyncMock())
         client.bridge = runtime.Bridge(Path("unused"), None)
