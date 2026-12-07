@@ -87,6 +87,17 @@ async def unload_timed_room(fixture):
     assert raw == b"timed-crate-unloaded", raw
 
 
+async def restore_timed_stage(fixture, pawn):
+    deadline = time.monotonic() + 5
+    while True:
+        restored = await fixture.action(187, pawn)
+        if restored.startswith(b"stock-crate-stage-restored\t") and not restored.endswith(b"no-stage"):
+            return
+        if restored != b"crate_fixture_stage_restore_unverified" or time.monotonic() >= deadline:
+            raise AssertionError(restored)
+        await asyncio.sleep(.1)
+
+
 async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, character, pawn, checkpoint):
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
@@ -110,8 +121,6 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
         check_roll(original, character, CROSSROADS, crate)
         stock = await observe_timed_crate(fixture)
         assert stock["exhausted"] and stock["active"] and stock["persistent"], stock
-        restored = await fixture.action(187, pawn)
-        assert restored.startswith(b"stock-crate-stage-restored\t") and not restored.endswith(b"no-stage"), restored
         runtime.write_json(shared / "b-timed-crate-original-roll.json", {**identity, "roll": original, "stock": stock})
 
         guest = await wait_message(shared, "a-timed-crate-unloaded.json", identity, timeout=25)
@@ -138,6 +147,10 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
         runtime.write_json(shared / "b-timed-crate-host-away-expired.json", {**identity, "roll": original})
         early = await wait_message(shared, "a-timed-crate-expired-reloaded.json", identity, timeout=25)
         assert not early["projection_allowed"] and not early["stock"]["exhausted"], early
+        restage = (await fixture.action(197, f"timed-restage|{pawn}")).decode("ascii").split("\t")
+        assert len(restage) == 4 and restage[0] == "timed-crate-stage", restage
+        runtime.write_json(shared / "b-timed-crate-replenished-stage.json",
+                           {**identity, "position": list(map(float, restage[1:]))})
 
         def replacement():
             candidate = worker.party.get(native_loot.STATE_KEY, {}).get(crate)
@@ -154,6 +167,7 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
         stock = await observe_timed_crate(fixture)
         assert stock["crate"] == crate and stock["recreated"] and stock["exhausted"] and stock["active"], stock
         assert native_loot.published_for_host(worker, CROSSROADS).get(crate) == roll
+        await restore_timed_stage(fixture, pawn)
         runtime.write_json(shared / "b-timed-crate-replenished-ready.json", {**identity, "days": days, "stock": stock})
         await wait_message(shared, "a-timed-crate-finished.json", identity)
         assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
@@ -222,7 +236,11 @@ async def guest_timed_streamed_crate(shared, fixture, client, identity):
     runtime.write_json(shared / "a-timed-crate-active-unloaded.json", identity)
     await reload_before_host("expired", False)
     try:
-        assert await fixture.action(197, "timed-press|approach") == PRESSED
+        stage = await wait_message(shared, "b-timed-crate-replenished-stage.json", identity)
+        await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
+                                              label="the guest near the replenished timed crate")
+        pressed = await fixture.action(197, "timed-press")
+        assert pressed == PRESSED, pressed
         host = await wait_message(shared, "b-timed-crate-replenished-roll.json", identity, timeout=16)
         roll = host["roll"]
         assert host["host_unloaded"] and roll["id"] != original["id"]
@@ -233,7 +251,6 @@ async def guest_timed_streamed_crate(shared, fixture, client, identity):
         await wait_message(shared, "b-timed-crate-replenished-ready.json", identity)
         runtime.write_json(shared / "a-timed-crate-finished.json", {**identity, "roll": roll})
     finally:
-        await fixture.action(197, "timed-return")
         await unload_timed_room(fixture)
 
 

@@ -408,7 +408,7 @@ async def read_streamed_roll_status(bridge, scope, crate):
     try:
         reply = await bridge.command(REPLENISHMENT_CHECK, *scope, source, timeout=.75,
                                      update_status=False, skip_if_busy=True)
-    except (LocalCommandNotSubmitted, TimeoutError):
+    except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
         return "unavailable"
     return (reply.get(REPLENISHMENT_RESULTS) or {}).get(source, "unavailable")
 

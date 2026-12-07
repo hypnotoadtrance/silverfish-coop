@@ -1160,9 +1160,8 @@ namespace
         constexpr auto crate_class = STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C");
         static U::FWeakObjectPtr owning_world, stream_ref;
         static U::FWeakObjectPtr last_crate;
-        static U::FWeakObjectPtr local_approach;
-        static U::FVector local_position;
-        static U::FRotator local_facing;
+        static std::optional<U::FVector> approach;
+        static U::FRotator approach_facing;
         static std::wstring activation;
         static bool unloading{};
         if (owning_world.Get() != world)
@@ -1170,19 +1169,13 @@ namespace
             owning_world = world;
             stream_ref.Reset();
             last_crate.Reset();
-            local_approach.Reset();
+            approach.reset();
             activation.clear();
             unloading = false;
         }
         auto* save = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
         if (!exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
             object_field(pawn, STR("Save")) != save) return "timed-crate-save-unavailable";
-        if (!host && verb == "timed-return" && local_approach.Get() == pawn)
-        {
-            if (!pawn->K2_TeleportTo(local_position, local_facing)) return "timed-crate-local-return-unavailable";
-            local_approach.Reset();
-            return "timed-crate-local-returned";
-        }
         auto* stream = stream_ref.Get();
         if (verb == "timed-load" && !stream)
         {
@@ -1197,6 +1190,23 @@ namespace
             return "timed-crate-stream-scope-unavailable";
         const auto current = read_dock_door_stream(stream);
         if (!current) return "timed-crate-stream-read-unavailable";
+        if (verb == "timed-restage" && host && approach && unloading && !current->loaded &&
+            !current->visible && !current->level)
+        {
+            const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "timed-crate-roster-unavailable";
+            const auto& peer = roster.roster->guests.front();
+            auto* guest = peer.pawn;
+            if (!stock_actor(guest, world, 3) || peer.pawn_name != argument ||
+                peer.state != session::RosterMemberState::ready) return "timed-crate-guest-scope-unavailable";
+            auto& staged = crossroads_crate_stage;
+            if (staged.world.Get() != world || staged.driver.Get() != roster.roster->driver ||
+                staged.guest.Get() != guest || staged.connection.Get() != peer.connection)
+                return "timed-crate-restage-owner-changed";
+            if (!stock_fixture_restore_guest_pose(seat, guest, *approach, approach_facing))
+                return "timed-crate-restage-unverified";
+            return std::format("timed-crate-stage\t{:.4f}\t{:.4f}\t{:.4f}", approach->X(), approach->Y(), approach->Z());
+        }
         if (verb == "timed-unload" || (verb == "timed-load" && unloading))
         {
             const bool load = verb == "timed-load";
@@ -1267,15 +1277,6 @@ namespace
             if (!exact(box, stock_box_type) || box->GetOuterPrivate() != crate) return "timed-crate-box-unavailable";
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) return "timed-crate-box-center-unavailable";
-            if (!host && verb == "timed-press" && argument == "approach" && !local_approach.Get())
-            {
-                local_position = pawn->K2_GetActorLocation();
-                local_facing = pawn->K2_GetActorRotation();
-                const auto positioned = stock_crate_approach(pawn, pawn, crate, box, *point, false);
-                if (positioned != "stock_crate_approach_positioned") return positioned;
-                local_approach = pawn;
-                return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
-            }
             if (!host && verb == "timed-press" && argument.empty())
                 return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
             if (host && verb == "timed-stage" && !argument.empty())
@@ -1296,6 +1297,8 @@ namespace
                 const auto status = stock_crate_approach(guest, pawn, crate, box, *point, restage);
                 if (status != "stock_crate_approach_positioned") return status;
                 const auto actual = guest->K2_GetActorLocation();
+                approach = actual;
+                approach_facing = guest->K2_GetActorRotation();
                 return std::format("timed-crate-stage\t{:.4f}\t{:.4f}\t{:.4f}", actual.X(), actual.Y(), actual.Z());
             }
         }

@@ -1601,6 +1601,10 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.side_effect = command
         result = await native_loot.permit_streamed_projection(host, bridge, "guest", target)
         self.assertEqual(result, {"native_loot_projection_allowed": False})
+        host.party[native_loot.STATE_KEY][crate]["id"] = OPERATION
+        bridge.command.side_effect = LocalCommandReplyUnavailable("The read reply was lost")
+        result = await native_loot.permit_streamed_projection(host, bridge, "guest", target)
+        self.assertEqual(result, {"native_loot_projection_allowed": False})
 
     def test_compact_crate_occurrence_belongs_to_a_ready_streamed_guest(self):
         crate = (f"LootCrate_Small_BP_C /Game/Mods/Loot/Small_Crate.Small_Crate_C "
