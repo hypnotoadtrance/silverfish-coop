@@ -1578,6 +1578,15 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         host.native_recipients = lambda: {"guest": {"pawn": "exact guest pawn", "connected": True}}
         target = f"{host.zone_epoch}@{OPERATION}@{crate}"
         name = "project:" + crate
+        host.authenticated_guest = Mock(return_value=("guest", "guest"))
+        host.guest_leave_pending = Mock(return_value=False)
+        host.resident_native_host = True
+        host.enqueue_native_request = Mock(return_value={"ok": True})
+        inbound = {"action": native_loot.PROJECTION_PERMISSION, "operation_id": "6" * 32,
+                   "target": target}
+        self.assertEqual(Host.guest_request(host, "owned link", {**inbound, "zone_epoch": host.zone_epoch}),
+                         {"ok": True})
+        host.enqueue_native_request.assert_called_once_with("owned link", inbound)
 
         async def command(*args, **kwargs):
             host.party[native_loot.STATE_KEY][crate]["id"] = "5" * 32

@@ -171,6 +171,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                          native_flare.RESIDENT, *native_resident_combat.ACTIONS,
                         native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
+                        native_loot.PROJECTION_PERMISSION,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
                         native_stock_door.ACTION, *native_stock_door.PRY_ACTIONS.values(), *native_stock_switch.ACTIONS,
                         native_ladder.ACTION,
@@ -3343,7 +3344,7 @@ class Host:
             return {"ok": self.resident_drops.move(self, character, *pose)}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_ladder.ACTION,
-            native_crate_outcome.REPORT, native_loot.CLAIM,
+            native_crate_outcome.REPORT, native_loot.CLAIM, native_loot.PROJECTION_PERMISSION,
             native_loot.LOCKPICK,
             native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
@@ -3593,7 +3594,7 @@ class Host:
                 result = await native_guest_consumable.use_cooked_meal(self, bridge, character, target, request["operation_id"])
             elif action in native_guest_consumable.RESULT:
                 result = await native_guest_consumable.use(self, bridge, character, target, request["operation_id"], action=action)
-            elif action == "native-loot-inspect" and self.resident_native_host:
+            elif action == native_loot.PROJECTION_PERMISSION and self.resident_native_host:
                 result = await native_loot.permit_streamed_projection(self, bridge, character, target)
             elif action in ("native-loot-inspect", "native-loot-open", "native-loot-claim"):
                 result = await native_loot.perform(self, bridge, character, action.removeprefix("native-loot-"),
@@ -10182,7 +10183,8 @@ class Client:
         if self.stock_interaction_scope() != scope or not isinstance(roll, str) or not party.REQUEST_ID.fullmatch(roll):
             return False
         try:
-            reply = await self.gameplay_action("native-loot-inspect", uuid.uuid4().hex, f"{scope[1]}@{roll}@{crate}")
+            reply = await self.gameplay_action(native_loot.PROJECTION_PERMISSION, uuid.uuid4().hex,
+                                               f"{scope[1]}@{roll}@{crate}")
             return self.stock_interaction_scope() == scope and reply.get("native_loot_projection_allowed") is True
         except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS):
             return False
