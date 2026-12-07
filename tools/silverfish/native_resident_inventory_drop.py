@@ -38,6 +38,7 @@ MOTION_INPUT = b"native-resident-drop-motion-guest\t"
 HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
 POSE_TAG = b"SFD1"
 _POSE = struct.Struct("!16s16sQB9f")
+_POSE_MAX_AGE = .5
 HOLD_TIMEOUT = 2.0
 BODY_SETTLE_DELAY = .45
 BODY_RETRY_DELAY = 1.0
@@ -254,26 +255,52 @@ class DropMotionView:
     def __init__(self):
         self.visit = None
         self.latest = {}
+        self.pending = OrderedDict()
 
     def apply(self, drops, visit, packets, now):
         if self.visit != visit:
             self.visit = visit
             self.latest.clear()
-        active = {native_world_loot.player_drop_identity(key): key for key, row in drops.items()
-                  if not row.get("local_actor") and not row.get("stock_reference")}
+            self.pending.clear()
+        if visit is None or not (self.latest or self.pending or packets):
+            return drops
+        known = {native_world_loot.player_drop_identity(key): key for key in drops}
+        active = {identity: key for identity, key in known.items()
+                  if not drops[key].get("local_actor") and not drops[key].get("stock_reference")}
         for identity, sample in tuple(self.latest.items()):
             key = active.get(identity)
             if (key is None or sample[1] <= drops[key].get("pose_sequence", 0)
                     or (sample[2] == Motion.HELD and now - sample[0] >= HOLD_TIMEOUT)):
                 del self.latest[identity]
+        # A pose can overtake the reliable snapshot that introduces its drop.
+        # It stays inert until the same visit publishes a matching remote item.
+        for identity, sample in tuple(self.pending.items()):
+            if now - sample[0] > _POSE_MAX_AGE:
+                del self.pending[identity]
+            elif identity in known:
+                del self.pending[identity]
+                if (key := active.get(identity)) is not None and sample[1] > drops[key].get("pose_sequence", 0):
+                    self.latest[identity] = sample
         for received, data in packets:
+            if not 0 <= now - received <= _POSE_MAX_AGE:
+                continue
             try:
                 epoch, identity, sequence, motion, transform = unpack_pose(data)
             except ValueError:
                 continue
-            if (epoch == visit[1] and identity in active and 0 <= now - received <= .5
-                    and sequence > self.latest.get(identity, (0, 0))[1]):
-                self.latest[identity] = received, sequence, motion, transform
+            if epoch != visit[1]:
+                continue
+            sample = received, sequence, motion, transform
+            if (key := active.get(identity)) is not None:
+                if sequence > max(drops[key].get("pose_sequence", 0), self.latest.get(identity, (0, 0))[1]):
+                    self.latest[identity] = sample
+            elif identity not in known and sequence > self.pending.get(identity, (0, 0))[1]:
+                self.pending[identity] = sample
+                self.pending.move_to_end(identity)
+                if len(self.pending) > record.MAX_DROPS + 1:
+                    self.pending.popitem(last=False)
+        if not self.latest:
+            return drops
         rows = drops.copy()
         for identity, (_, sequence, motion, transform) in self.latest.items():
             key = active[identity]

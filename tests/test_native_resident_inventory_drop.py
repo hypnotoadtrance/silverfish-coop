@@ -134,6 +134,42 @@ class DropProtocolTests(unittest.TestCase):
         self.assertEqual(view.apply({}, visit, [], 1.9), {})
         self.assertEqual(view.latest, {})
 
+    def test_early_motion_waits_for_its_drop_and_uses_the_newest_pose(self):
+        view = drops.DropMotionView()
+        visit = SESSION, EPOCH, OBSERVATORY, GUEST
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        old = dict(POSE, position=[100, 20, 115])
+        earlier = drops.pack_pose(EPOCH, identity, 7, drops.Motion.MOVING, old)
+        newer = drops.pack_pose(EPOCH, identity, 8, drops.Motion.SETTLED, POSE)
+        rows = {OPERATION: {"pose_sequence": 6, "moving": True, "transform": old}}
+        self.assertEqual(view.apply({}, visit, [(1., newer), (1.05, earlier)], 1.1), {})
+        current = view.apply(rows, visit, [], 1.2)
+        self.assertEqual(current[OPERATION]["transform"], POSE)
+        self.assertFalse(current[OPERATION]["moving"])
+        self.assertEqual(view.pending, {})
+        self.assertEqual(rows[OPERATION]["transform"], old)
+
+    def test_early_motion_expires_and_respects_the_visit_and_stock_binding(self):
+        visit = SESSION, EPOCH, OBSERVATORY, GUEST
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        pose = drops.pack_pose(EPOCH, identity, 8, drops.Motion.MOVING, POSE)
+        old = dict(POSE, position=[100, 20, 115])
+        row = {"pose_sequence": 6, "transform": old}
+        for current_visit, current_row, now in (
+            (visit, row, 1.51),
+            ((SESSION, EPOCH, OBSERVATORY, HOST), row, 1.2),
+            (visit, {**row, "stock_reference": "world-body"}, 1.2),
+            (visit, {**row, "local_actor": HOST}, 1.2),
+            (visit, {**row, "pose_sequence": 9}, 1.2),
+        ):
+            with self.subTest(visit=current_visit, row=current_row, time=now):
+                view = drops.DropMotionView()
+                self.assertEqual(view.apply({}, visit, [(1., pose)], 1.1), {})
+                rows = {OPERATION: current_row}
+                self.assertEqual(view.apply(rows, current_visit, [], now), rows)
+                self.assertEqual(view.pending, {})
+                self.assertEqual(view.latest, {})
+
     def test_merge_reply_preserves_stock_destination_guid(self):
         slot = f"SFCoop_{OPERATION}"
         command = (SCOPE, drops.COMMAND, "claim", CHARACTER, GUEST, OPERATION, slot, GUID, CLAIM)
