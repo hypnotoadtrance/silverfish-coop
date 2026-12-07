@@ -12,10 +12,23 @@
         std::vector<U::FWeakObjectPtr> children;
     };
 
+    struct PendingResidentTrap
+    {
+        U::FWeakObjectPtr actor;
+        Clock::time_point retry{};
+    };
+
     thread_local ResidentFieldSpawn resident_field_spawn;
     thread_local U::FWeakObjectPtr resident_trap_world;
-    thread_local std::vector<U::FWeakObjectPtr> resident_pending_traps;
+    thread_local std::deque<PendingResidentTrap> resident_pending_traps;
     thread_local std::size_t resident_recover_trap{};
+
+    void queue_resident_trap(U::UObject* actor)
+    {
+        if (!actor || std::ranges::any_of(resident_pending_traps,
+            [actor](const PendingResidentTrap& pending) { return pending.actor.Get() == actor; })) return;
+        resident_pending_traps.push_back({actor});
+    }
 
     std::wstring_view resident_trap_path(U::UObject* type)
     {
@@ -129,8 +142,11 @@
             function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
         const bool host = silverfish::native_host_resume::ordinary_active();
         const bool guest = silverfish::native_guest_join::ordinary_active();
-        if (host == guest || actor->GetClassPrivate() != function->GetOuterPrivate() ||
-            !reflected::exact(actor, field_class)) return;
+        if (host == guest) return;
+        auto* stock_field = reflected::find<U::UClass>(field_class);
+        auto* type = reflected::live(actor) ? actor->GetClassPrivate() : nullptr;
+        if (!stock_field || !type || function->GetOuterPrivate() != stock_field ||
+            !type->IsChildOf(stock_field)) return;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
         if (!world || (guest && !guest_network_world(world))) return;
         auto* roster = property<U::FArrayProperty>(actor, STR("Anomalies"));
@@ -157,8 +173,7 @@
                 resident_pending_traps.clear();
                 resident_recover_trap = 0;
             }
-            resident_pending_traps.insert(resident_pending_traps.end(), resident_field_spawn.children.begin(),
-                resident_field_spawn.children.end());
+            for (const auto& actor : resident_field_spawn.children) queue_resident_trap(actor.Get());
         }
         resident_field_spawn = {};
     }
@@ -188,7 +203,7 @@
                 resident_pending_traps.clear();
                 resident_recover_trap = 0;
             }
-            resident_pending_traps.emplace_back(actor);
+            queue_resident_trap(actor);
         }
     }
 
@@ -226,17 +241,33 @@
                                 resident_field_child(actor)) ||
                             (host && family_path == electrode_class && reflected::flag(actor, STR("bReplicates")) == true &&
                                 resident_field_child(actor))))
-                        resident_pending_traps.emplace_back(actor);
+                        queue_resident_trap(actor);
             }
         }
-        for (int budget = 12; budget > 0 && !resident_pending_traps.empty(); --budget)
+        const auto now = Clock::now();
+        const auto attempts = std::min(resident_pending_traps.size(), std::size_t{12});
+        for (std::size_t index = 0; index < attempts; ++index)
         {
-            auto* value = resident_pending_traps.back().Get();
-            resident_pending_traps.pop_back();
+            auto pending = resident_pending_traps.front();
+            resident_pending_traps.pop_front();
+            auto* value = pending.actor.Get();
             if (!reflected::live_actor(value, world)) continue;
+            if (pending.retry > now)
+            {
+                resident_pending_traps.push_back(std::move(pending));
+                continue;
+            }
             auto* actor = static_cast<U::AActor*>(value);
             const auto path = resident_trap_path(actor->GetClassPrivate());
-            if (path.empty() || !silverfish::native_zone::visible_actor_level(actor, world)) continue;
+            if (path.empty()) continue;
+            // BeginPlay or the admission scan can see the actor before its
+            // level becomes visible. Keep the same weak occurrence for reveal.
+            if (!silverfish::native_zone::visible_actor_level(actor, world))
+            {
+                pending.retry = now + std::chrono::milliseconds{250};
+                resident_pending_traps.push_back(std::move(pending));
+                continue;
+            }
             const bool placed = actor->HasAnyFlags(U::RF_WasLoaded) && resident_placed_trap(path);
             if (host && (placed || resident_field_child(actor))) publish_resident_trap(actor, path, placed);
             else if (!host && (placed || resident_trap_replica(actor)))
