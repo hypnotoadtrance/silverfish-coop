@@ -2767,12 +2767,23 @@ namespace silverfish::native_zone
         return active_exit_level(actor, world, false);
     }
 
-    bool streamed_level_loaded(Unreal::UWorld* world, std::string_view package)
+    static Unreal::UObject* streamed_level(Unreal::UWorld* world, std::string_view package)
     {
-        if (!Unreal::IsInGameThreadRaw() || !live_object(world) || !world_path::package(package)) return false;
+        if (!Unreal::IsInGameThreadRaw() || !live_object(world) || !world_path::package(package)) return nullptr;
         const auto text = RC::to_wstring(package);
         const Unreal::FName name{text.c_str(), Unreal::FNAME_Find};
-        return !name.IsNone() && loaded_streaming_level(world, name);
+        return name.IsNone() ? nullptr : loaded_streaming_level(world, name);
+    }
+
+    bool streamed_level_loaded(Unreal::UWorld* world, std::string_view package)
+    {
+        return streamed_level(world, package) != nullptr;
+    }
+
+    bool streamed_level_visible(Unreal::UWorld* world, std::string_view package)
+    {
+        const auto level = streamed_level(world, package);
+        return level && level_visible(level);
     }
 
     static Unreal::AActor* lookup_level_actor(Unreal::UWorld* world, std::string_view path, bool visible, bool streamed_only)

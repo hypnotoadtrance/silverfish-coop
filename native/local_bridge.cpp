@@ -8213,10 +8213,11 @@ namespace
                 const auto path = name.substr(name.find(' ') + 1);
                 const auto package = path.substr(0, path.find('.'));
                 if (retained != resident_retained_power.end() && package != area &&
-                    !silverfish::native_zone::streamed_level_loaded(world, package) &&
+                    !silverfish::native_zone::streamed_level_visible(world, package) &&
                     door::qualified_guest(guest->host, guest->pawn, guest->save))
                 {
-                    // These exact placed devices have independent stock power controls.
+                    // The host cannot drive a hidden device, even while its level is loaded.
+                    // Retain guest power for the exact device until its host level is visible.
                     auto row = std::move(*retained);
                     const bool desired = fields[5] == "1";
                     if (row.state->powered != desired)

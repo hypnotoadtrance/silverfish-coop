@@ -67,6 +67,7 @@ namespace silverfish::native_zone
     bool visible_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     bool loaded_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     bool streamed_level_loaded(RC::Unreal::UWorld* world, std::string_view package);
+    bool streamed_level_visible(RC::Unreal::UWorld* world, std::string_view package);
     RC::Unreal::AActor* find_level_actor(RC::Unreal::UWorld* world, std::string_view path);
     RC::Unreal::AActor* find_streamed_level_actor(RC::Unreal::UWorld* world, std::string_view path, bool visible = true);
     void install_hooks();
