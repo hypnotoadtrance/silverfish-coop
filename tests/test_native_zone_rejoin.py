@@ -606,6 +606,60 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
 
 
 class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
+    async def test_reserved_travel_keeps_the_original_active_game_route(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, CITY
+        title = dict(mode="idle", state="ready", map=MENU, save_scope=scope, sequence=40,
+                     server_connection=False, remote_clients=0, **{NATIVE_RESIDENT_GUEST_STATUS: True})
+        joining = dict(title, mode="client", state="joining", sequence=41)
+        arriving = dict(joining, map=CITY, sequence=42)
+        arrived = dict(arriving, state="connected", server_connection=True, sequence=43)
+        frame = title
+        waits = []
+
+        async def wait_for(predicate, *, timeout):
+            nonlocal frame
+            waits.append(timeout)
+            if len(waits) == 1:
+                frame = arriving
+                self.assertFalse(predicate(frame))
+                raise TimeoutError
+            frame = arrived
+            self.assertTrue(predicate(frame))
+            return frame
+
+        bridge = SimpleNamespace(
+            local_bridge=object(), resident_guest_lifecycle=True, resident_guest_native_status=True,
+            process=SimpleNamespace(poll=lambda: None), snapshot=lambda: frame,
+            command=AsyncMock(return_value=joining), wait_for=AsyncMock(side_effect=wait_for),
+        )
+        transport = SimpleNamespace(
+            address=("127.0.0.1", 31000), game_access=True, connected=False, session_end=None,
+            renew_game_endpoint=AsyncMock(), game_packets_sent=2, game_packets_received=1, game_local_datagrams=2,
+            request=AsyncMock(return_value={"ok": True}),
+        )
+        client = Client(SimpleNamespace(event=Mock()), transport,
+                        {"character_id": scope, "native_zones": True}, bridge, allowed_maps=frozenset({CITY, BOROUGH}))
+        client.host_session, client.zone_epoch, client.expected_zone = visit
+        client.game_visit = session, "e" * 32, BOROUGH
+        client.needs_travel = client.native_return_retry_allowed = True
+        client.native_return_reservation = 7
+        client.refresh_gameplay = AsyncMock()
+        # The source has already reached title. Keep the first departure and join.
+        client.leave_for_rejoin = AsyncMock()
+
+        await client.reconcile_game()
+
+        self.assertEqual(waits, [10, 15])
+        client.leave_for_rejoin.assert_awaited_once_with(title, CITY)
+        transport.renew_game_endpoint.assert_awaited_once()
+        transport.request.assert_awaited_once_with({"action": "snapshot", "zone_epoch": epoch, WORLD_START: True},
+                                                   timeout=1)
+        bridge.command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000",
+                                               command_id=ANY, timeout=8)
+        self.assertEqual(client.game_visit, visit)
+        self.assertFalse(client.needs_travel)
+
     async def test_cold_join_stops_after_three_title_returns_without_a_destination_frame(self):
         session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
         character = "cccccccc-cccc-cccc-cccc-cccccccccccc"

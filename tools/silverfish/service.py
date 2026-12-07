@@ -7683,12 +7683,13 @@ class Client:
             await self.wait_game_link(timeout, visit=visit, after_sequence=sequence)
         except TimeoutError:
             state = self.last_game
-            if (resident_join and timeout == native_zone_rejoin.JOIN_WAIT and self.native_return_reservation is None
-                    and native_zone_rejoin.may_join(self, visit) and self._matches_pending_game_join(visit, state)
+            if (resident_join and native_zone_rejoin.may_join(self, visit)
+                    and self._matches_pending_game_join(visit, state)
                     and (state.get("mode"), state.get("state")) == ("client", "joining")
                     and state.get("map") in (MENU, visit[2])
                     and self.transport.game_packets_sent > 0 and self.transport.game_packets_received > 0):
-                # Keep the accepted stock attempt while its game connection is exchanging packets.
+                # A travel reservation can request an early route retry. Give the
+                # accepted stock connection time to arrive if its route is working.
                 self.control.event("native_guest_join_waiting_for_arrival", map=visit[2], zone_epoch=visit[1])
                 await self.wait_game_link(native_zone_rejoin.ACTIVE_JOIN_GRACE, visit=visit, after_sequence=sequence)
             elif not await self.empty_zone_retry.after_timeout(self, visit[1]):
