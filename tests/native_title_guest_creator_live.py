@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+import traceback
 import uuid
 from unittest.mock import patch
 
@@ -275,11 +276,12 @@ async def verify(engine, progress):
               patch.object(service, "staged_build", return_value=BUILD)):
             task = asyncio.create_task(owner.run())
             await asyncio.wait_for(ready.wait(), 15)
+            progress["step"] = "public lobby character list"
             await wait_menu("modes")
             await click("multiplayer", "multiplayer", keys=("join", "steam-public"))
             await click("steam-public", "join-steam-public", keys=("lobby-11",))
             await click("lobby-11", "join-catalogue", keys=("new-character", "character-" + EXISTING))
-            assert remote.connects == remote.reads == 1 and remote.attempt is None
+            assert remote.connects == remote.reads == 1 and remote.attempt is None, (remote.connects, remote.reads)
 
             progress["step"] = "cancel"
             cancelled, seq, lease = await enter_editor()
@@ -334,6 +336,7 @@ async def run_fixture(engine):
         result = await verify(engine, progress)
     except Exception as error:
         runtime.write_json(target, {"verified": False, "pid": engine.pid, **progress,
-                                    "type": type(error).__name__, "error": str(error)[:1400]})
+                                    "type": type(error).__name__, "error": str(error)[:1400],
+                                    "traceback": traceback.format_exc()[-3700:]})
         raise
     runtime.write_json(target, result)
