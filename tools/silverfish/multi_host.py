@@ -107,13 +107,16 @@ class MultiHost(Host):
         if member is None:
             return
         self.interrupt_departure_reports(member.character_id)
+        pending = self.enrollment.pending
+        if pending and pending.guest_id == guest_id and member.binding is None:
+            self.enrollment.cancel(pending.id)
+            # Drain any half-open stock connection before opening the next seat.
+            self.handshake_census_floor = self.last_game["sequence"]
+            self.return_waiting = None
+            self._update_native_relay()
+            if not abandoned:
+                self.control.event("native_guest_return_abandoned", guest_id=guest_id)
         if abandoned:
-            pending = self.enrollment.pending
-            if pending and pending.guest_id == guest_id:
-                self.enrollment.cancel(pending.id)
-                # The closed link can still have a stock handshake in flight.
-                self.handshake_census_floor = self.last_game["sequence"]
-                self._update_native_relay()
             self.control.event("native_guest_enrollment_abandoned", guest_id=guest_id)
         elif not intentional:
             if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and member.binding:
@@ -255,19 +258,19 @@ class MultiHost(Host):
         self._reserve_next_return()
 
     def _reserve_next_return(self) -> None:
-        self.returning_guests = [identifier for identifier in self.returning_guests
-                                if (member := self.members.get(identifier)) is not None and not member.ready]
+        returning = [member for identifier in self.returning_guests
+                     if (member := self.members.get(identifier)) is not None and not member.ready]
+        self.returning_guests = [member.guest_id for member in returning]
+        connected = [member for member in returning if member.disconnected_at is None]
         if not self.enrollment.pending and not self._return_block_reason():
             self.handshake_census_floor = None
-            for identifier in self.returning_guests:
-                member = self.members.get(identifier)
-                if member.disconnected_at is None and member.binding is None:
-                    result = self.members.reserve_returning(identifier, self.last_game)
-                    if result.state == "reserved" and result.reservation and identifier not in self.return_retried:
+            for member in connected:
+                if member.binding is None:
+                    result = self.members.reserve_returning(member.guest_id, self.last_game)
+                    if result.state == "reserved" and result.reservation and member.guest_id not in self.return_retried:
                         self.return_waiting = result.reservation.id
                     break
-        first = self.members.get(self.returning_guests[0]) if self.returning_guests else None
-        self.awaiting_zone_guest = first.character_id if first else None
+        self.awaiting_zone_guest = connected[0].character_id if connected else None
         self._update_native_relay()
 
     async def _expire_native_handshake(self, result, transport) -> None:

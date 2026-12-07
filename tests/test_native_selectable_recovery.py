@@ -204,6 +204,12 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                            kind="exit", awaiting=1, interrupted=True)
 
     async def test_stalled_return_does_not_hold_other_guests_on_the_destination(self):
+        await self.check_waiting_guest_after_return_stops(disconnect=False)
+
+    async def test_return_link_loss_releases_the_reservation_but_preserves_the_character(self):
+        await self.check_waiting_guest_after_return_stops(disconnect=True)
+
+    async def check_waiting_guest_after_return_stops(self, *, disconnect):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))
         host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
@@ -270,16 +276,32 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.observe_frame(host, bridge, relay, destination(6, good, partial, aliases=["guest"]))
         self.assertTrue(relay.connected(returning_id))
         self.assertEqual(host.enrollment.pending.guest_id, returning_id)
-        reservation, _ = host.native_handshake
-        host.native_handshake = reservation, time.monotonic() - 1
+        if disconnect:
+            await returning.disconnect()
+            async with asyncio.timeout(2):
+                while host.members.get(returning_id).disconnected_at is None:
+                    await asyncio.sleep(.01)
+            self.assertIsNone(host.native_handshake)
+            self.assertIsNone(host.return_waiting)
+            self.assertFalse(relay._native_route_permitted(returning_id))
+            self.assertTrue(relay._native_route_permitted(existing_id))
+            # The old frame is stale and may hide a half-open Unreal connection.
+            self.assertEqual(host.admit(next_request)["reason"], ENROLLMENT_PENDING)
+        else:
+            reservation, _ = host.native_handshake
+            host.native_handshake = reservation, time.monotonic() - 1
         await self.observe_frame(host, bridge, relay, destination(7, good, partial, aliases=["guest"]))
 
         self.assertFalse(relay.connected(returning_id))
         self.assertIsNone(host.enrollment.pending)
         self.assertEqual(host.roles(), source_roles)
         self.assertEqual(host.members.get(returning_id).lease_id, lease)
-        host.control.event.assert_any_call("native_guest_return_timed_out", guest_id=returning_id,
-                                           driver="d2", stage="awaiting_new_pawn")
+        if disconnect:
+            self.assertIsNone(host.awaiting_zone_guest)
+            host.control.event.assert_any_call("native_guest_return_abandoned", guest_id=returning_id)
+        else:
+            host.control.event.assert_any_call("native_guest_return_timed_out", guest_id=returning_id,
+                                               driver="d2", stage="awaiting_new_pawn")
         # An old connection which becomes ready after cancellation must never
         # bind to another character. Wait for it to leave the native census.
         await self.observe_frame(host, bridge, relay, destination(8, good, connection(4)))
