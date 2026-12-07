@@ -74,7 +74,7 @@ Steam relay carries the connection without a publicly reachable UDP port. The ho
 
 The group confirms Steam joining and Public lobby discovery in its playtests. Automated tests also cover the lobby modes, Steam's Join Game callback, and skipping the password prompt for an open lobby. Verify the updated password flow and rejoining after a guest crash in the next two-PC Steam playtest. If Steam is unavailable, check the `steam-coop-status.json` file in the current game bridge for the initialization result.
 
-If a guest stalls while entering the map, leave the co-op session and check `status.json` under the latest guest `run` folder in `%LOCALAPPDATA%\SilverfishCoop\Resident\clients`. In `recent_faults`, find the latest `native_game_join_timeout` entry. Include its `diagnostic` text and say whether the host could see the guest's pawn. Headless sessions write this event to `events.jsonl` in the same folder.
+If a guest returns to the main menu during a join, wait for **Multiplayer** to reappear before retrying. If the menu stays unavailable or map entry keeps stalling, check `status.json` under the latest guest `run` folder in `%LOCALAPPDATA%\SilverfishCoop\Resident\clients`. In `recent_faults`, find the latest `native_game_join_timeout` entry. Include its `diagnostic` text and say whether the host could see the guest's pawn. Headless sessions write this event to `events.jsonl` in the same folder.
 
 ### Network timing
 
