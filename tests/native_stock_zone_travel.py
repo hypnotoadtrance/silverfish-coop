@@ -4972,16 +4972,16 @@ async def prove_host_mounted_journal(shared, fixture, host, identity, checkpoint
         return {**frame, "fallbacks": {key: preview for key, preview in frame["fallbacks"].items()
                                        if key != MOUNTED_JOURNAL_QUEST}}
 
-    with patch.object(host.stock_quest_journal, "frame", new=without_mounted_preview):
-        advanced = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
-        assert advanced[:2] == ["stock-mounted-journal-finished", seed[2]], advanced
-        await message(shared / "a-mounted-journal-progressed.json", match, timeout=14)
-        assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
-        runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
-        await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
     assert await fixture.action(72, "mounted-board-enable") == b"stock-mounted-board-enabled"
-    runtime.write_json(shared / "b-mounted-board-enabled.json", identity)
     try:
+        with patch.object(host.stock_quest_journal, "frame", new=without_mounted_preview):
+            advanced = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
+            assert advanced[:2] == ["stock-mounted-journal-finished", seed[2]], advanced
+            await message(shared / "a-mounted-journal-progressed.json", match, timeout=14)
+            assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
+            runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
+            await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
+        runtime.write_json(shared / "b-mounted-board-enabled.json", identity)
         await message(shared / "a-mounted-board-proof.json", match, timeout=34)
         host_xp, guest_xp, shared_cash = await stock_balances()
         debt = None
