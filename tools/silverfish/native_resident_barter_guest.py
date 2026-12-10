@@ -265,8 +265,14 @@ class GuestBarter:
                 await self.task
         self.__init__()
 
+    def pending_window(self, scope):
+        exchange = self.exchange
+        if exchange is not None and exchange.screen.visit_key == scope and not self.task.done():
+            return native_trade_screen.Window(scope, "barter", exchange.screen.opened, exchange.save)
+        return None
+
     def mutation_pending(self, scope):
-        return self.exchange is not None and self.exchange.screen.visit_key == scope and not self.task.done()
+        return self.pending_window(scope) is not None
 
     async def flush_mutation(self, scope):
         if self.mutation_pending(scope):

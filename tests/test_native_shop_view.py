@@ -114,26 +114,26 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         )
         clock = Mock(return_value=100.0)
         with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
-            view.poll(client, visit, False)
+            view.poll(client, visit, ())
             send.assert_not_called()
             clock.return_value += native_trade_screen._RENEW_SECONDS
-            view.poll(client, visit, False)
+            view.poll(client, visit, ())
             await view.task
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@touch")
 
             client.last_game.clear()
-            view.poll(client, visit, True)
+            view.poll(client, visit, (native_trade_screen.Window(visit, "shop", 3),))
             self.assertEqual(send.await_count, 1)
             self.assertIsNone(view.task)
 
             client.last_game["native_resident_barter_session"] = SimpleNamespace(
                 state="ready", screen=SimpleNamespace(opened=9, visit_key=visit)
             )
-            view.poll(client, visit, False)
+            view.poll(client, visit, ())
             await view.task
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
             clock.return_value += native_trade_screen._RENEW_SECONDS
-            view.poll(client, visit, False)
+            view.poll(client, visit, ())
             await view.task
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@barter@9@touch")
 
@@ -149,26 +149,89 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 }}, gameplay_action=send)
                 clock = Mock(return_value=100.0)
                 with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
-                    view.poll(client, visit, False)
+                    view.poll(client, visit, ())
                     client.last_game.pop("native_shop_view")
-                    view.poll(client, visit, False)
+                    view.poll(client, visit, ())
                     await view.task
                     close = send.await_args
                     self.assertEqual(close.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
-                    view.poll(client, None, False)
+                    view.poll(client, None, ())
                     send.assert_awaited_once()
 
                     clock.return_value += 1
                     client.last_game["save_scope"] = next_save
-                    view.poll(client, visit, False)
+                    view.poll(client, visit, ())
                     if next_save == "c" * 32:
                         self.assertIsNotNone(view.task)
                         await view.task
                         self.assertEqual(send.await_args_list, [close, close])
-                        view.poll(client, visit, False)
+                        view.poll(client, visit, ())
                         self.assertEqual(send.await_count, 2)
                     else:
                         send.assert_awaited_once()
+
+    async def test_replacement_trader_renews_during_the_closed_windows_settlement(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        save = "c" * 32
+        old = native_trade_screen.Window(visit, "shop", 3, save)
+        new = native_trade_screen.Window(visit, "barter", 10, save)
+        view = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(view.close)
+        send = AsyncMock(return_value={})
+        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
+            "state": "ready", "stock": True, "sequence": old.sequence, "map": visit[2], "pawn": visit[3],
+        }}, gameplay_action=send)
+        clock = Mock(return_value=100.)
+        with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+            view.poll(client, visit, (old,))
+            client.last_game = {"save_scope": save, "native_resident_barter_session": SimpleNamespace(
+                state="ready", screen=SimpleNamespace(opened=new.sequence, visit_key=visit))}
+            view.poll(client, visit, (old,))
+            send.assert_not_awaited()
+            clock.return_value += native_trade_screen._RENEW_SECONDS
+            view.poll(client, visit, (old,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], new.target("touch"))
+            view.poll(client, visit, (old,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], old.target("touch"))
+
+            # A new barter confirmation must not retain the finished cash counter.
+            view.poll(client, visit, (new,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], old.target("close"))
+            self.assertEqual(send.await_count, 3)
+
+    async def test_later_cash_close_waits_for_older_cash_settlement_but_not_barter(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        save = "c" * 32
+        old = native_trade_screen.Window(visit, "shop", 3, save)
+        new = native_trade_screen.Window(visit, "shop", 5, save)
+        barter = native_trade_screen.Window(visit, "barter", 10, save)
+        view = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(view.close)
+        send = AsyncMock(return_value={})
+        screen = {"state": "ready", "stock": True, "sequence": old.sequence, "map": visit[2], "pawn": visit[3]}
+        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": screen}, gameplay_action=send)
+        clock = Mock(return_value=100.)
+        with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+            view.poll(client, visit, (old,))
+            screen["sequence"] = new.sequence
+            view.poll(client, visit, (old,))
+            del client.last_game["native_shop_view"]
+            view.poll(client, visit, (old,))
+            send.assert_not_awaited()
+
+            clock.return_value += native_trade_screen._CLOSE_WINDOW_SECONDS + 1
+            view.poll(client, visit, (old,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], old.target("touch"))
+            view.poll(client, visit, (barter,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], old.target("close"))
+            view.poll(client, visit, (barter,))
+            await view.task
+            self.assertEqual(send.await_args.args[2], new.target("close"))
 
     async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
@@ -289,6 +352,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         await view.poll(client, False)
         request.assert_awaited_once()
         command.assert_not_awaited()
+        self.assertEqual(view.pending_window(client, visit), native_trade_screen.Window(visit, "shop", 1, save))
         self.assertTrue(view.mutation_pending(client, visit))
         client.stock_interaction_scope.return_value = visit
         await asyncio.wait_for(view.task, 1)

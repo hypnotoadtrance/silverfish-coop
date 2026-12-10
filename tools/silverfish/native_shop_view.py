@@ -142,7 +142,7 @@ class ShopView:
     def __init__(self):
         self.task = None
         self.loading_screen = None
-        self.settling_visit = None
+        self.settling_window = None
         self.pending = None
         self.rendered = None
         self.refresh_after = 0.0
@@ -235,12 +235,21 @@ class ShopView:
         elif events or self.pending or self.stock_catalog:
             self.task = asyncio.create_task(self.sync(client, active, events=events))
 
+    def pending_window(self, client, visit):
+        window = self.settling_window
+        if window is not None and window.visit == visit:
+            return window
+        game = client.last_game
+        view = game.get("native_shop_view", {})
+        sequence = view.get("sequence")
+        if (view.get("stock") and view.get("state") in {"buying", "selling", "unloading"}
+                and (view.get("map"), view.get("pawn")) == visit[2:]
+                and native_trade_screen.valid_sequence(sequence)):
+            return native_trade_screen.Window(visit, "shop", sequence, game.get("save_scope"))
+        return None
+
     def mutation_pending(self, client, visit):
-        if self.settling_visit == visit:
-            return True
-        view = client.last_game.get("native_shop_view", {})
-        return (view.get("stock") and view.get("state") in {"buying", "selling", "unloading"}
-                and (view.get("map"), view.get("pawn")) == visit[2:])
+        return self.pending_window(client, visit) is not None
 
     async def flush_mutation(self, client, visit):
         if self.task is not None and visit and self.mutation_pending(client, visit):
@@ -289,13 +298,14 @@ class ShopView:
             self._validate_selection(kind, scope, guid, price, view)
             if kind == "open" and resident:
                 self.loading_screen = scope
+            visit = (*epoch, area, pawn)
+            if kind != "open":
+                self.settling_window = native_trade_screen.Window(visit, "shop", sequence, game.get("save_scope"))
             if kind == "unload":
-                self.settling_visit = (*epoch, area, pawn)
                 await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
                 return
             catalog = None
             if kind in {"buy", "sell"}:
-                self.settling_visit = (*epoch, area, pawn)
                 action = f"native-finite-shop-{kind}"
                 options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
                 if resident:
@@ -307,7 +317,7 @@ class ShopView:
                 try:
                     if resident:
                         result = await native_menu_transaction.request(
-                            client, self.settling_visit, game.get("save_scope"), send, pending=PENDING)
+                            client, visit, game.get("save_scope"), send, pending=PENDING)
                     else:
                         result = await send()
                 except ValueError as error:
@@ -321,7 +331,7 @@ class ShopView:
                     client.control.event("native_shop_view_sold" if kind == "sell" else "native_shop_view_purchased",
                                          operation_id=operation, catalog_in_reply=catalog is not None,
                                          **{TRADE_REPORTS[action]: result[TRADE_REPORTS[action]]})
-                self.settling_visit = None
+                self.settling_window = None
             await self._render(client, scope, operation, event, catalog=catalog, opening=kind == "open")
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
             self.rendered = None
@@ -332,7 +342,7 @@ class ShopView:
                     await client.bridge.command(UNAVAILABLE, str(sequence), str(event), area, *reason, timeout=2)
         finally:
             self.loading_screen = None
-            self.settling_visit = None
+            self.settling_window = None
 
     @staticmethod
     def _screen_current(client, scope):

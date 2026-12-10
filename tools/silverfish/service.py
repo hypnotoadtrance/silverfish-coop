@@ -11163,9 +11163,10 @@ class Client:
                 await self.npc_barter_view.sync(self, active and not self.stopping and time.monotonic() - self.gameplay_seen < 2)
             if self.trade_presence is not None and active and resident_guest and not self.stopping:
                 visit = self.stock_interaction_scope()
-                settling = visit and (self.shop_view.mutation_pending(self, visit)
-                                      or self.resident_barter_view.mutation_pending(visit))
-                self.trade_presence.poll(self, visit, settling)
+                if visit is not None:
+                    settling = (self.shop_view.pending_window(self, visit),
+                                self.resident_barter_view.pending_window(visit))
+                    self.trade_presence.poll(self, visit, settling)
             if active and resident_guest and self.last_game.get("map") == native_resident_sewer.CISTERN:
                 await self.sewer_view.sync(self, self.bridge.resident_sewer_events())
             if self.mosby_station:

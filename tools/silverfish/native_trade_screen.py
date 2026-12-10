@@ -64,6 +64,7 @@ class PendingClose:
     operation: str
     expires: float
     retry_at: float
+    next_touch: float
 
 
 class GuestPresence:
@@ -103,9 +104,9 @@ class GuestPresence:
     async def _send_close(self, client, pending):
         window = pending.window
         closed = await self._send(client, window, "close", pending.operation)
-        if self.pending_close.get(window.kind) is pending:
+        if self.pending_close.get(window) is pending:
             if closed:
-                del self.pending_close[window.kind]
+                del self.pending_close[window]
             else:
                 pending.retry_at = time.monotonic() + _CLOSE_RETRY_SECONDS
 
@@ -120,20 +121,46 @@ class GuestPresence:
         observed = self._window(client.last_game, visit)
         if self.window is not None and (self.window.visit, self.window.save) != (visit, save):
             self.window = None
-        for kind, earlier in tuple(self.pending_close.items()):
-            if (earlier.window.visit, earlier.window.save) != (visit, save) or now >= earlier.expires:
-                del self.pending_close[kind]
-        if observed != self.window and (self.window is None or not settling):
+        settling = {window for window in settling
+                    if window is not None and (window.visit, window.save) == (visit, save)}
+        sequences = {window.kind: window.sequence for window in settling}
+
+        def waiting(window):
+            # A later close can tombstone an older reservation of the same kind.
+            return window.sequence >= sequences.get(window.kind, MAX_SEQUENCE + 1)
+
+        for window, earlier in tuple(self.pending_close.items()):
+            if (window.visit, window.save) != (visit, save) or window == observed:
+                del self.pending_close[window]
+            elif waiting(window):
+                earlier.expires = now + _CLOSE_WINDOW_SECONDS
+            elif now >= earlier.expires:
+                del self.pending_close[window]
+        if observed != self.window:
             if self.window is not None:
-                self.pending_close[self.window.kind] = PendingClose(
-                    self.window, uuid.uuid4().hex, now + _CLOSE_WINDOW_SECONDS, now)
+                window = self.window
+                for earlier in tuple(self.pending_close):
+                    if earlier.kind == window.kind and earlier.sequence < window.sequence and earlier not in settling:
+                        del self.pending_close[earlier]
+                self.pending_close[window] = PendingClose(
+                    window, uuid.uuid4().hex, now + _CLOSE_WINDOW_SECONDS, now, self.next_touch)
             self.window = observed
             self.next_touch = now + _RENEW_SECONDS
 
         if self.task is not None:
             return
+        # A finished window can release its trader even while another window
+        # is open or settling. Only renew a closed screen during its own settlement.
+        for pending in self.pending_close.values():
+            if not waiting(pending.window) and now >= pending.retry_at:
+                self.task = asyncio.create_task(self._send_close(client, pending))
+                return
         if self.window is not None and now >= self.next_touch:
             self.task = asyncio.create_task(self._send(client, self.window, "touch", uuid.uuid4().hex))
             self.next_touch = now + _RENEW_SECONDS
-        elif pending := next((close for close in self.pending_close.values() if now >= close.retry_at), None):
-            self.task = asyncio.create_task(self._send_close(client, pending))
+            return
+        for pending in self.pending_close.values():
+            if pending.window in settling and now >= pending.next_touch:
+                self.task = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex))
+                pending.next_touch = now + _RENEW_SECONDS
+                return
