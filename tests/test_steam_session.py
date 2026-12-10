@@ -2215,6 +2215,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host.transport.lobby, LOBBY)
 
     async def test_confirmed_steam_lobby_closure_releases_the_running_guest(self):
+        await self._verify_steam_lobby_closure(first_arrival=False)
+
+    async def test_confirmed_steam_lobby_closure_releases_a_guest_waiting_for_first_arrival(self):
+        await self._verify_steam_lobby_closure(first_arrival=True)
+
+    async def _verify_steam_lobby_closure(self, *, first_arrival):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
         fingerprint = "e" * 64
@@ -2222,12 +2228,27 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
         await self.ready(guest.title_join.poll_invite)
         route = await guest.title_join.take_invite()
-        gameplay = SimpleNamespace(address=("127.0.0.1", 31000), connected=True, session_end=None)
+        gameplay = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=True, session_end=None)
         bridge = Mock(resident_guest_native_status=True, snapshot=Mock(return_value=None))
         bridge.process.poll.return_value = None
-        player = service.Client(Mock(), gameplay, {}, bridge, host_route_closed=lambda: guest.guest_relay_closed(route))
-        player.host_session = "a" * 32
-        player.game_visit = player.host_session, "b" * 32, OBSERVATORY
+        character = "c" * 32
+        player = service.Client(Mock(), gameplay, {"character_id": character}, bridge,
+                                host_route_closed=lambda: guest.guest_relay_closed(route))
+        visit = ("a" * 32, "b" * 32, OBSERVATORY)
+        player.host_session, player.zone_epoch, player.expected_zone = visit
+        if first_arrival:
+            player.pending_game_join = visit, 41, None
+            player.refresh_gameplay = AsyncMock()
+            bridge.snapshot.return_value = {
+                "mode": "client", "state": "joining", "map": runtime.MENU, "sequence": 42,
+                "save_scope": character, "server_connection": False, "remote_clients": 0,
+                runtime.NATIVE_RESIDENT_GUEST_STATUS: True,
+            }
+            async def wait_for(condition, *, timeout):
+                return await runtime.Bridge.wait_for(bridge, condition, timeout=timeout, interval=.01)
+            bridge.wait_for = AsyncMock(side_effect=wait_for)
+        else:
+            player.game_visit = visit
         player.service_requests = AsyncMock()
         async with guest.playing(route.host, route.port, role="guest",
                                  guest_stop_reason=lambda: player.session_stop_reason):
@@ -2247,7 +2268,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             )
             await self.ready(lambda: guest.transport.lobby is None)
             self.assertTrue(gameplay.connected, "QUIC has not timed out yet")
-            await asyncio.wait_for(player.run_session(), 1)
+            if first_arrival:
+                await asyncio.wait_for(player.wait_game_link(18, visit=visit, after_sequence=41), 1)
+                self.assertIsNone(player.game_visit)
+            else:
+                await asyncio.wait_for(player.run_session(), 1)
             self.assertEqual(player.session_stop_reason, native_session_exit.HOST_UNREACHABLE)
             player.control.event.assert_called_once_with(native_session_exit.HOST_UNREACHABLE,
                                                         disconnected_seconds=0.0, host_route_closed=True)

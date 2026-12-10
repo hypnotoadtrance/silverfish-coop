@@ -31,7 +31,7 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
             guest_inventory_bootstrap=SimpleNamespace(hydrated=None), initial_entry_retry=self.retry,
             transport=SimpleNamespace(game_access=True, connected=False),
             bridge=SimpleNamespace(snapshot=Mock(), wait_for=AsyncMock()), control=SimpleNamespace(event=Mock()),
-            check_host_end=Mock(return_value=False), empty_zone_retry=Mock(),
+            check_host_end=Mock(return_value=False), empty_zone_retry=Mock(), host_route_closed=None,
             leave_for_rejoin=AsyncMock(), open_game_link=AsyncMock(), _complete_game_link=Mock(),
         )
 

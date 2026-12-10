@@ -29,6 +29,12 @@ _PROGRESS = {"starting", "character_creation", "waiting_for_host", "hosting", "c
 _TITLE_ACTIVE = {"waiting_title", "offered", "starting", "ready", "failed"}
 _TITLE_EVENTS = {"ready", "stopped", "failed", "cleanup_unverified"}
 _TITLE_RETURN_WAIT = 2.0
+_GUEST_RECOVERY_NOTICES = {
+    native_session_exit.HOST_INTERRUPTED: "recover-join",
+    native_session_exit.HOST_UNREACHABLE: "reconnect-join",
+    native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED: "retry-guest-join",
+    native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED: "retry-initial-join",
+}
 
 
 @dataclass(frozen=True)
@@ -611,8 +617,9 @@ class TitleSession:
         # Require fresh unowned title frames after any interrupted recovery in this window.
         recovery_before_status = (claim.recover_host and not current and child_generation is None
                                   and error in {"launch_failed", "startup_stalled", "startup_timeout", "start_cancelled"})
+        reason = status.get("stop_reason")
+        join_notice = _GUEST_RECOVERY_NOTICES.get(reason) if claim.action == "join" and isinstance(reason, str) else None
         if self._resident and (cleanup_proven or recovery_before_status):
-            reason = status.get("stop_reason")
             try:
                 try:
                     await self._wait_for_solo_return(original_title[0])
@@ -635,11 +642,8 @@ class TitleSession:
                 if retired:
                     if admission_reason is not None and self._native_forms is not None:
                         self._notice = f"refusal-{admission_reason}-join"
-                    elif claim.action == "join" and reason in native_session_exit.GUEST_REJOIN_REASONS:
-                        self._notice = {
-                            native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED: "retry-guest-join",
-                            native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED: "retry-initial-join",
-                        }.get(reason, "reconnect-join")
+                    elif join_notice is not None:
+                        self._notice = join_notice
                     else:
                         self._notice = f"recover-{claim.action}"
                     if admission_reason is None:
@@ -660,9 +664,8 @@ class TitleSession:
             elif error != "start_cancelled":
                 self._notice = f"start-{claim.action}"
                 if self._native_forms is not None:
-                    if (claim.action == "join" and cleanup_proven
-                            and status.get("stop_reason") == native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED):
-                        self._notice = "retry-initial-join"
+                    if cleanup_proven and join_notice is not None:
+                        self._notice = join_notice
                     elif error == "steam_lobby_closed":
                         self._notice = "steam-closed-join"
                     elif admission_reason is not None:

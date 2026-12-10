@@ -7782,7 +7782,8 @@ class Client:
             self.control.event("native_guest_join_returned_to_title", zone_epoch=visit[1], map=visit[2])
 
         def finished(state):
-            if not native_zone_rejoin.may_join(self, visit):
+            if (not native_zone_rejoin.may_join(self, visit)
+                    or self.host_route_closed is not None and self.check_host_unreachable()):
                 return True
             if (state.get(NATIVE_RESIDENT_GUEST_STATUS) is True
                     and (after_sequence is None or state.get("sequence", -1) >= after_sequence)):
@@ -8044,12 +8045,14 @@ class Client:
         return False
 
     def check_host_unreachable(self) -> bool:
-        if (self.suspended or not self.host_session or self.game_visit is None
+        if (self.stopping or self.suspended or not self.host_session
                 or self.bridge.resident_guest_native_status is not True):
             self.host_link_lost_at = None
             return False
         route_closed = self.host_route_closed is not None and self.host_route_closed()
-        if self.transport.connected and not route_closed:
+        # Before the first arrival, wait for the normal startup deadline unless
+        # the authenticated Steam route has definitively closed.
+        if not route_closed and (self.game_visit is None or self.transport.connected):
             self.host_link_lost_at = None
             return False
         now = time.monotonic()

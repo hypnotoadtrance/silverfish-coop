@@ -931,6 +931,14 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
         await self._verify_guest_join_recovery("host_unreachable", "reconnect-join", "Could not reconnect")
 
+    async def test_host_loss_before_first_arrival_reopens_join_with_recovery_notice(self):
+        await self._verify_guest_join_recovery("host_unreachable", "reconnect-join",
+                                               "Could not reconnect", before_ready=True)
+
+    async def test_host_interruption_before_first_arrival_reopens_join_with_recovery_notice(self):
+        await self._verify_guest_join_recovery("host_session_interrupted", "recover-join",
+                                               "The session ended unexpectedly", before_ready=True)
+
     async def test_guest_title_retry_exhaustion_reopens_join_routes(self):
         await self._verify_guest_join_recovery("guest_title_retry_exhausted", "retry-guest-join", "Your game returned")
 
@@ -1011,7 +1019,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             child.publish("starting")
             child.started.set()
             await child.finish.wait()
-            if before_ready:
+            if reason == "native_guest_initial_attachment_failed":
                 child.publish("failed", stop_reason=reason, cleanup_failed=False)
                 raise RuntimeError("The game could not finish joining after repeated attempts")
             child.publish("stopped", stop_reason=reason)
