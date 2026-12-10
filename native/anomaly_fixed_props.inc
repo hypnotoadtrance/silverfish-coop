@@ -72,11 +72,17 @@
         const bool fixed_graph = binding_name == fixed_prop_name &&
             std::ranges::find(fixed_prop_events, name) != fixed_prop_events.end() && binding->GetPathName() == fixed_prop &&
             type->IsChildOf(static_cast<U::UClass*>(binding));
-        const bool tank_graph = type->GetFName() == standing_tank_name &&
-            (name == receive_tick || std::ranges::find(canister_events, name) != canister_events.end()) &&
-            type->GetPathName() == standing_tank_class &&
-            (binding == type || (name != receive_tick && binding->GetPathName() == physics_prop));
+        const auto* tank = !fixed_graph ? standing_tank_family(type) : nullptr;
+        const bool tank_graph = tank && (name == receive_tick || std::ranges::find(canister_events, name) != canister_events.end()) &&
+            (binding == tank || (name != receive_tick && binding->GetPathName() == physics_prop)) &&
+            actor->GetFunctionByNameInChain(name) == function;
         if (!fixed_graph && !tank_graph) return false;
+        if (tank_graph)
+        {
+            auto* mesh = object(actor, STR("PropMesh"));
+            if (!reflected::exact(mesh, fixed_mesh_component) || mesh->GetOuterPrivate() != actor ||
+                mesh != object(actor, STR("RootComponent"))) return false;
+        }
         auto* world = destructible_world(static_cast<U::AActor*>(actor));
         if (!guest_network_world(world) || !qualifying_fixed(actor, world)) return false;
         call.PreventOriginalFunctionCall();
@@ -119,7 +125,7 @@
         const bool streamed = actor->GetLevel() != object(world, STR("PersistentLevel"));
         auto id = RC::to_utf8_string(streamed ? actor->GetPathName() : actor->GetName());
         if (!fixed_identity(id) || streamed != id.starts_with('/')) return;
-        const bool standing = actor->GetClassPrivate()->GetFName() == standing_tank_name;
+        const bool standing = standing_tank_family(actor->GetClassPrivate()) != nullptr;
         auto* mesh = owned_fixed_component(actor, standing ? STR("PropMesh") : STR("StaticMesh"), fixed_mesh_component);
         auto* destroyed = property<U::FBoolProperty>(actor, STR("Destroyed"));
         auto* health = property<U::FNumericProperty>(actor, STR("Health"));

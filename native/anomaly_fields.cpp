@@ -891,9 +891,22 @@ namespace
         return 1;
     }
 
+    U::UClass* standing_tank_family(U::UClass* type)
+    {
+        for (auto* current = type; current; current = current->GetSuperClass())
+        {
+            if (current->GetFName() == standing_tank_name && current->GetPathName() == standing_tank_class)
+                return current;
+            const U::TFieldRange<U::UFunction> functions(current, U::EFieldIterationFlags::None);
+            if (!current->HasAnyClassFlags(U::CLASS_CompiledFromBlueprint) || begin(functions) != end(functions))
+                break;
+        }
+        return nullptr;
+    }
+
     bool fixed_prop_class(U::UObject* type)
     {
-        if (type && type->GetFName() == standing_tank_name) return type->GetPathName() == standing_tank_class;
+        if (standing_tank_family(U::Cast<U::UClass>(type))) return true;
         auto* base = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, fixed_prop);
         return type && base && static_cast<U::UClass*>(type)->IsChildOf(base);
     }
@@ -2141,14 +2154,14 @@ namespace
         const auto name = function->GetFName();
         if (name == receive_tick)
         {
-            // Only the stock prop and teleporter classes below suppress a directly owned Blueprint tick.
+            // The resident standing tank guard also checks the inherited stock tick.
             if (guest_session && !U::IsInGameThreadRaw()) return;
             const auto* owner = function->GetOuterPrivate();
             if (!owner) return;
             const auto owner_name = owner->GetFName();
             if ((owner_name != fuel_drum && owner_name != standing_tank_name &&
                  owner_name != roaming_teleport && owner_name != lingering_teleport) ||
-                actor->GetClassPrivate() != owner) return;
+                (actor->GetClassPrivate() != owner && (guest_session || owner_name != standing_tank_name))) return;
         }
         if (name == update_storm_track || name == rain_lightning_strike)
         {

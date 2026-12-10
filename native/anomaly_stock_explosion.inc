@@ -321,8 +321,9 @@
             auto* origin = U::Cast<U::AActor>(candidate.source.Get());
             if (!candidate.call || candidate.blast || !origin || candidate.world.Get() != world) continue;
             const bool placed_mine = candidate.kind == ExplosionSource::placed_mine;
-            if (!explosion_authority(origin, placed_mine ? origin->GetWorld() : world) ||
-                (placed_mine && destructible_world(origin) != world)) continue;
+            const bool scoped_placement = placed_mine || candidate.kind == ExplosionSource::standing_tank;
+            if (!explosion_authority(origin, scoped_placement ? origin->GetWorld() : world) ||
+                (scoped_placement && destructible_world(origin) != world)) continue;
             auto sampled = candidate.kind == ExplosionSource::grenade
                 ? read_grenade_blast(actor) : read_explosion(actor, candidate.expected);
             if (!sampled) continue;
@@ -396,7 +397,8 @@
         }
         else
         {
-            if (owner != type || !actor->HasAnyFlags(U::RF_WasLoaded)) return;
+            const auto* tank = standing_tank_family(type);
+            if (owner != (tank ? tank : type) || !actor->HasAnyFlags(U::RF_WasLoaded)) return;
             const auto expected_graph = graph != explosion_prop_graphs.end()
                 ? std::optional{static_cast<std::size_t>(graph - explosion_prop_graphs.begin())} : std::nullopt;
             if (expected_graph)
@@ -413,7 +415,7 @@
                 media = blast_media::find("canister");
                 kind = ExplosionSource::propane;
             }
-            else if (type->GetFName() == standing_tank_name && type->GetPathName() == standing_tank_class)
+            else if (tank)
             {
                 if (expected_graph && *expected_graph != 2) return;
                 media = blast_media::find("fixedtank");
@@ -423,10 +425,11 @@
         }
         auto* source = static_cast<U::AActor*>(actor);
         auto* actor_world = source->GetWorld();
-        auto* world = kind == ExplosionSource::placed_mine ? destructible_world(source) : actor_world;
+        const bool standing = kind == ExplosionSource::standing_tank;
+        auto* world = kind == ExplosionSource::placed_mine || standing ? destructible_world(source) : actor_world;
         if (!resident_listen_world(world) || !explosion_authority(source, actor_world) ||
-            ((kind == ExplosionSource::propane || kind == ExplosionSource::standing_tank) &&
-                !placed_canister(source, world))) return;
+            (kind == ExplosionSource::propane && !placed_canister(source, world)) ||
+            (standing && source->GetOuterPrivate() != source->GetLevel())) return;
         remember_explosion_call(call, source, world, media, kind);
     }
 
@@ -484,21 +487,21 @@
         if (actors.Num() != 1 || element->GetObjectPropertyValue(actors.GetRawPtr(0)) != origin) return;
         auto* world = origin->GetWorld();
         if (!resident_listen_world(world) || !explosion_authority(origin, world) || !qualifying_fixed(origin, world) ||
-            origin->GetClassPrivate()->GetFName() == standing_tank_name) return;
+            standing_tank_family(origin->GetClassPrivate())) return;
         auto* mesh = owned_fixed_component(origin, STR("StaticMesh"), fixed_mesh_component);
         if (!mesh || mesh != object(origin, STR("RootComponent"))) return;
         const auto center = owned_component_point(origin, STR("FX_Center"));
         StockExplosion blast{{}, scale->GetPropertyValueInContainer(arguments), volume->GetPropertyValueInContainer(arguments)};
         std::memcpy(blast.point.data(), location->ContainerPtrToValuePtr<void>(arguments), sizeof(blast.point));
         if (!center || !close_explosion_point(*center, blast.point)) return;
-        const auto path = origin->GetClassPrivate()->GetPathName();
-        if (path == STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Explosive_PowerBox.Prop_Explosive_PowerBox_C"))
-            blast.media = blast_media::find("powerbox");
-        else if (path == STR("/Game/Assets/StaticMeshes/Mesh_Props/Z_TestExplosiveObject.Z_TestExplosiveObject_C"))
-            blast.media = blast_media::find("fixedfire");
-        else blast.media = blast_media::find("fixedtank");
-        if (valid_stock_explosion(blast) && matching_explosion_media(*blast.media, value(pfx), value(sfx), value(attenuation)))
+        for (const auto kind : {"powerbox", "fixedfire", "fixedtank"})
+        {
+            blast.media = blast_media::find(kind);
+            if (!valid_stock_explosion(blast) || !matching_explosion_media(*blast.media, value(pfx), value(sfx), value(attenuation)))
+                continue;
             remember_explosion_call(call, origin, world, blast.media, ExplosionSource::fixed_library, blast);
+            break;
+        }
     }
 
     void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast, std::string_view origin)
