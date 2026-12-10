@@ -310,6 +310,8 @@ For remote avatars, reuse the stock NPC poses and animations for actions that NP
 
 ## Steam title and save routing
 
+Show verified names and character controls as soon as the Join or Manage Saves list is ready. Steam portrait lookups belong to the displayed list, and late images preserve focus and pending button input.
+
 After Steam accepts a guest's lobby entry, wait for its owner, build, campaign marker, and complete membership before opening the title relay. The running guest recovery uses the same checks and keeps its existing endpoint. It starts as soon as the title hands off a verified route, before the optional timing collector takes its first sample. A confirmed change to the selected Public lobby or pinned campaign is rejected. Preserve newer Steam invites received during a title lookup so cancelling an earlier draft leaves the newer invite available.
 
 The target is the original Steam installation and one running game process per player. The stock title offers Singleplayer and Multiplayer. Both modes use the player's existing graphics, audio, input, and other local preferences. Singleplayer uses its existing campaign save path. Multiplayer selects the private co-op campaign save directory before opening Host or Join and keeps that selection through play, checkpointing, and travel. Returning to Singleplayer requires closing the co-op network session, draining its saves, and restoring the stock title's save selection.
