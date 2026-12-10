@@ -672,9 +672,11 @@ class SteamTransport:
             self._local_lobby_exit = change, now + _RELAY_ABSENCE_GRACE
         if self._local_lobby_exit is not None:
             local_change, expires = self._local_lobby_exit
+            # Confirm the departure using a populated roster or a lost owner lookup.
+            left = self.api.local_id not in members and (bool(members) or owner != self._owner)
             if now >= expires:
                 self._local_lobby_exit = None
-            elif self.api.local_id not in members:
+            elif left:
                 retry = (self.lobby if self._guest is not None and local_change & (_ROSTER_LEFT | _ROSTER_DISCONNECTED)
                          and not local_change & _ROSTER_DENIED else None)
                 retain_guest = (retry is not None and self._running_guest_route is not None

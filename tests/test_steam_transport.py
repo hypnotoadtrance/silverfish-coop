@@ -1106,6 +1106,43 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 game.sendto(b"reply after reconnect", source)
                 self.assertEqual((await client_inbox.receive())[0], b"reply after reconnect")
 
+    async def test_empty_membership_read_does_not_confirm_local_departure(self):
+        platform = Platform()
+        host, guest = await self.start(platform.client(HOST)), await self.start(platform.client(GUEST))
+        _, game_inbox, host_address = await self.bind()
+        await host.host(host_address[1], fingerprint=FINGERPRINT)
+        route = await guest.join(LOBBY)
+        client, _, _ = await self.bind()
+        endpoint = guest._guest
+        client.sendto(b"initial", (route.host, route.port))
+        _, source = await game_inbox.receive()
+
+        departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, relay._ROSTER_DISCONNECTED)
+        async with guest.maintain_guest_relay(route):
+            with patch.object(guest.api, "lobby_members", return_value=()):
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+                self.assertEqual(guest.lobby, LOBBY)
+                self.assertIs(guest._guest, endpoint)
+                self.assertFalse(guest._allowed(HOST))
+                self.assertFalse(guest._running_guest_departure.is_set())
+                self.assertEqual(guest.api.left, [])
+
+            guest._refresh_roster()
+            client.sendto(b"resumed", (route.host, route.port))
+            self.assertEqual(await game_inbox.receive(), (b"resumed", source))
+
+            # The next read can also confirm that this departure was genuine.
+            platform.members.remove(GUEST)
+            guest._refresh_roster()
+            self.assertIsNone(guest.lobby)
+            self.assertIs(guest._guest, endpoint)
+            self.assertEqual(guest.api.left, [LOBBY])
+            await asyncio.wait_for(guest._running_guest_departure.wait(), 1)
+            async with asyncio.timeout(2):
+                while not guest._allowed(HOST):
+                    await asyncio.sleep(.01)
+            self.assertEqual(guest._guest.get_extra_info("sockname"), (route.host, route.port))
+
     def test_lobby_departure_or_sustained_absence_releases_established_flow(self):
         for explicit_departure in (False, True):
             with self.subTest(explicit_departure=explicit_departure):
