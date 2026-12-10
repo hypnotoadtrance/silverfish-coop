@@ -352,6 +352,15 @@ class NativeGuestRequest:
     transport_current: Callable[[], bool] | None
 
 
+@dataclass(frozen=True, slots=True)
+class BlackStoneCheckpoint:
+    visit: str
+    scope: tuple[str, str | None, str | None, str | None]
+    guid: str
+    entry: str
+    picked_at: float
+
+
 class NativeRequestQueue:
     """Bound the shared FIFO while reserving room for each ready guest's input."""
 
@@ -506,6 +515,7 @@ class Host:
         self.pending_board_contract: native_board_contract.PendingContract | None = None
         self.resident_matrix_mutating = None
         self.resident_dream_uncommitted = None
+        self.resident_black_stone_checkpoint: BlackStoneCheckpoint | None = None
         self.resident_dream_presenting = False
         # None means clean. Pending host changes record whether they need typed readback.
         self.pending_host_save: bool | None = None
@@ -2821,12 +2831,12 @@ class Host:
                 self.control.event("native_nothing_overlap", id=trip["id"], accepted=bool(requested), pawn=local)
         now = time.time()
         stone = self.last_game.get("native_black_stone", {})
+        verified = self.resident_black_stone_checkpoint if self.resident_native_host else None
         stone_status = stone.get("status", "")
-        if trip["destination"] == BLACK_OCEAN and (stone_status == "pickup_receipt_expired"
+        if not verified and trip["destination"] == BLACK_OCEAN and (stone_status == "pickup_receipt_expired"
                 or stone_status.startswith("stock_pickup_") and stone_status != "stock_pickup_pending"):
             if self.resident_native_host:
                 self.native_checkpoint_unsafe = True
-                self.resident_dream_uncommitted = trip["id"]
                 return {"ok": False, "error": stone_status, "pending": True}
             self.native_checkpoint_unsafe = self.stopping = True
             raise RuntimeError(f"The stock Black Stone outcome could not be verified ({stone_status})")
@@ -2835,23 +2845,27 @@ class Host:
                             and stone.get("entry") in ("stock_f", "fixture") and native_gold.valid_guid(stone.get("guid"))
                             and stone.get("pawn") == self.last_game.get("pawns", {}).get("local", {}).get("name")
                             and previously_collected.get("visit_id") != trip["id"])
-        if picked_stone or self.last_game["native_dream_isolation"]["early_requested"]:
-            candidate = native_dream.accelerate(self.party, now)
-            if picked_stone:
+        if picked_stone and self.resident_native_host and verified is None:
+            verified = BlackStoneCheckpoint(trip["id"], self.native_request_visit(), stone["guid"], stone["entry"], now)
+            self.resident_black_stone_checkpoint = verified
+        if verified or picked_stone or self.last_game["native_dream_isolation"]["early_requested"]:
+            if verified and (verified.visit != trip["id"] or verified.scope != self.native_request_visit()):
+                return {"ok": False, "error": "native_black_stone_checkpoint_scope_changed", "pending": True}
+            candidate = native_dream.accelerate(self.party, verified.picked_at if verified else now)
+            if verified or picked_stone:
                 if candidate is self.party:
                     candidate = party.load_party(self.party)
-                receipt = {"visit_id": trip["id"], "guid": stone["guid"], "entry": stone["entry"]}
+                guid, entry = (verified.guid, verified.entry) if verified else (stone["guid"], stone["entry"])
+                receipt = {"visit_id": trip["id"], "guid": guid, "entry": entry}
                 candidate["native_black_stone_pickup"] = receipt
-                if self.resident_native_host:
-                    self.resident_dream_uncommitted = trip["id"]
                 self.native_checkpoint_unsafe = True
                 revision = await self.checkpoint_native(bridge, candidate)
                 self.party = candidate
+                self.resident_black_stone_checkpoint = None
                 self.native_checkpoint_unsafe = False
-                if self.resident_native_host:
-                    self.resident_dream_uncommitted = None
                 self.control.event("native_black_stone_pickup_committed", revision=revision, **receipt)
-                self.control.event("stardust_early_return_requested", id=trip["id"], deadline=now)
+                self.control.event("stardust_early_return_requested", id=trip["id"],
+                                   deadline=native_dream.visit(candidate)["deadline"])
             elif candidate is not self.party:
                 if not self.resident_native_host:
                     self.checkpoint(candidate)
@@ -6036,10 +6050,14 @@ class Host:
         area = self.last_game.get("map")
         if self.resident_matrix_mutating and (trip := native_matrix.pending(self.party)):
             return self.resident_matrix_mutating == trip["id"] and area == trip["source"]
-        if self.resident_dream_uncommitted and (dream := native_dream.visit(self.party)):
-            return (self.resident_dream_uncommitted == dream["id"] and dream["phase"] == "departing"
-                    and area == dream["source"])
-        return False
+        dream = native_dream.visit(self.party)
+        if not dream:
+            return False
+        if dream["phase"] == "departing":
+            return self.resident_dream_uncommitted == dream["id"] and area == dream["source"]
+        verified = getattr(self, "resident_black_stone_checkpoint", None)
+        return bool(verified and verified.visit == dream["id"] and area == dream["destination"] == BLACK_OCEAN
+                    and verified.scope == self.native_request_visit())
 
     async def service_resident_transport(self, bridge, transport) -> None:
         requests = bridge.resident_transport_requests(self.last_game)
@@ -6061,7 +6079,7 @@ class Host:
                 self.transitioning = False
             return
         dream = native_dream.visit(self.party)
-        if dream and (not self.native_checkpoint_unsafe or self.resident_dream_uncommitted == dream["id"]):
+        if dream and (not self.native_checkpoint_unsafe or self._resident_transport_owns_checkpoint()):
             if time.monotonic() < getattr(self, "_resident_transport_retry_at", 0):
                 return
             if dream["phase"] == "departing":

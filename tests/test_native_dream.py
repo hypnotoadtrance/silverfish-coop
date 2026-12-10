@@ -1,9 +1,10 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_blue, native_dream, party
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.runtime import NATIVE_RESIDENT_HOST_STATUS
 from tools.silverfish.service import Host
 from tools.silverfish.travel import (
@@ -12,6 +13,56 @@ from tools.silverfish.travel import (
 
 
 class ResidentStardustRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verified_black_stone_retries_its_checkpoint_after_reply_loss(self):
+        host = object.__new__(Host)
+        host.party = native_dream.arrived(native_dream.effects_applied(native_dream.begin(
+            party.new_party(), "AB" * 16, 1, "", OBSERVATORY, "", kind="fruiting-stardust", tarot="Tarot_BlackStag")), 100)
+        trip = native_dream.visit(host.party)
+        pawn, guid, scope = "black-ocean-host", "CD" * 16, "1" * 32
+        host.last_game = {"state": "hosting", "map": BLACK_OCEAN, "save_scope": scope,
+                          "pawns": {"local": {"name": pawn}}, NATIVE_RESIDENT_HOST_STATUS: True,
+                          "native_black_stone": {"map": BLACK_OCEAN, "pawn": pawn, "guid": guid,
+                                                 "entry": "stock_f", "status": "pickup_taken"},
+                          "native_dream_isolation": {"map": BLACK_OCEAN, "state": "ready", "early_requested": False,
+                                                     "actor": native_dream.PROFILES[BLACK_OCEAN].actor}}
+        host.control = SimpleNamespace(event=Mock(), requests=Mock(return_value=[("checkpoint", {"action": "checkpoint"})]),
+                                       respond=Mock())
+        host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
+        host.zone_epoch = "e" * 32
+        host.resident_matrix_mutating = host.resident_dream_uncommitted = host.resident_black_stone_checkpoint = None
+        host.checkpoint_native = AsyncMock(side_effect=[LocalCommandReplyUnavailable("lost capture reply"), 12])
+        bridge = SimpleNamespace(resident_transport_requests=Mock(return_value=[]))
+        clock = SimpleNamespace(time=Mock(return_value=110.), monotonic=Mock(return_value=10.))
+
+        with patch("tools.silverfish.service.time", clock):
+            await host.service_resident_transport(bridge, None)
+            await host.service_requests(bridge, None)
+            self.assertTrue(host.native_checkpoint_unsafe)
+            self.assertFalse(host.stopping)
+            self.assertNotIn("native_black_stone_pickup", host.party)
+            host.control.respond.assert_called_once_with("checkpoint", False, error="native_transaction_busy")
+
+            # A missing observation during the retry leaves the original receipt available.
+            host.last_game.pop("native_black_stone")
+            host.last_game["save_scope"] = "2" * 32
+            clock.monotonic.return_value = 12.
+            clock.time.return_value = 111.
+            await host.service_resident_transport(bridge, None)
+            self.assertFalse(host._resident_transport_owns_checkpoint())
+            self.assertEqual(host.checkpoint_native.await_count, 1)
+
+            host.last_game["save_scope"] = scope
+            await host.service_resident_transport(bridge, None)
+            await host.service_resident_transport(bridge, None)
+
+        expected = {"visit_id": trip["id"], "guid": guid, "entry": "stock_f"}
+        self.assertEqual(host.party["native_black_stone_pickup"], expected)
+        self.assertEqual(native_dream.visit(host.party)["deadline"], 110.)
+        self.assertEqual(host.checkpoint_native.await_count, 2)
+        self.assertEqual(host.checkpoint_native.await_args_list[0], host.checkpoint_native.await_args_list[1])
+        self.assertIsNone(host.resident_black_stone_checkpoint)
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping)
+
     async def test_only_the_settling_dream_can_retry_under_its_checkpoint_guard(self):
         host = object.__new__(Host)
         host.party = native_dream.begin(party.new_party(), "AB" * 16, 1, "", OBSERVATORY, "")
