@@ -4,9 +4,11 @@ from .native_guest_drop_record import valid_id
 from .native_map_preflight import valid_campaign_package
 
 KEY = "native_destructible_roster"
+OVERFLOW_KEY = "native_destructible_overflow"
 RESIDENT_COMMAND = "native-resident-breakables-project"
 RESIDENT_REPLY = "native-resident-breakables-reply"
 MAX_ROSTER_BYTES = 30 * 1024
+MAX_BODY_BYTES = 2 * (MAX_ROSTER_BYTES + 1)
 _MAX_ACTORS = 512
 _ACTOR_ID = re.compile(r"[A-Za-z0-9_]{1,96}")
 _STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
@@ -41,13 +43,14 @@ class HostRoster:
         self.scope = None
         self.observed = None
         self.rows = None
+        self.overflow = None
         self.streamed = {}
 
     def observe(self, game, epoch):
         scope = game["map"], epoch
         if self.scope != scope:
             self.scope = scope
-            self.observed = self.rows = None
+            self.observed = self.rows = self.overflow = None
             self.streamed.clear()
         incoming = game.get(KEY)
         if incoming == self.observed or not valid_roster(incoming):
@@ -73,14 +76,20 @@ class HostRoster:
             size -= group_size
 
         rows = list(incoming)
+        overflow = []
         size = sum(len(actor) + 1 for actor in rows)
         for level, (group, group_size) in reversed(self.streamed.items()):
-            if level not in live and len(rows) + len(group) <= _MAX_ACTORS and size + group_size <= limit:
+            if level in live:
+                continue
+            if len(rows) + len(group) <= _MAX_ACTORS and size + group_size <= limit:
                 rows.extend(group)
                 size += group_size
+            else:
+                overflow.extend(group)
         if len(rows) != len(incoming):
             rows.sort()
         self.rows = rows
+        self.overflow = sorted(overflow) or None
         return rows
 
 
@@ -97,7 +106,7 @@ class Playback:
     def __init__(self):
         self.applied = None
 
-    async def project_resident(self, client, frame, visit):
+    async def project_resident(self, client, frame, visit, *, overflow=None):
         if visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict):
             return
         session, epoch, area, pawn = visit
@@ -105,14 +114,26 @@ class Playback:
         if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
                 or not isinstance(ids, list) or len(ids) > _MAX_ACTORS):
             return
+        extra = []
+        if overflow is not None:
+            if (not isinstance(overflow, dict) or (overflow.get("map"), overflow.get("epoch")) != (area, epoch)
+                    or not isinstance(extra := overflow.get("actors"), list) or not 0 < len(extra) <= _MAX_ACTORS):
+                return
         save_scope = client.last_game.get("save_scope")
         if not valid_id(save_scope):
             return
-        fingerprint = visit, save_scope, tuple(ids)
+        fingerprint = visit, save_scope, tuple(ids), tuple(extra)
         if self.applied == fingerprint or not valid_roster(ids):
             return
+        payload = "|".join(ids) or "-"
+        options = {}
+        if extra:
+            if not valid_roster(extra) or not all(actor.startswith("/") for actor in extra) or not set(ids).isdisjoint(extra):
+                return
+            options["catalog_body"] = f"{payload}\n{'|'.join(extra)}\n".encode("ascii")
+            payload = "@"
         result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,
-            pawn, "|".join(ids) or "-", timeout=1.5, update_status=False)
+            pawn, payload, timeout=1.5, update_status=False, **options)
         if (client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save_scope and
                 result.get("native_destructible_view") == {"map": area, "epoch": epoch}):
             self.applied = fingerprint

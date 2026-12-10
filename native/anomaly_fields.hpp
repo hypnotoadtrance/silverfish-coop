@@ -25,8 +25,10 @@ namespace silverfish::native_anomaly_fields
     void clear_ordinary_traps();
 
     // A bounded roster of intact authored breakables and covered streamed levels.
+    inline constexpr std::size_t ordinary_breakable_roster_bytes = 30 * 1024;
+    inline constexpr std::size_t ordinary_breakable_body_bytes = 2 * (ordinary_breakable_roster_bytes + 1);
     std::optional<std::string_view> ordinary_breakable_roster(RC::Unreal::UWorld* world);
-    bool apply_ordinary_breakables(RC::Unreal::UWorld* world, std::string_view roster);
+    bool apply_ordinary_breakables(RC::Unreal::UWorld* world, std::string_view roster, std::string_view overflow = {});
     void maintain_ordinary_breakables(RC::Unreal::UWorld* world);
     void clear_ordinary_breakables();
 

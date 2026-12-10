@@ -8488,7 +8488,7 @@ namespace
     }
 
     void dispatch_resident_world_roster(std::int64_t ticket, NativeCommand action, std::span<const std::string_view> fields,
-        std::string_view status, RC::Unreal::UEngine* engine)
+        std::string_view status, RC::Unreal::UEngine* engine, const std::shared_ptr<const std::string>& body)
     {
         namespace session = silverfish::session_observation;
         namespace joins = silverfish::native_guest_join;
@@ -8533,7 +8533,13 @@ namespace
                     else if (walls) accepted = silverfish::native_zone::apply_runtime_walls(world, fields[4], fields[7]);
                     else if (explosion) accepted = hazards::apply_ordinary_stock_explosion(
                         world, connection->pawns.front().actor, fields[4], fields[7]);
-                    else accepted = hazards::apply_ordinary_breakables(world, fields[7]);
+                    else if (!body) accepted = hazards::apply_ordinary_breakables(world, fields[7]);
+                    else if (fields[7] == "@" && body->ends_with('\n'))
+                    {
+                        const auto pages = split_fixed_fields<2>(std::string_view{*body}.substr(0, body->size() - 1), '\n');
+                        if (pages && !(*pages)[1].empty())
+                            accepted = hazards::apply_ordinary_breakables(world, (*pages)[0], (*pages)[1]);
+                    }
                 }
             }
         }
@@ -10571,7 +10577,7 @@ namespace
                  action == NativeCommand::resident_mobile_canisters_project || action == NativeCommand::resident_stock_explosion_play ||
                  action == NativeCommand::resident_electrodes_project || action == NativeCommand::resident_angler_project ||
                  action == NativeCommand::resident_jammer_project || action == NativeCommand::resident_runtime_walls_project)
-            dispatch_resident_world_roster(ticket, action, fields, *snapshot, engine);
+            dispatch_resident_world_roster(ticket, action, fields, *snapshot, engine, typed_body);
         else if (resident_weather_command(action))
             dispatch_resident_weather(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_weapon_cues)
@@ -11492,16 +11498,18 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool matrix_body = has_verb(matrix_stock_action) && request.size() > header.size();
     const bool journal_body = has_verb(quest_project_action) && request.size() > header.size();
     const bool board_body = has_verb(board_open_action) && request.size() > header.size();
+    const bool breakables_body = has_verb(breakables_action) && request.size() > header.size();
     const bool quest_body = journal_body || board_body;
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
     if (inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-        quest_body)
+        quest_body || breakables_body)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
         const auto limit = board_body ? board_view::catalog_body_limit :
             journal_body ? journal::body_limit : matrix_body ? matrix_body_limit :
+            breakables_body ? silverfish::native_anomaly_fields::ordinary_breakable_body_bytes :
             reputation_ticket ? reputation_body_limit :
             avatar_ticket ? avatar_body_limit : sewer_ticket ? silverfish::native_resident_sewer::maximum_body :
             barter_ticket ? 512 * 1024 : bag_frame_ticket ? 20 * 1024 : items::inventory_bootstrap_max_bytes;
@@ -11522,7 +11530,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
         classify_native_command(inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket ||
-            bag_ticket || matrix_body || quest_body ||
+            bag_ticket || matrix_body || quest_body || breakables_body ||
             (resident_guest && shop_ticket) ? header : request,
             native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
@@ -11630,7 +11638,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
         const bool header_only = inventory_apply || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-            quest_body || (resident_shop_view && shop_ticket);
+            quest_body || breakables_body || (resident_shop_view && shop_ticket);
         const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
@@ -11647,6 +11655,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_combat && parsed->count != (native_action == NativeCommand::resident_throwable ? 9 : 8)) ||
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
             (world_roster_project && parsed->count != 8) ||
+            (native_action == NativeCommand::resident_breakables_project && ((parsed->values[7] == "@") != breakables_body)) ||
             (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
             (mindcore_carry && parsed->count != 12 && parsed->count != 13) ||
             (mindcore_lease && parsed->count != 6) ||
@@ -11683,7 +11692,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-        quest_body || (resident_shop_view && shop_ticket))
+        quest_body || breakables_body || (resident_shop_view && shop_ticket))
     {
         if (resident_shop_view && shop_ticket)
         {

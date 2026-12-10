@@ -1042,7 +1042,8 @@ namespace
         return guest_session && guest_network_world(world);
     }
 
-    constexpr std::size_t breakable_roster_count = 512, breakable_roster_bytes = 30 * 1024;
+    constexpr std::size_t breakable_roster_count = 512;
+    constexpr auto breakable_roster_bytes = silverfish::native_anomaly_fields::ordinary_breakable_roster_bytes;
 
     struct Breakable
     {
@@ -2532,11 +2533,21 @@ namespace silverfish::native_anomaly_fields
         return view.roster;
     }
 
-    bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster)
+    bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster, std::string_view overflow)
     {
         if (!U::IsInGameThreadRaw() || !guest_network_world(world)) return false;
         std::vector<std::string> intact;
         if (!read_breakable_roster(roster, intact)) return false;
+        if (!overflow.empty())
+        {
+            std::vector<std::string> rooms;
+            if (!read_breakable_roster(overflow, rooms) || rooms.empty() ||
+                std::ranges::any_of(rooms, [](const auto& id) { return !id.starts_with('/'); })) return false;
+            intact.reserve(intact.size() + rooms.size());
+            for (auto& id : rooms) intact.push_back(std::move(id));
+            std::ranges::sort(intact);
+            if (std::ranges::adjacent_find(intact) != intact.end()) return false;
+        }
         auto& view = guest_breakables;
         refresh_breakables(view, world, true);
         if (!view.complete) return false;

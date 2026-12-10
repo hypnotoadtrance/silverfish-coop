@@ -75,18 +75,38 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         observe([room, persistent])
         crowded = [f"Plank_C_{i:03}" for i in range(512)]
         observe(crowded)
-        self.assertEqual(host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]["actors"], crowded)
-        observe([persistent])
-        after_unload = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
-        self.assertEqual(after_unload["actors"], [room, persistent])
-
-        observe(None)
         save = "d" * 32
         visit = host.control.generation, host.zone_epoch, OBSERVATORY, pawn
         command = AsyncMock(return_value={"native_destructible_view": {"map": OBSERVATORY, "epoch": host.zone_epoch}})
         guest = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
                                 stock_interaction_scope=lambda: visit)
         playback = Playback()
+        extra = native_destructibles.OVERFLOW_KEY
+        gameplay = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"]
+        self.assertEqual(gameplay[key]["actors"], crowded)
+        self.assertEqual(gameplay[extra]["actors"], [room])
+        for malformed in (
+            {**gameplay[extra], "epoch": "f" * 32},
+            {**gameplay[extra], "actors": [plank]},
+            {**gameplay[extra], "actors": [persistent]},
+            {**gameplay[extra], "actors": [room, crowded[0]]},
+        ):
+            await playback.project_resident(guest, gameplay[key], visit, overflow=malformed)
+        await playback.project_resident(guest, {**gameplay[key], "actors": [room, persistent]}, visit,
+                                        overflow=gameplay[extra])
+        command.assert_not_awaited()
+        for _ in range(2):
+            await playback.project_resident(guest, gameplay[key], visit, overflow=gameplay[extra])
+        command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, *visit[:2], save, pawn, "@",
+                                         catalog_body=f"{'|'.join(crowded)}\n{room}\n".encode("ascii"),
+                                         timeout=1.5, update_status=False)
+
+        observe([persistent])
+        after_unload = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"]
+        self.assertEqual(after_unload[key]["actors"], [room, persistent])
+        self.assertNotIn(extra, after_unload)
+        observe(None)
+        command.reset_mock()
         frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
         self.assertEqual(frame["actors"], [room, persistent])
         await playback.project_resident(guest, frame, visit)

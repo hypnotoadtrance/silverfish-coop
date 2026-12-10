@@ -5253,6 +5253,12 @@ class Bridge:
             if (self.local_bridge is None or len(arguments) not in (3, 6) or arguments[2] != "body"
                     or not native_stock_quest_journal.valid_body(catalog_body)):
                 raise ValueError("Invalid native quest journal body")
+        elif action == native_destructibles.RESIDENT_COMMAND and catalog_body is not None:
+            if (self.local_bridge is None or len(arguments) != 6 or arguments[-1] != "@"
+                    or not isinstance(catalog_body, bytes) or not 0 < len(catalog_body) <= native_destructibles.MAX_BODY_BYTES
+                    or catalog_body.count(b"\n") != 2 or not catalog_body.endswith(b"\n")
+                    or not _GUEST_UI_BYTES.fullmatch(catalog_body)):
+                raise ValueError("Invalid resident breakable roster body")
         elif action == native_board_contract.MENU_OPEN and catalog_body is not None:
             if (self.local_bridge is None or len(arguments) != 5 or arguments[3:] != ("@", "@")
                     or not native_board_contract.valid_catalog_body(catalog_body)):

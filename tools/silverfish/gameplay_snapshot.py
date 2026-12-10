@@ -103,6 +103,7 @@ _FIELD_PATHS = {
 }
 _ROSTER_SECTIONS = {
     "native_destructible_roster": None,
+    "native_destructible_overflow": None,
     # False splits at the last colon. True splits at the first.
     "native_resident_electrodes": False,
     "native_mobile_canisters": True,

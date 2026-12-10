@@ -3088,6 +3088,10 @@ class Host:
                 gameplay[native_destructibles.KEY] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": breakables,
                 }
+                if self.resident_native_host and (overflow := self.destructible_roster.overflow):
+                    gameplay[native_destructibles.OVERFLOW_KEY] = {
+                        "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": overflow,
+                    }
             if (acid_pools := self.last_game.get(native_anomaly_effects.ACID_POOLS)) is not None:
                 gameplay[native_anomaly_effects.ACID_POOLS] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": acid_pools,
@@ -6608,6 +6612,9 @@ class Host:
                       else game.get(native_destructibles.KEY))
         if self.resident_native_host:
             self.fixed_explosive_roster.observe(game, epoch)
+            if breakables is not None:
+                self.gameplay_change_world_rosters[native_destructibles.OVERFLOW_KEY] = tuple(
+                    self.destructible_roster.overflow or ())
         for key, rows in ((native_destructibles.KEY, breakables),
                           (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS))):
             # A missing observation leaves the last roster in place.
@@ -9325,7 +9332,8 @@ class Client:
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
-                        await self.destructible_playback.project_resident(self, rubble, visit)
+                        await self.destructible_playback.project_resident(
+                            self, rubble, visit, overflow=self.gameplay.get(native_destructibles.OVERFLOW_KEY))
                     except (OSError, RuntimeError, ValueError) as error:
                         if self.stock_interaction_scope() == visit:
                             self.next_resident_destructible_projection = now + .5
