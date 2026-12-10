@@ -1986,9 +1986,9 @@ namespace
         const auto center = actor_aim_vector(target, STR("/Script/Engine.Actor:K2_GetActorLocation"));
         if (!center) return false;
         const bool nearby = squared_length(difference(*center, impact)) <= 350.0 * 350.0;
-        if (!nearby && !stock_npc) return false;
-        // A scoped actor path or spawn marker identifies the same live NPC after it moves.
-        // Use the host's present pose if the guest impact is already far away.
+        if (!nearby && !player && !stock_npc) return false;
+        // Player IDs and scoped NPC identities still resolve to the same combatant
+        // after they move. Rebuild the hit at their current pose when it arrives late.
         const auto shifted = nearby
             ? ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0))
             : *center;
