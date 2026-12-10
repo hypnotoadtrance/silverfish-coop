@@ -678,6 +678,7 @@ class GuestView:
         self._frame = None
         self._replenished = {}
         self._quest_view = None
+        self._quest_census = None, None
         self._quest_placements = {}
         self._quest_attempts = {}
         self._quest_rejected = {}
@@ -699,6 +700,7 @@ class GuestView:
             self._frame = None
             self._replenished.clear()
             self._quest_view = None
+            self._quest_census = None, None
             self._quest_placements.clear()
             self._quest_attempts.clear()
             self._quest_rejected.clear()
@@ -802,18 +804,28 @@ class GuestView:
                 return None
         return items
 
-    async def project_authored_quests(self, client, frame, scope):
+    def _read_quest_items(self, frame, scope, *, borrowed):
+        prior, items = self._quest_census
+        if borrowed and frame is prior:
+            return items
+        items = self._authored_quest_items(frame, scope)
+        if borrowed:
+            self._quest_census = frame, items
+        return items
+
+    async def project_authored_quests(self, client, frame, scope, *, read_frame=None):
+        borrowed = read_frame is not None
         if (self._quest_projecting or not self._observe(client, scope)
                 or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE
-                or (items := self._authored_quest_items(frame, scope)) is None):
+                or (items := self._read_quest_items(frame, scope, borrowed=borrowed)) is None):
             return
         self._quest_projecting = True
         try:
-            await self._project_authored_quests(client, scope, frame, items)
+            await self._project_authored_quests(client, scope, frame, items, read_frame)
         finally:
             self._quest_projecting = False
 
-    async def _project_authored_quests(self, client, scope, frame, items):
+    async def _project_authored_quests(self, client, scope, frame, items, read_frame):
         binding = self.scope
         now = time.monotonic()
         current = items.keys() - self.confirmed.keys()
@@ -833,8 +845,9 @@ class GuestView:
             rejected = self._quest_rejected.get(source)
             if rejected and row == rejected[0] and now < rejected[1]:
                 continue
-            same = (row is not None and previous is not None and row["class_path"] == previous["class_path"]
-                    and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"]))
+            same = row is not None and (row is previous or (
+                previous is not None and row["class_path"] == previous["class_path"]
+                and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"])))
             if same and now - refreshed >= _QUEST_RENEWAL and lease is not None:
                 renewals[lease] = source, previous
             elif not same or now - refreshed >= _QUEST_RENEWAL:
@@ -848,10 +861,10 @@ class GuestView:
                     or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE):
                 break
             # A newer authenticated frame can arrive while a native command is pending.
-            authenticated = client.gameplay.get(native_loose_pickup.QUEST_FRAME)
+            authenticated = read_frame() if read_frame is not None else client.gameplay.get(native_loose_pickup.QUEST_FRAME)
             if authenticated is not latest_frame:
                 latest_frame = authenticated
-                latest_items = self._authored_quest_items(latest_frame, scope)
+                latest_items = self._read_quest_items(latest_frame, scope, borrowed=read_frame is not None)
             if latest_items is None:
                 break
             desired = None if source in self.confirmed else latest_items.get(source)

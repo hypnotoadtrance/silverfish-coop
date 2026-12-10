@@ -1226,11 +1226,14 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
                                          last_game={"save_scope": SAVE}, gameplay_seen=time.monotonic(),
                                          gameplay={key: frame})
                 view = pickup.GuestView()
-                await view.project_authored_quests(client, frame, scope)
+                def borrowed_frame():
+                    return client.gameplay.get(key)
+
+                await view.project_authored_quests(client, frame, scope, read_frame=borrowed_frame)
                 self.assertEqual([call.args[6] for call in bridge.command.await_args_list], result)
                 if label == "relocated":
                     self.assertNotIn(other, view._quest_attempts)
-                    await view.project_authored_quests(client, latest, scope)
+                    await view.project_authored_quests(client, latest, scope, read_frame=borrowed_frame)
                     self.assertEqual(bridge.command.await_args.args[6], other)
                     self.assertTrue(bridge.command.await_args.args[10].startswith("1.000000,2.000000,3.000000,"))
 

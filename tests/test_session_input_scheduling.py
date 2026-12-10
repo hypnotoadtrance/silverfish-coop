@@ -1387,6 +1387,46 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest.gameplay, gameplay)
         self.assertEqual(replies[-1][gameplay_snapshot.DELTA]["changed"][loose.QUEST_FRAME], section)
 
+    async def test_resident_quest_projection_borrows_the_current_snapshot(self):
+        snapshot, loose = gameplay_snapshot, service.native_loose_pickup
+        section, epoch = loose.QUEST_FRAME, "a" * 32
+        source = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Case_Handoff_C_1"
+        frame = {"map": OBSERVATORY, "epoch": epoch, "items": {source: {
+            "quest": "Pack.HandOff", "class_path": "/Pack/Items/Case.Case_C",
+            "transform": {"position": [12, 15, 17], "rotation": [0, 90, 0], "scale": [1, 1, 1]},
+        }}}
+        game = {section: frame, "players": {}}
+        host = snapshot.HostSnapshots()
+
+        async def request(payload, *, timeout):
+            return host.encode("guest", "character", payload.get(snapshot.BASE, ""), {
+                "ok": True, "zone_epoch": epoch, "zone": OBSERVATORY, "gameplay": deepcopy(game),
+            }, row_updates=True, placement_updates=True)
+
+        client = self.guest(AsyncMock(side_effect=request))
+        client.last_game[service.NATIVE_RESIDENT_GUEST_STATUS] = True
+
+        async def refresh():
+            client.next_snapshot = 0
+            await client.refresh_gameplay(project=False)
+
+        await refresh()
+        baseline = client.authored_quest_frame()
+        self.assertEqual(baseline, frame)
+        self.assertNotIn(section, client.gameplay)
+
+        await refresh()
+        self.assertIs(client.authored_quest_frame(), baseline)
+
+        game[section]["items"][source]["transform"]["position"][2] += 20
+        await refresh()
+        self.assertEqual(client.authored_quest_frame(), frame)
+        self.assertEqual(baseline["items"][source]["transform"]["position"][2], 17)
+
+        del game[section]
+        await refresh()
+        self.assertIsNone(client.authored_quest_frame())
+
     def test_snapshot_projects_private_bags_and_resident_drop_rows_once(self):
         record = service.native_guest_drop_record
         host = service.Host(SimpleNamespace(status=lambda: {"world": {}}), Mock(generation="a" * 32),

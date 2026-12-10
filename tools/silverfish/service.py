@@ -9259,8 +9259,10 @@ class Client:
                             or (epoch == self.zone_epoch and self.expected_zone and area != self.expected_zone)):
                         self.gameplay_snapshots.clear()
                         raise link.LinkError("invalid_gameplay_snapshot_visit")
-                    gameplay = self.gameplay_snapshots.read(
-                        reply, projection_only=(native_resident_placed_pickup.FRAME,))
+                    projection_only = (native_resident_placed_pickup.FRAME,)
+                    if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                        projection_only += (native_loose_pickup.QUEST_FRAME,)
+                    gameplay = self.gameplay_snapshots.read(reply, projection_only=projection_only)
                     self.stock_door_view.reconcile(gameplay, area, epoch)
                     self.stock_switch_view.reconcile(gameplay, area, epoch)
                     self.stock_switch_view.note_media_clock(reply, received_at)
@@ -9327,6 +9329,10 @@ class Client:
             if self.last_game is game and self.stock_interaction_scope() == visit:
                 self.last_game = projected
 
+    def authored_quest_frame(self):
+        section = native_loose_pickup.QUEST_FRAME
+        return self.gameplay_snapshots.read_only_section(section, self.gameplay.get(section))
+
     async def project_gameplay(self) -> None:
         now = time.monotonic()
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
@@ -9345,8 +9351,9 @@ class Client:
                 await self.resident_placed_pickup_view.project(self, placed)
             if placement := self.gameplay.get(native_dead_drop.FRAME):
                 await self.resident_placed_pickup_view.project_quest(self, placement, visit)
-            if (placements := self.gameplay.get(native_loose_pickup.QUEST_FRAME)) is not None:
-                await self.resident_placed_pickup_view.project_authored_quests(self, placements, visit)
+            if (placements := self.authored_quest_frame()) is not None:
+                await self.resident_placed_pickup_view.project_authored_quests(
+                    self, placements, visit, read_frame=self.authored_quest_frame)
             if walls := self.gameplay.get(native_exit_walls.KEY):
                 await self.exit_wall_view.project(self, walls, visit)
             if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
