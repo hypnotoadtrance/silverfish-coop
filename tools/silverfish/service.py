@@ -3399,6 +3399,18 @@ class Host:
             return handler(guest_id, request["target"])
         action_fields = {"action", "operation_id", "target"}
         fields = set(request)
+        if (self.resident_native_host and action in native_resident_barter.ACTIONS and self.native_shop_view
+                and fields == action_fields
+                and (continuation := native_resident_barter.response_continuation(request["target"]))):
+            # Cached chunks are immutable and need no gameplay command or queue slot.
+            transport_current = link.host_action_current.get()
+            if character not in self.guest_lease_ids() or (transport_current is not None and not transport_current()):
+                return {"ok": False, "error": "guest_not_active"}
+            try:
+                return {"ok": True, **self.resident_barter.read_chunk(
+                    self, guest_id, character, action, request["operation_id"], continuation)}
+            except party.RuleError as error:
+                return {"ok": False, "error": str(error)}
         stock_screen = self.resident_native_host and native_trade_screen.valid_sequence(request.get("screen"))
         if action in GUEST_NATIVE_ACTIONS and (
                 fields == action_fields

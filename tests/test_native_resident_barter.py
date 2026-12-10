@@ -242,6 +242,70 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[barter.RESULT], {**proof, "session": SESSION, "visit": VISIT})
         self.assertEqual(self.bridge.command.await_count, 1)
 
+    async def test_cached_chunks_bypass_full_host_queue(self):
+        host = service.Host.__new__(service.Host)
+        host.__dict__.update(vars(self.host))
+        host.last_game[service.NATIVE_RESIDENT_HOST_STATUS] = True
+        host.native_shop_view = True
+        host.resident_barter = self.adapter
+        host.guest_lease_ids = lambda: {CHARACTER: "lease"}
+        host.guest_leave_pending = Mock(return_value=False)
+        host.native_requests = service.NativeRequestQueue(host.native_request_peers)
+        loop = asyncio.get_running_loop()
+        queued = [service.NativeGuestRequest("guest", {"action": "native-pickup"}, loop.create_future(),
+                  ("guest", CHARACTER), "lease", host.native_request_visit(), None)
+                  for _ in range(service._NATIVE_REQUEST_CAPACITY)]
+        for entry in queued:
+            host.native_requests.put_nowait(entry)
+            self.addCleanup(entry.response.cancel)
+
+        async def request(payload):
+            answer = host.guest_request("guest", {**payload, "zone_epoch": VISIT})
+            return await answer if asyncio.iscoroutine(answer) else answer
+
+        async def gameplay_action(action, operation, target):
+            answer = await request({"action": action, "operation_id": operation, "target": target})
+            self.assertTrue(answer.get("ok"), answer.get("error"))
+            return answer
+
+        client = SimpleNamespace(gameplay_action=gameplay_action)
+        rng = random.Random(15)
+        for action, target, make_reply, rows in (
+                (barter.CATALOG, CATALOG_TARGET, catalog_reply, "stock"),
+                (barter.EXCHANGE, EXCHANGE_TARGET, exchange_reply, "transfers")):
+            with self.subTest(action=action):
+                proof = barter.parse_reply(*make_reply())
+                template = proof[rows][0]
+                proof[rows] = [{**template, "guid": f"{index:032X}",
+                                "text": "(" + "".join(rng.choices(string.ascii_letters, k=7_980)) + ")"}
+                               for index in range(1, 6)]
+                self.bridge.command.return_value = proof
+                with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+                    first = await self.adapter.perform(host, self.bridge, "guest", CHARACTER, action, target, OPERATION)
+                self.assertGreater(first[barter.RESULT]["count"], 1)
+
+                async with self.adapter.lock:
+                    result = await barter.read_response(client, action, target, OPERATION, first)
+                self.assertEqual(result[barter.RESULT], {**proof, "session": SESSION, "visit": VISIT})
+
+        self.assertEqual(self.bridge.command.await_count, 2)
+        chunk = {"action": barter.CATALOG, "operation_id": OPERATION,
+                 "target": f"{CATALOG_TARGET}@chunk:1"}
+        self.assertEqual((await request({**chunk, "target": f"{CATALOG_TARGET}@chunk:99"}))["error"],
+                         "native_resident_barter_chunk_unavailable")
+        self.assertEqual((await request({**chunk, "target": f"{CATALOG_TARGET[:-1]}6@chunk:1"}))["error"],
+                         "native_resident_barter_chunk_unavailable")
+        token = service.link.host_action_current.set(lambda: False)
+        try:
+            self.assertEqual((await request(chunk))["error"], "guest_not_active")
+        finally:
+            service.link.host_action_current.reset(token)
+        host.transitioning = True
+        self.assertEqual((await request(chunk))["error"], "native_resident_barter_owner_unavailable")
+        self.assertEqual(await request({**chunk, "target": CATALOG_TARGET}),
+                         {"ok": False, "error": "native_actions_busy"})
+        self.assertEqual([host.native_requests.get_nowait() for _ in queued], queued)
+
 
 if __name__ == "__main__":
     unittest.main()

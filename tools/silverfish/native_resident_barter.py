@@ -47,6 +47,14 @@ def _token(value):
     return isinstance(value, str) and party.REQUEST_ID.fullmatch(value) is not None
 
 
+def response_continuation(target):
+    if isinstance(target, str) and len(target) <= 2000:
+        parts = target.split("@", 4)
+        if len(parts) == 4 and (chunk := _CHUNK.fullmatch(parts[3])):
+            return (*parts[:3], int(chunk[1]))
+    return None
+
+
 def valid_owner(owner, area):
     if not isinstance(owner, str) or not owner or len(owner) > 256:
         return False
@@ -301,14 +309,27 @@ class HostBarter:
         self.pending: _PendingExchange | None = None
 
     @staticmethod
-    def _current(host, bridge, guest_id, character, session, epoch):
+    def _current(host, guest_id, character, session, epoch):
         visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
         player = host.party["players"].get(character)
-        if (not host.resident_native_host or bridge.local_bridge is None or visit is None
+        if (not host.resident_native_host or visit is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe") or not player
                 or player["downed"] or character in host.party["pending_spawns"]):
             raise party.RuleError("native_resident_barter_owner_unavailable")
         return visit
+
+    def read_chunk(self, host, guest_id, character, action, operation, continuation):
+        session, epoch, owner, index = continuation
+        if not all(_token(value) for value in (operation, session, epoch)):
+            raise party.RuleError("native_resident_barter_invalid_request")
+        visit = self._current(host, guest_id, character, session, epoch)
+        if not valid_owner(owner, visit.area):
+            raise party.RuleError("native_resident_barter_invalid_trader")
+        cache = self.catalogs if action == CATALOG else self.receipts
+        found = cache.get((character, operation)) if self.visit == (session, epoch) else None
+        if not found or found[0][:3] != (visit, action, owner):
+            raise party.RuleError("native_resident_barter_chunk_unavailable")
+        return found[1].frame(operation, owner, index)
 
     @staticmethod
     async def _command(bridge, arguments, visit, owner, action, timeout):
@@ -330,12 +351,16 @@ class HostBarter:
         if (action not in ACTIONS or not _token(operation) or not isinstance(target, str) or len(target) > 2000
                 or screen is not None and not valid_sequence(screen)):
             raise party.RuleError("native_resident_barter_invalid_request")
+        if bridge.local_bridge is None:
+            raise party.RuleError("native_resident_barter_owner_unavailable")
+        if continuation := response_continuation(target):
+            return self.read_chunk(host, guest_id, character, action, operation, continuation)
         parts = target.split("@")
         if len(parts) not in (3, 4, 7) or not all(_token(part) for part in parts[:2]):
             raise party.RuleError("native_resident_barter_invalid_request")
         session, epoch, owner, *proposal = parts
         async with self.lock:
-            visit = self._current(host, bridge, guest_id, character, session, epoch)
+            visit = self._current(host, guest_id, character, session, epoch)
             if not valid_owner(owner, visit.area):
                 raise party.RuleError("native_resident_barter_invalid_trader")
             if self.visit != (session, epoch):
@@ -345,13 +370,6 @@ class HostBarter:
                 self.operations.clear()
             cache = self.catalogs if action == CATALOG else self.receipts
             key = character, operation
-            chunk = _CHUNK.fullmatch(proposal[0]) if len(proposal) == 1 else None
-            if chunk:
-                found = cache.get(key)
-                if not found or found[0][:3] != (visit, action, owner):
-                    raise party.RuleError("native_resident_barter_chunk_unavailable")
-                return found[1].frame(operation, owner, int(chunk[1]))
-
             if action == CATALOG:
                 known = proposal[0] if len(proposal) == 1 else None
                 if len(proposal) > 1 or known is not None and not native_npc_barter.STOCK_DIGEST.fullmatch(known):
@@ -387,7 +405,8 @@ class HostBarter:
                 if len(self.operations) >= _MAX_OPERATIONS:
                     raise party.RuleError("native_resident_barter_operation_capacity")
                 retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
-                if not retained or self._current(host, bridge, guest_id, character, session, epoch) != visit:
+                if (not retained or bridge.local_bridge is None
+                        or self._current(host, guest_id, character, session, epoch) != visit):
                     raise party.RuleError("native_resident_barter_guest_scope_changed")
             arguments = visit.area, visit.pawn, character, owner, *extra
             if screen is not None:
