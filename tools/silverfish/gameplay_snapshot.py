@@ -90,6 +90,7 @@ _TABLES = {
     "native_stock_doors": "doors",
     "native_stock_switches": "switches",
     "native_explosive_canisters": "props",
+    "native_fixed_explosives": "props",
 }
 _SEQUENCED_TABLES = {"native_stock_doors", "native_stock_switches"}
 _SCENE_FIELD = "native_scene"

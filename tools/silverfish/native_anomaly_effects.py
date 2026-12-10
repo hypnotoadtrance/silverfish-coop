@@ -590,6 +590,7 @@ class FixedExplosiveHostView:
     def __init__(self):
         self.scope = None
         self.streamed = {}
+        self.changed_placed = {}
         self.observed = None
         self.rows = {}
         self._snapshot = None
@@ -600,6 +601,7 @@ class FixedExplosiveHostView:
         if self.scope != scope:
             self.scope = scope
             self.streamed.clear()
+            self.changed_placed.clear()
             self.observed, self.rows = None, {}
             self._snapshot = None
         incoming = game.get(FIXED_EXPLOSIVES)
@@ -611,20 +613,24 @@ class FixedExplosiveHostView:
         for path, row in incoming.items():
             if not (identity := fixed_explosive_identity(area, path)):
                 continue
+            history = self.streamed if identity == path else self.changed_placed
             if row["destroyed"] != row["damaged_mesh"]:
-                if path in self.rows:
+                if known := history.get(path):
+                    live[path] = known
+                elif path in self.rows:
                     live[path] = identity, self.rows[path]
                 continue
             live[path] = identity, row
-            if identity == path:
-                self.streamed.pop(path, None)
-                self.streamed[path] = identity, row
-                if len(self.streamed) > MAX_SENSORS:
-                    del self.streamed[next(iter(self.streamed))]
+            if identity == path or path in history or row["destroyed"] or row.get("burning"):
+                history.pop(path, None)
+                history[path] = identity, row
+                if len(history) > MAX_SENSORS:
+                    del history[next(iter(history))]
         # An unloaded room has no new native observation. Prefer live rows
-        # and keep the newest known state of each exact absent occurrence.
+        # and retain confirmed room and persistent prop changes within the visit.
         rows, size = {}, 0
-        absent = ((path, self.streamed[path]) for path in reversed(self.streamed) if path not in live)
+        absent = ((path, history[path]) for history in (self.streamed, self.changed_placed)
+                  for path in reversed(history) if path not in live)
         for path, (identity, row) in chain(live.items(), absent):
             width = len(identity) + 5  # two state fields and the row separator
             if len(rows) < MAX_SENSORS and size + width <= MAX_FIXED_ROSTER_BYTES + 1:

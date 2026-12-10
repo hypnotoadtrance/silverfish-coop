@@ -1176,6 +1176,39 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(compact_wire), len(service.link._encode_response(legacy, snapshot=True)))
         self.assertEqual(stats.snapshot_world_delta_responses, 1)
 
+    def test_fixed_prop_delta_only_sends_changed_wreck_rows(self):
+        snapshot = gameplay_snapshot
+        section = service.native_anomaly_effects.FIXED_EXPLOSIVES
+        epoch = "c" * 32
+        props = {f"{OBSERVATORY}.Observitory_P:PersistentLevel.Prop_Explosive_PowerBox_C_{index}": False
+                 for index in range(64)}
+        tank = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Prop_Standing_FuelTank_C_1"
+        props[tank] = False
+        frame = {"map": OBSERVATORY, "epoch": epoch, "props": props}
+        envelope = {"zone": OBSERVATORY, "zone_epoch": epoch, "viewer_role": "guest", "travel_in_progress": False}
+        host, guest = snapshot.HostSnapshots(), snapshot.ClientSnapshots()
+
+        def send(peer, base, state, *, rows=True):
+            return host.encode(peer, "scout", base, {**envelope, "gameplay": {section: state}}, row_updates=rows)
+
+        first = send("guest", "", frame)
+        guest.read(first)
+        legacy = send("legacy", "", frame, rows=False)
+        actor = next(iter(props))
+        change = {**frame, "props": {**props, actor: True}}
+        compact = send("guest", guest.base, change)
+        full = send("legacy", legacy[snapshot.REVISION], change, rows=False)
+        self.assertEqual(compact[snapshot.DELTA].get(snapshot.ROW_CHANGES), {section: {
+            "changed": {actor: True}, "removed": [],
+        }})
+        self.assertEqual(guest.read(compact), {section: change})
+        self.assertLess(len(service.link._encode_response(compact, snapshot=True)),
+                        len(service.link._encode_response(full, snapshot=True)))
+
+        fire = {**change, "burning": {tank: True}}
+        changed_shape = send("guest", guest.base, fire)
+        self.assertEqual(guest.read(changed_shape), {section: fire})
+
     def test_crate_item_delta_preserves_exact_order_and_acknowledged_baseline(self):
         snapshot = gameplay_snapshot
         host = snapshot.HostSnapshots()

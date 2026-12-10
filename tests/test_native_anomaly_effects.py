@@ -497,6 +497,46 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(roster.observe({**game, FIXED_EXPLOSIVES: replacement}, epoch), replacement)
         self.assertEqual(roster.observe({**game, "save_scope": "d" * 32}, epoch), {})
 
+    async def test_partial_fixed_prop_census_keeps_confirmed_persistent_changes(self):
+        area, session, epoch, save = "/CommunityMaps/Shelter", "a" * 32, "b" * 32, "c" * 32
+        persistent = area + ".Shelter:PersistentLevel."
+        box = persistent + "Prop_Explosive_PowerBox_C_2"
+        tank = persistent + "Prop_Standing_FuelTank_C_3"
+        other = persistent + "Prop_Explosive_PowerBox_C_4"
+        wreck = {"destroyed": True, "damaged_mesh": True}
+        intact = {"destroyed": False, "damaged_mesh": False}
+        fire = {**intact, "burning": True}
+        cold = {**intact, "burning": False}
+        host = {"map": area, "state": "hosting", "save_scope": save}
+        roster = FixedExplosiveHostView()
+        roster.observe({**host, FIXED_EXPLOSIVES: {box: wreck, tank: fire}}, epoch)
+
+        # A native census reported the unrelated box while two readings were unavailable.
+        late = roster.snapshot({**host, FIXED_EXPLOSIVES: {other: intact}}, epoch)
+        self.assertEqual(late["props"], {box: True, tank: False, other: False})
+        self.assertEqual(late["burning"], {tank: True})
+
+        visit = session, epoch, area, "Guest"
+        view = {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}}
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
+                      stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock(return_value=view)))
+        playback = FixedExplosivePlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
+            await playback.project_resident(client, late, visit)
+        client.bridge.command.assert_awaited_once_with(RESIDENT_FIXED, area, session, epoch, save, "Guest",
+            "Prop_Explosive_PowerBox_C_2:1:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:1",
+            timeout=.35, update_status=False, skip_if_busy=True)
+
+        roster.observe({**host, FIXED_EXPLOSIVES: {box: intact, tank: cold}}, epoch)
+        updated = roster.snapshot({**host, FIXED_EXPLOSIVES: {other: intact}}, epoch)
+        self.assertEqual(updated["props"], {box: False, tank: False, other: False})
+        self.assertEqual(updated["burning"], {tank: False})
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
+            await playback.project_resident(client, updated, visit)
+        self.assertEqual(client.bridge.command.await_args.args[-1],
+            "Prop_Explosive_PowerBox_C_2:0:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:0")
+        self.assertIsNone(roster.snapshot({**host, "save_scope": "d" * 32}, epoch))
+
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):
         epoch = "d" * 32
         host = {"state": "hosting", "map": ANGLER_MAP,
