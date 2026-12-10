@@ -1,18 +1,21 @@
 """Play stock pickup sounds and cash notices from committed host claims."""
 
 from collections import deque
+from heapq import merge
 import math
 import time
 
 from .authored_cash import CASH_RANGES
 from .native_guest_drop_record import valid_class, valid_id, valid_position
-from .local_bridge import PRESENTATION_PLAY, spatial_cue_matches
+from .local_bridge import LocalCommandDeferred, PRESENTATION_PLAY, spatial_cue_matches
 
 
 KEY = "native_pickup_sounds"
 COMMAND = "native-sound-pickup"
 RESIDENT_CASH = "native-resident-cash-popup"
 MAX_CUES = 16
+MAX_CASH_NOTICES = 16
+_MAX_FRAME_CUES = MAX_CUES + MAX_CASH_NOTICES
 AUDIBLE_RADIUS = 1800
 CUE_LIFETIME = 2.5
 CASH_NOTICE_LIFETIME = 8
@@ -32,7 +35,8 @@ def committed(host, pawn, operation, class_path, *, credit=None):
 
 class PickupAudio:
     def __init__(self):
-        self.cues = deque(maxlen=MAX_CUES)
+        self._sounds = deque(maxlen=MAX_CUES)
+        self._cash_notices = deque(maxlen=MAX_CASH_NOTICES)
 
     def append(self, game, epoch, pawn, operation, class_path, *, amount=None):
         if game.get("state") != "hosting" or not valid_id(epoch) or not valid_id(operation) or not valid_class(class_path):
@@ -41,15 +45,18 @@ class PickupAudio:
         location = [round(axis, 2) for axis in location] if valid_position(location) else None
         cash = amount if stock_cash_amount(class_path, amount) else None
         if location is not None or cash is not None:
-            self.cues.append((time.monotonic(), game.get("map"), epoch, operation, class_path, location, cash))
+            queue = self._sounds if cash is None else self._cash_notices
+            queue.append((time.monotonic(), game.get("map"), epoch, operation, class_path, location, cash))
 
     def frame(self, game, epoch, *, operation=None):
         area = game.get("map")
         now = time.monotonic()
-        while self.cues and self.cues[0][0] + CASH_NOTICE_LIFETIME <= now:
-            self.cues.popleft()
+        for queue, lifetime in ((self._sounds, CUE_LIFETIME), (self._cash_notices, CASH_NOTICE_LIFETIME)):
+            while queue and queue[0][0] + lifetime <= now:
+                queue.popleft()
         cues, cash = [], {}
-        for created, source, visit, identity, class_path, location, amount in self.cues:
+        for created, source, visit, identity, class_path, location, amount in merge(
+                self._sounds, self._cash_notices, key=lambda cue: cue[0]):
             if (source, visit) != (area, epoch) or (operation is not None and identity != operation):
                 continue
             if created + CUE_LIFETIME <= now:
@@ -68,9 +75,9 @@ class PickupAudio:
 class Playback:
     def __init__(self):
         self.scope = None
-        self.seen = deque(maxlen=2 * MAX_CUES)
+        self.seen = deque(maxlen=2 * _MAX_FRAME_CUES)
         self.pending = set()
-        self.cash_seen = deque(maxlen=4 * MAX_CUES)
+        self.cash_seen = deque(maxlen=4 * MAX_CASH_NOTICES)
         self.cash_pending = set()
 
     def _set_scope(self, generation, area, epoch):
@@ -97,7 +104,7 @@ class Playback:
         origin = game.get("pawns", {}).get("local", {}).get("location")
         listener_position_available = valid_position(origin)
         cues = frame.get("cues")
-        if not isinstance(cues, list) or len(cues) > MAX_CUES:
+        if not isinstance(cues, list) or len(cues) > _MAX_FRAME_CUES:
             return [], {}
         cash = frame.get("cash", {}) if game["state"] == "connected" else {}
         if not isinstance(cash, dict):
@@ -105,6 +112,8 @@ class Playback:
         confirmed_cash = frame.get("cash")
         args, asked = [], {}
         for cue in cues:
+            if len(args) >= MAX_CUES:
+                break
             if not isinstance(cue, list) or len(cue) != 3:
                 continue
             operation, class_path, location = cue
@@ -142,8 +151,6 @@ class Playback:
     async def sync(self, bridge, control, game, frame, epoch, generation):
         resident_guest = game.get("native_resident_guest_status") is True
         resident = resident_guest or game.get("native_resident_host_status") is True
-        if resident_guest:
-            await self.sync_resident_cash(bridge, control, game, frame, epoch, generation)
         area = game.get("map")
         if resident:
             save = game.get("save_scope")
@@ -151,13 +158,15 @@ class Playback:
             if (not valid_id(generation) or not valid_id(save) or not isinstance(pawn, str) or not pawn or "@" in pawn):
                 return game
         args, asked = self.prepare(game, frame, epoch, generation, native=resident)
-        if not args:
-            return game
-        # A claim reply and a world snapshot can carry the same cue while the
-        # first local command is still awaiting its game-thread receipt.
+        # Reserve the sounds before yielding to the cash notice command. A
+        # claim reply and a world snapshot can carry the same cues concurrently.
         pending = self.pending
         pending.update(asked)
         try:
+            if resident_guest:
+                await self.sync_resident_cash(bridge, control, game, frame, epoch, generation)
+            if not args or pending is not self.pending:
+                return game
             if resident:
                 snapshot = await bridge.command(PRESENTATION_PLAY, area, epoch, "@".join((generation, save, pawn)),
                                                 *args, timeout=.18, update_status=False, skip_if_busy=True)
@@ -165,6 +174,8 @@ class Playback:
                     return game
             else:
                 snapshot = await bridge.command(COMMAND, area, epoch, *args, timeout=1.5)
+        except LocalCommandDeferred:
+            return game
         except (OSError, RuntimeError, TimeoutError) as error:
             control.event("native_pickup_sound_unavailable", reason=str(error))
             return game
@@ -181,8 +192,8 @@ class Playback:
         if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
                 or game.get("state") != "connected" or not valid_id(epoch) or not valid_id(save)
                 or not valid_id(generation) or not isinstance(pawn, str) or "@" in pawn
-                or not isinstance(cues := frame.get("cues"), list) or len(cues) > MAX_CUES
-                or not isinstance(cash := frame.get("cash"), dict) or len(cash) > MAX_CUES):
+                or not isinstance(cues := frame.get("cues"), list) or len(cues) > _MAX_FRAME_CUES
+                or not isinstance(cash := frame.get("cash"), dict) or len(cash) > MAX_CASH_NOTICES):
             return
         self._set_scope(generation, area, epoch)
         args, asked = [], {}

@@ -146,6 +146,105 @@ class NativePickupAudioTests(unittest.IsolatedAsyncioTestCase):
             call("native_cash_popup_queued", operation_id=unpositioned, map=OBSERVATORY, amount=40),
         ])
 
+    def test_cash_and_sound_bursts_cannot_evict_each_other(self):
+        from tools.silverfish.authored_cash import SMALL_STACK
+
+        epoch, sound, cash = (letter * 32 for letter in "abc")
+        item = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        pawn = "host pawn"
+        game = {"state": "hosting", "map": OBSERVATORY,
+                "pawns": {"local": {"name": pawn, "location": [0, 0, 0]}}}
+        cues = PickupAudio()
+        with patch("tools.silverfish.native_pickup_audio.time.monotonic") as clock:
+            clock.return_value = 100
+            cues.append(game, epoch, pawn, cash, SMALL_STACK.class_path, amount=45)
+            for index in range(1, 18):
+                cues.append(game, epoch, pawn, f"{index:032x}", item)
+            frame = cues.frame(game, epoch)
+            self.assertEqual(frame.get("cash"), {cash: 45})
+            self.assertEqual(len(frame["cues"]), 17)
+            self.assertEqual(cues.frame(game, epoch, operation=cash)["cues"],
+                             [[cash, SMALL_STACK.class_path, [0, 0, 0]]])
+
+            clock.return_value = 101
+            cues.append(game, epoch, pawn, sound, item)
+            for index in range(18, 35):
+                cues.append(game, epoch, pawn, f"{index:032x}", SMALL_STACK.class_path, amount=45)
+            self.assertEqual(cues.frame(game, epoch, operation=sound)["cues"], [[sound, item, [0, 0, 0]]])
+            self.assertEqual(len(cues.frame(game, epoch)["cash"]), 16)
+
+            clock.return_value = 103.5
+            frame = cues.frame(game, epoch)
+            self.assertEqual(len(frame["cues"]), 16)
+            self.assertTrue(all(location is None for _, _, location in frame["cues"]))
+            clock.return_value = 109
+            self.assertIsNone(cues.frame(game, epoch))
+
+    async def test_mixed_pickup_batches_respect_both_native_command_limits(self):
+        from tools.silverfish.authored_cash import SMALL_STACK
+
+        epoch, session, save = (letter * 32 for letter in "abc")
+        pawn = "Player_FP_C local guest"
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
+                "native_resident_guest_status": True, "pawns": {"local": {"name": pawn, "location": [0, 0, 0]}}}
+        item = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        cash = {f"{index:032x}": 45 for index in range(1, 17)}
+        sounds = [f"{index:032x}" for index in range(17, 33)]
+        frame = {"map": OBSERVATORY, "epoch": epoch, "cash": cash,
+                 "cues": [[identity, SMALL_STACK.class_path, None] for identity in cash]
+                 + [[identity, item, [0, 0, 0]] for identity in sounds]}
+
+        async def local_command(_command, _area, _epoch, _scope, *args, **kwargs):
+            message = ",".join(arg.split("|", 1)[0] for arg in args)
+            return {"state": "connected", "map": OBSERVATORY, "pawn": pawn, "ack": {"message": message}}
+
+        bridge, control, playback = Mock(command=AsyncMock(side_effect=local_command)), Mock(), Playback()
+        for _ in range(3):
+            await playback.sync(bridge, control, game, frame, epoch, session)
+        commands = [command.args for command in bridge.command.await_args_list]
+        self.assertEqual([(command[0], len(command[4:])) for command in commands],
+                         [(RESIDENT_CASH, 8), (RESIDENT_PLAY, 16), (RESIDENT_CASH, 8)])
+        self.assertCountEqual([arg.split("|", 1)[0] for command in commands for arg in command[4:]],
+                              [*cash, *sounds])
+
+        legacy = Playback()
+        for expected in (list(cash), sounds, []):
+            args, asked = legacy.prepare(game, frame, epoch, session)
+            self.assertEqual(list(asked), expected)
+            self.assertEqual(len(args), len(expected))
+            legacy.acknowledge(control, OBSERVATORY, asked, ",".join(asked))
+
+    async def test_delayed_cash_reply_cannot_reopen_the_previous_visit(self):
+        from tools.silverfish.authored_cash import SMALL_STACK
+
+        old_epoch, new_epoch, session, save, cash, old_sound, new_sound = (letter * 32 for letter in "abcdef0")
+        pawn = "Player_FP_C local guest"
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
+                "native_resident_guest_status": True, "pawns": {"local": {"name": pawn, "location": [0, 0, 0]}}}
+        item = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        old_frame = {"map": OBSERVATORY, "epoch": old_epoch, "cash": {cash: 45},
+                     "cues": [[cash, SMALL_STACK.class_path, None], [old_sound, item, [0, 0, 0]]]}
+        new_frame = {"map": OBSERVATORY, "epoch": new_epoch, "cues": [[new_sound, item, [0, 0, 0]]]}
+        dispatched, accepted = asyncio.Event(), asyncio.Event()
+
+        async def local_command(command, _area, _epoch, _scope, arg, **kwargs):
+            if command == RESIDENT_CASH:
+                dispatched.set()
+                await accepted.wait()
+            return {"state": "connected", "map": OBSERVATORY, "pawn": pawn,
+                    "ack": {"message": arg.split("|", 1)[0]}}
+
+        bridge, control, playback = Mock(command=AsyncMock(side_effect=local_command)), Mock(), Playback()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(playback.sync(bridge, control, game, old_frame, old_epoch, session))
+            await asyncio.wait_for(dispatched.wait(), timeout=1)
+            await playback.sync(bridge, control, game, new_frame, new_epoch, session)
+            accepted.set()
+        await playback.sync(bridge, control, game, new_frame, new_epoch, session)
+        self.assertEqual([(entry.args[0], entry.args[2]) for entry in bridge.command.await_args_list],
+                         [(RESIDENT_CASH, old_epoch), (RESIDENT_PLAY, new_epoch)])
+        control.event.assert_called_once_with("native_pickup_sound_played", operation_id=new_sound, map=OBSERVATORY)
+
     async def test_committed_sound_uses_claimant_position_and_is_not_replayed(self):
         epoch = "a" * 32
         claim = "b" * 32
