@@ -49,7 +49,7 @@ _RETRYABLE = {
     "native_personal_consumable_mail_scope",
     "native_passive_tick_host_unavailable", "native_passive_tick_owner", "native_passive_tick_reply_unavailable",
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
-    "native_weapon_contact_owner_unavailable", "native_weapon_contact_room_pending",
+    "native_weapon_contact_owner_unavailable",
     "native_melee_contact_owner_unavailable", "stock_guest_dig_owner_unqualified",
     "native_guest_flare_owner_unavailable", "native_guest_flare_receipt_unavailable",
     "stock_photo_owner_unavailable", "stock_photo_reply_unavailable", "stock_photo_scope_unavailable",
@@ -478,6 +478,14 @@ class GuestPersonalActions:
             return True
         except (RuntimeError, ValueError) as error:
             reason = str(error)
+            if reason == "native_weapon_contact_room_pending":
+                # The host gives the room a short window to load. An earlier
+                # connection or owner retry must not consume that window.
+                if record is self._bypass:
+                    self._bypass_retry_at = 0.0
+                else:
+                    self.next_retry = 0.0
+                return True
             if reason in _RETRYABLE:
                 return True
             if record.quest_activation and reason == "stock_dialogue_template_pending":

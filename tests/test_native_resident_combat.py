@@ -46,11 +46,12 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         shot = combat.ShotInput(scope, 1, SHOT)
         contact = combat.ContactInput(scope, 2, CONTACT)
         melee = combat.MeleeContactInput(scope, 3, MELEE_CONTACT)
-        for impact, effect, refusal in (
-            (contact, "damaged", "native_weapon_contact_owner_unavailable"),
-            (melee, "hit", "native_melee_contact_owner_unavailable"),
+        for impact, effect, refusal, room_wait in (
+            (contact, "damaged", "native_weapon_contact_owner_unavailable", False),
+            (contact, "damaged", "native_weapon_contact_owner_unavailable", True),
+            (melee, "hit", "native_melee_contact_owner_unavailable", False),
         ):
-            with self.subTest(action=impact.action):
+            with self.subTest(action=impact.action, room_wait=room_wait):
                 later_shot = combat.ShotInput(scope, 4, f"{GUID}|7|6")
                 records = iter(([shot, impact, later_shot],))
                 sent = []
@@ -61,6 +62,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                     sent.append(operation)
                     if report is impact and sent.count(operation) <= 2:
                         raise combat.party.RuleError(refusal)
+                    if room_wait and report is impact and sent.count(operation) == 3:
+                        raise combat.party.RuleError("native_weapon_contact_room_pending")
                     return {report.result_key: {
                         "session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER,
                         "sequence": report.sequence, "operation_id": operation, report.body_key: report.body,
@@ -95,11 +98,22 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                     clock.return_value = 11.
                     await relay.poll(client, True)
                     self.assertIsNotNone(relay.task, "Time spent disconnected should count toward retry backoff")
+                    if room_wait:
+                        self.assertTrue(await relay.task)
+                        clock.return_value = 11.1
+                        await relay.poll(client, True)
+                        self.assertIsNone(relay.task, "Room retries must still be paced")
+                        clock.return_value = 11.2
+                        await relay.poll(client, True)
+                        self.assertIsNotNone(relay.task, "A new room wait needs a retry before the host deadline")
                     self.assertFalse(await relay.task)
                     await relay.poll(client, True)
                     self.assertFalse(await relay.task)
                     self.assertFalse(await relay.poll(client, True))
-                self.assertEqual(sent, [r.operation(namespace) for r in (shot, impact, impact, impact, later_shot)])
+                expected = [shot, impact, impact, impact]
+                if room_wait:
+                    expected.append(impact)
+                self.assertEqual(sent, [r.operation(namespace) for r in (*expected, later_shot)])
 
     async def test_guest_retries_combat_after_an_incomplete_owner_observation(self):
         save = OWNER.replace("-", "")
