@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -551,6 +552,52 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["overall"]["frame_timing"]["frames"], 2)
         self.assertEqual(report["capture_errors"], {"peer_start": 1, "frame_timing": 1, "frame_close": 1})
         frame.close.assert_called_once()
+
+    async def test_stalled_adapter_read_keeps_session_and_other_samples_moving(self):
+        _, session, _ = await self.start(HOST)
+        (self.directory / steam_network_report.ENABLE_FILE).touch()
+        unblock_adapter = threading.Event()
+        reads = Mock()
+        periodic_sample = asyncio.Event()
+        traffic = session.transport.traffic_counters
+        frames = Mock()
+        frames.take.side_effect = [None, {"frames": 1, "total_us": 45_000, "longest": {"interval_us": 45_000}}, None]
+
+        def adapter_counters():
+            reads()
+            unblock_adapter.wait()
+            return {1: (0, 10_000_000)}
+
+        def steam_counters():
+            counters = traffic()
+            if counters[3]:
+                periodic_sample.set()
+            return counters
+
+        async def play(run):
+            async with steam_network_report.capture(self.directory, run, session.transport, "host"):
+                session.transport.received_messages += 1
+                session.transport.received_bytes += 320
+                await periodic_sample.wait()
+
+        with Control(self.directory / "run", resident=True) as control:
+            control.status(active=True, state="hosting", game={"map": OBSERVATORY}, link_connected=True)
+            with (patch.object(steam_network_report, "SAMPLE_SECONDS", .05),
+                  patch.object(steam_network_report, "content_root", return_value=self.directory),
+                  patch.object(steam_network_report.SteamFrameTiming, "start", return_value=frames),
+                  patch.object(steam_network_report.windows_adapters, "byte_counters", side_effect=adapter_counters),
+                  patch.object(session.transport, "traffic_counters", side_effect=steam_counters)):
+                try:
+                    await asyncio.wait_for(play(control.run), .75)
+                finally:
+                    unblock_adapter.set()
+
+        reads.assert_called_once()
+        report = runtime.read_json(self.directory / steam_network_report.REPORT_FILE)
+        self.assertGreaterEqual(report["capture_errors"]["adapters_timeout"], 2)
+        self.assertEqual(report["overall"]["received_bytes"], 320)
+        self.assertEqual(report["overall"]["slowest_frame_interval"]["frame_timing"]["longest"]["interval_us"], 45_000)
+        self.assertNotIn("peak_adapter_receive_bps", report["overall"])
 
     async def test_network_report_keeps_the_final_hitch_without_steam_message_totals(self):
         _, session, _ = await self.start(HOST)

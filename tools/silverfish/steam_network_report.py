@@ -18,6 +18,7 @@ from .runtime import SHIPPING, content_root, write_json
 ENABLE_FILE = "capture-steam-network"
 REPORT_FILE = "steam-network-report.json"
 SAMPLE_SECONDS = 1.0
+ADAPTER_SAMPLE_BUDGET = .025
 MAX_GROUPS = 31
 MAX_TIMELINE_INTERVALS = 7_200
 _CAPTURE_ERRORS = (OSError, RuntimeError, ValueError)
@@ -452,13 +453,34 @@ async def capture(work, run, transport, role):
             failed(source)
 
     frames = capture_part("frame_start", lambda: SteamFrameTiming.start(content_root(work) / SHIPPING))
+    adapter_read = None
+
+    async def sample_adapters():
+        nonlocal adapter_read
+        if adapter_read is not None:
+            if not adapter_read.done():
+                failed("adapters_timeout")
+                return None
+            # A late result does not describe the current window boundary.
+            capture_part("adapters", adapter_read.result)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        adapter_read = capture_part("adapters", loop.run_in_executor, None, windows_adapters.byte_counters)
+        if adapter_read is None:
+            return None
+        done, _ = await asyncio.wait((adapter_read,), timeout=ADAPTER_SAMPLE_BUDGET)
+        if not done:
+            failed("adapters_timeout")
+            return None
+        finished, adapter_read = adapter_read, None
+        counters = capture_part("adapters", finished.result)
+        if loop.time() - started > ADAPTER_SAMPLE_BUDGET:
+            failed("adapters_timeout")
+            return None
+        return counters
 
     async def sample():
-        try:
-            adapters = await asyncio.to_thread(windows_adapters.byte_counters)
-        except _CAPTURE_ERRORS:
-            failed("adapters")
-            adapters = None
+        adapters = await sample_adapters()
         frame = capture_part("status", resident_status, run) or {}
         counters = capture_part("traffic", transport.traffic_counters)
         pressure = capture_part("steam_sdk", transport.pressure_counters)
@@ -492,6 +514,11 @@ async def capture(work, run, transport, role):
                 await watcher
             await sample()
     finally:
+        if adapter_read is not None:
+            if adapter_read.done():
+                capture_part("adapters", adapter_read.result)
+            else:
+                adapter_read.cancel()
         capture_part("collectors_close", collectors.close)
         if frames is not None:
             capture_part("frame_close", frames.close)
