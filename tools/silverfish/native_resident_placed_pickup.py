@@ -4,7 +4,7 @@ import asyncio
 from collections import OrderedDict
 import contextlib
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import batched, islice
 import re
 import time
 
@@ -49,7 +49,7 @@ _MAX_REPLAYS = 4 * party.RECENT_ACTIONS
 _NATIVE_RECEIPT_CAPACITY = 64  # PlacedPickupReceipt in local_bridge.cpp
 _VIEW_BATCH = 8
 _VIEW_RETRY_SECONDS = .5
-_QUEST_LIMIT = 32
+_QUEST_RENEW_BATCH = 32  # Native renew-quests command capacity.
 _QUEST_BATCH = 4
 _QUEST_RENEWAL = .8
 _QUEST_RETRY_SECONDS = .4
@@ -84,7 +84,7 @@ def _lease_ids(text):
     if not text:
         return []
     values = text.split(",")
-    if (len(values) > _QUEST_LIMIT or any(not _QUANTITY.fullmatch(value) for value in values)
+    if (len(values) > _QUEST_RENEW_BATCH or any(not _QUANTITY.fullmatch(value) for value in values)
             or any(int(value) > 0xffffffff for value in values) or len(set(values)) != len(values)):
         raise PickupReplyError("Invalid native quest placement leases")
     return list(map(int, values))
@@ -452,7 +452,7 @@ class HostClaims:
             return None
         _, epoch, area, _ = visit
         sources = host.last_game.get(native_loose_pickup.QUEST_SOURCES)
-        if (not isinstance(sources, dict) or len(sources) > _QUEST_LIMIT
+        if (not isinstance(sources, dict) or len(sources) > native_loose_pickup.RESIDENT_QUEST_LIMIT
                 or time.monotonic() - host.last_seen >= _QUEST_MAX_AGE):
             return None
         ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
@@ -794,7 +794,7 @@ class GuestView:
     @staticmethod
     def _authored_quest_items(frame, scope):
         if (not isinstance(frame, dict) or (frame.get("epoch"), frame.get("map")) != scope[1:3]
-                or not isinstance(items := frame.get("items"), dict) or len(items) > _QUEST_LIMIT):
+                or not isinstance(items := frame.get("items"), dict) or len(items) > native_loose_pickup.RESIDENT_QUEST_LIMIT):
             return None
         for source, row in items.items():
             if (not isinstance(row, dict) or not _quest_source(scope[2], source, row.get("class_path"), row.get("quest"))
@@ -892,19 +892,21 @@ class GuestView:
 
     async def _renew_authored_quests(self, client, scope, binding, renewals):
         session, epoch, area, pawn, save = binding
-        try:
-            reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, "-", "-", QUEST_RENEW,
-                                                ",".join(map(str, sorted(renewals))), timeout=_QUEST_COMMAND_TIMEOUT,
-                                                update_status=False, skip_if_busy=True)
-        except (OSError, RuntimeError, ValueError):
-            return
-        if not self._observe(client, scope) or self.scope != binding:
-            return
-        renewed = set(reply["leases"])
-        now = time.monotonic()
-        for lease, (source, row) in renewals.items():
-            self._quest_placements[source] = ((row, now, lease) if lease in renewed
-                                              else (row, -float("inf"), None))
+        for batch in batched(sorted(renewals), _QUEST_RENEW_BATCH):
+            try:
+                reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, "-", "-", QUEST_RENEW,
+                                                    ",".join(map(str, batch)), timeout=_QUEST_COMMAND_TIMEOUT,
+                                                    update_status=False, skip_if_busy=True)
+            except (OSError, RuntimeError, ValueError):
+                return
+            if not self._observe(client, scope) or self.scope != binding:
+                return
+            renewed = set(reply["leases"])
+            now = time.monotonic()
+            for lease in batch:
+                source, row = renewals[lease]
+                self._quest_placements[source] = ((row, now, lease) if lease in renewed
+                                                  else (row, -float("inf"), None))
 
     async def retire(self, client, scope, source, class_path):
         if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:

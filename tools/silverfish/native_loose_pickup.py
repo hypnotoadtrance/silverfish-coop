@@ -39,6 +39,7 @@ QUEST_RENEW = "native-quest-placement-renew"
 QUEST_ACTIONS = (QUEST_PROJECT, QUEST_CLEAR, QUEST_RENEW)
 QUEST_REPLY = "native-quest-placement-reply"
 QUEST_LIMIT = 96
+RESIDENT_QUEST_LIMIT = 256  # resident_authored_quest_candidates in authored_pickup.cpp
 _QUEST_BATCH_LIMIT = 32  # The native renewal command and its memory bridge payload stay bounded.
 _QUEST_RENEWAL = .65
 _QUEST_MAX_AGE = 1.5
@@ -80,7 +81,7 @@ def parse_quest_placement(fields, phase, area):
 
 def parse_quest_census(rows, phase, area):
     header, *placements = rows
-    if phase != "hosting" or not area or header != [QUEST_HEADER, "1"] or len(placements) > QUEST_LIMIT:
+    if phase != "hosting" or not area or header != [QUEST_HEADER, "1"] or len(placements) > RESIDENT_QUEST_LIMIT:
         raise ValueError("Invalid stock quest placement census")
     items = {}
     for fields in placements:

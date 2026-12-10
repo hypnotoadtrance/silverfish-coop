@@ -8,7 +8,7 @@ import uuid
 
 from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party, service
 from tools.silverfish import native_resident_placed_pickup as pickup
-from tools.silverfish import gameplay_snapshot, link, native_dead_drop
+from tools.silverfish import gameplay_snapshot, link, native_dead_drop, runtime
 from tools.silverfish.authored_cash import SMALL_STACK
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
@@ -46,6 +46,39 @@ def pawn(index):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_large_quest_census_round_trips_through_host_and_wire(self):
+        loose = native_loose_pickup
+        world = f"{SMUGGLER}.Shop_Smuggler_P"
+        area = SMUGGLER
+        records = [("schema", "1"), ("session", "host", "hosting", area, "1", "0"), (loose.QUEST_HEADER, "1")]
+        sources = []
+        for index in range(256):
+            room = f"/CommunityMaps/Safehouse/Stockroom_{index // 8:02d}"
+            source = f"{area}|{room}.Stockroom_{index // 8:02d}:PersistentLevel.Case_HandOff_01_C_{index}"
+            sources.append(source)
+            records.append((loose.QUEST_ROW, world, source, HANDOFF_QUEST, HANDOFF_CLASS,
+                            str(index * 128), "15", "17", "0", "90", "0", "1", "1", "1"))
+        status = runtime.Bridge(None, None)._parse_status(
+            "".join("\t".join(record) + "\n" for record in records))
+        status["save_scope"] = SAVE
+        host = SimpleNamespace(last_game=status, control=SimpleNamespace(generation=SESSION), zone_epoch=EPOCH,
+                               resident_native_host=True, stopping=False, transitioning=False,
+                               native_checkpoint_unsafe=False, last_seen=time.monotonic(), party={
+                                   loose.STATE: {sources[0]: {"mode": 2}},
+                               })
+        claims = pickup.HostClaims()
+        frame = claims.quest_frame(host)
+        self.assertIsNotNone(frame)
+        self.assertEqual(list(frame["items"]), sources[1:])
+        message = {"ok": True, "gameplay": {loose.QUEST_FRAME: frame}}
+        payload = link._encode_response(message, snapshot=True)
+        self.assertEqual(link._decode_response(payload)["result"], message)
+        self.assertEqual(pickup.GuestView._authored_quest_items(
+            frame, (SESSION, EPOCH, area, HANDOFF_PAWN)), frame["items"])
+        # A header without sources is authoritative only for that visit.
+        host.last_game[loose.QUEST_SOURCES] = {}
+        self.assertEqual(claims.quest_frame(host)["items"], {})
+
     def test_dead_drop_uses_each_stock_occurrence_and_matching_class(self):
         for drop in native_dead_drop.BY_MAP.values():
             with self.subTest(quest=drop.quest):
@@ -1049,7 +1082,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_quest_roster_stays_visible_with_a_busy_game_bridge(self):
         scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
-        sources = [f"{HANDOFF_LEVEL}.Case_HandOff_01_C_{i}" for i in range(1, pickup._QUEST_LIMIT + 1)]
+        sources = [f"{HANDOFF_LEVEL}.Case_HandOff_01_C_{i}" for i in range(1, native_loose_pickup.RESIDENT_QUEST_LIMIT + 1)]
         frame = {"map": SMUGGLER, "epoch": EPOCH, "items": dict.fromkeys(sources, HANDOFF)}
         clock = 100.
         expires = {}
@@ -1067,7 +1100,9 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
                 return {"status": "placed", "lease": token}
             self.assertEqual(verb, "renew-quests")
             renewed = []
-            for token in map(int, args[0].split(",")):
+            batch = args[0].split(",")
+            self.assertLessEqual(len(batch), 32)
+            for token in map(int, batch):
                 source = tokens[token]
                 if expires[source] > clock:
                     expires[source] = clock + 2.5
@@ -1083,7 +1118,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
                                  gameplay_seen=clock, gameplay={native_loose_pickup.QUEST_FRAME: frame})
         view = pickup.GuestView()
         with patch.object(pickup.time, "monotonic", side_effect=lambda: clock):
-            for _ in range(30):
+            for _ in range(len(sources) // 4 + 12):
                 client.gameplay_seen = clock
                 await view.project_authored_quests(client, frame, scope)
                 clock_step(.25)

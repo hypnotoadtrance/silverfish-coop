@@ -539,8 +539,7 @@ namespace
     } resident_authored_quests;
     std::uint32_t resident_quest_lease_serial{};
     constexpr std::size_t resident_authored_quest_candidates = 256;
-    constexpr std::size_t resident_authored_quest_rows = 32;
-    constexpr std::size_t resident_authored_quest_bytes = 16 * 1024;
+    constexpr std::size_t resident_authored_quest_renewal_batch = 32;
     constexpr auto resident_authored_quest_sampling = std::chrono::milliseconds(500);
     constexpr auto resident_authored_quest_lease = std::chrono::milliseconds(2500);
     DropProjection drop_projection{};
@@ -4561,7 +4560,7 @@ namespace silverfish::native_authored_pickup
         if (now < state.next_sample) return state.rows;
         state.next_sample = now + resident_authored_quest_sampling;
         state.rows = "native-authored-quest-sources\t1\n";
-        std::array<ResidentAuthoredQuestActor*, resident_authored_quest_rows> published{};
+        std::array<ResidentAuthoredQuestActor*, resident_authored_quest_candidates> published{};
         std::size_t count = 0;
         std::size_t captures = 0;
         const auto world_utf8 = RC::to_utf8_string(state.world_path);
@@ -4606,11 +4605,6 @@ namespace silverfish::native_authored_pickup
                 world_utf8, source, entry.quest, entry.class_path);
             for (const double axis : pose) std::format_to(std::back_inserter(state.rows), "\t{:.6f}", axis);
             state.rows.push_back('\n');
-            if (count == published.size() || state.rows.size() > resident_authored_quest_bytes)
-            {
-                state.rows.clear();
-                return state.rows;
-            }
             published[count++] = visible ? &entry : nullptr;
         }
         for (std::size_t i = 0; i < count; ++i)
@@ -4697,14 +4691,14 @@ namespace silverfish::native_authored_pickup
     {
         auto& state = resident_authored_quests;
         if (!ready() || !quest_placement_enabled() || !resident_authored_quest_scope(world, pawn, false) ||
-            state.visit != visit || leases.empty() || leases.size() > resident_authored_quest_rows) return {};
+            state.visit != visit || leases.empty() || leases.size() > resident_authored_quest_renewal_batch) return {};
         const auto now = Clock::now();
         std::vector<std::uint32_t> renewed;
         renewed.reserve(leases.size());
         for (auto& [source, entry] : state.sources)
         {
             if (!entry.lease || !entry.projected || entry.retired || now >= entry.expires ||
-                std::ranges::find(leases, entry.lease) == leases.end() || !resident_quest_identity(world, entry, true))
+                !std::ranges::binary_search(leases, entry.lease) || !resident_quest_identity(world, entry, true))
                 continue;
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
             if (!actor || !resident_visible(actor) || !same_placement_pose(read_drop_pose(actor), entry.applied))
