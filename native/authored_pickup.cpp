@@ -901,9 +901,8 @@ namespace
             transform = find<U::UScriptStruct>(STR("/Script/CoreUObject.Transform"));
             if (transform) transform_ref = transform;
         }
-        if (!transform || original->GetStruct().Get() != transform ||
-            !boolean(actor, STR("bReplicates"), false) || !boolean(actor, STR("Stacks"), false) ||
-            !boolean(actor, STR("Physics"), false)) return {};
+        if (!transform || original->GetStruct().Get() != transform || !field<U::FBoolProperty>(actor, STR("Stacks")) ||
+            !boolean(actor, STR("bReplicates"), false) || !boolean(actor, STR("Physics"), false)) return {};
         const auto id = quest->GetPropertyValueInContainer(actor);
         if (id.IsNone()) return {};
         const auto name = id.ToString();
@@ -4581,13 +4580,12 @@ namespace silverfish::native_authored_pickup
                     entry.stock.reset();
                     continue;
                 }
-                if (!room.empty() && !entry.stock && now >= entry.next_capture &&
-                    captures < 4 && boolean(actor, STR("Stacks"), false))
+                if (!room.empty() && !entry.stock && now >= entry.next_capture && captures < 4)
                 {
                     ++captures;
                     entry.next_capture = now + resident_authored_quest_lease;
                     auto captured = loot_escrow::capture_placed_stock_item(pawn, save, actor);
-                    if (captured && !captured->stacks && captured->item.class_path == entry.class_path)
+                    if (captured && captured->item.class_path == entry.class_path)
                     {
                         if (const auto objective = resident_quest_identity(world, entry, true))
                         {

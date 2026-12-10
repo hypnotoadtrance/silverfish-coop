@@ -169,6 +169,15 @@ class ProtocolTests(unittest.TestCase):
         quest = f"quest\t{HANDOFF_QUEST}\n"
         self.assertEqual(pickup.parse_reply(header + item + quest, request),
                          {**ITEM, "mode": 2, "quest": HANDOFF_QUEST})
+        merged = header.replace("\tclaimed\t", "\tmerged\t")
+        merge = "merge\t4\t3\t7\n"
+        self.assertEqual(pickup.parse_reply(merged + item + merge + quest, request),
+                         {**ITEM, "status": "merged", "mode": 2, "quest": HANDOFF_QUEST,
+                          "merge": {"amount": 4, "before": 3, "after": 7}})
+        for body in (item + quest + merge, item + merge + quest + quest,
+                     item.replace("\t2\t", "\t1\t") + merge + quest):
+            with self.subTest(body=body), self.assertRaises(pickup.PickupReplyError):
+                pickup.parse_reply(merged + body, request)
         for body in (item.replace("\t2\t", "\t0\t") + quest, item + "quest\tUnexpected Id\n", item + quest + quest):
             with self.subTest(body=body), self.assertRaises(pickup.PickupReplyError):
                 pickup.parse_reply(header + body, request)
@@ -601,6 +610,10 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
     async def test_streamed_quest_claim_leaves_the_persistent_item_with_the_same_leaf_available(self):
         await self._assert_quest_claim_survives_revisit(HANDOFF_STREAM, HANDOFF_SOURCE)
 
+    async def test_streamed_quest_stack_merge_survives_replay_and_revisit(self):
+        await self._assert_quest_claim_survives_revisit(
+            HANDOFF_STREAM, HANDOFF_SOURCE, merge={"amount": 4, "before": 3, "after": 7})
+
     async def test_mounted_quest_claim_retires_only_its_reused_dead_drop_bag(self):
         drop = native_dead_drop.CROSSROADS_DROP
         leaf = drop.actor.split(" ", 1)[0] + "_7"
@@ -621,7 +634,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             timeout=.2, update_status=False, skip_if_busy=True)
         await self._assert_quest_claim_survives_revisit(source, alternate, class_path=drop.class_path)
 
-    async def _assert_quest_claim_survives_revisit(self, source, alternate, *, class_path=HANDOFF_CLASS):
+    async def _assert_quest_claim_survives_revisit(self, source, alternate, *, class_path=HANDOFF_CLASS, merge=None):
         self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN}})
         row = {**HANDOFF, "class_path": class_path}
         self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {source: row, alternate: row}
@@ -629,9 +642,15 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         frame = self.worker.quest_frame(self.host)
         self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {source: row, alternate: row}})
         self.bridge.command.return_value = {**ITEM, "mode": 2, "quest": HANDOFF_QUEST}
+        if merge:
+            self.bridge.command.return_value.update(status="merged", merge=merge)
         request = pickup.target(EPOCH, source, class_path)
         claimed = await self.worker.claim(self.host, self.bridge, "host", request, OPERATION)
         self.assertEqual(claimed[native_loose_pickup.PROOF]["quest"], HANDOFF_QUEST)
+        if merge:
+            self.assertEqual(claimed[native_loose_pickup.PROOF]["stack_merge"], merge)
+            self.assertEqual(claimed[native_loose_pickup.PROOF]["inventory_guid"], GUID)
+            native_loose_pickup.validate_records(self.host.party, (OWNER, FRIEND))
         self.assertEqual(await self.worker.claim(self.host, self.bridge, "host", request, OPERATION), claimed)
         self.bridge.command.assert_awaited_once()
         self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: row})

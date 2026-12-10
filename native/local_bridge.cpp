@@ -10011,10 +10011,10 @@ namespace
         else if (claiming && result.inventory)
         {
             append_loot_columns(output, {"item", result.inventory->guid, std::to_string(respawn_mode), result.inventory->text});
-            if (status == "claimed" && !quest.empty()) append_loot_columns(output, {"quest", quest});
             if (status == "merged")
                 append_loot_columns(output, {"merge", std::to_string(result.amount), std::to_string(result.before),
                     std::to_string(result.after)});
+            if (!quest.empty()) append_loot_columns(output, {"quest", quest});
         }
         else if (lease || status == "renewed")
         {

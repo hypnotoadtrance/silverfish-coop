@@ -209,9 +209,9 @@ def parse_reply(raw, request):
             return {"status": status, "lease": lease[0]}
         if len(rows) == 1:
             return {"status": status}
-    if action != ACTION or len(rows) < 2 or len(rows) > 3:
+    if action != ACTION or not 2 <= len(rows) <= 4:
         raise PickupReplyError("Incomplete native placed pickup outcome")
-    if (status == "merged" and len(rows) != 3) or (status == "cash_credited" and len(rows) != 2):
+    if (status == "merged" and len(rows) < 3) or (status == "cash_credited" and len(rows) != 2):
         raise PickupReplyError("Incomplete native placed pickup outcome")
     item = rows[1]
     if status == "cash_credited":
@@ -226,11 +226,13 @@ def parse_reply(raw, request):
         raise PickupReplyError("Invalid native placed pickup row")
     _item(item[1], request[8], item[3])
     result = {"status": status, "guid": item[1], "mode": int(item[2]), "text": item[3]}
+    details = rows[2:]
     if status == "merged":
-        result["merge"] = _merge(rows[2])
-    elif len(rows) == 3:
-        metadata = rows[2]
-        if (result["mode"] != 2 or len(metadata) != 2 or metadata[0] != "quest"
+        merge, *details = details
+        result["merge"] = _merge(merge)
+    if details:
+        metadata = details[0]
+        if (len(details) != 1 or result["mode"] != 2 or len(metadata) != 2 or metadata[0] != "quest"
                 or not _quest_source(request[3], request[7], request[8], metadata[1])):
             raise PickupReplyError("Invalid native quest pickup metadata")
         result["quest"] = metadata[1]
@@ -543,7 +545,7 @@ class HostClaims:
             quest = row.get("quest")
             if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
                 raise PickupReplyError("Invalid native single-claim quest placement receipt")
-            if "quest" in row and ((row["mode"], row["status"]) != (2, "claimed")
+            if "quest" in row and (row["mode"] != 2 or row["status"] not in ("claimed", "merged")
                                    or not _quest_source(area, claim.source, claim.class_path, quest)):
                 raise PickupReplyError("Invalid native authored quest placement receipt")
             observed = claim.game.get(native_loose_pickup.QUEST_SOURCES, {}).get(claim.source)
