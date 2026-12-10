@@ -3072,16 +3072,11 @@ class Host:
                 gameplay[native_anomaly_effects.CANISTERS] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "props": props,
                 }
-            fixed_rows = (self.fixed_explosive_roster.observe(self.last_game, self.zone_epoch) if self.resident_native_host
-                          else self.last_game.get(native_anomaly_effects.FIXED_EXPLOSIVES, {}))
-            fixed = {path: row["destroyed"] for path, row in fixed_rows.items() if row["destroyed"] == row["damaged_mesh"]}
-            if fixed:
-                frame = gameplay[native_anomaly_effects.FIXED_EXPLOSIVES] = {
-                    "map": self.last_game["map"], "epoch": self.zone_epoch, "props": fixed,
-                }
-                burning = {path: fixed_rows[path]["burning"] for path in fixed if "burning" in fixed_rows[path]}
-                if burning:
-                    frame["burning"] = burning
+            fixed = (self.fixed_explosive_roster.snapshot(self.last_game, self.zone_epoch) if self.resident_native_host
+                     else native_anomaly_effects.fixed_explosive_frame(
+                         self.last_game.get(native_anomaly_effects.FIXED_EXPLOSIVES, {}), self.last_game["map"], self.zone_epoch))
+            if fixed is not None:
+                gameplay[native_anomaly_effects.FIXED_EXPLOSIVES] = fixed
             breakables = (self.destructible_roster.observe(self.last_game, self.zone_epoch) if self.resident_native_host
                           else self.last_game.get(native_destructibles.KEY))
             if breakables is not None:
@@ -6611,8 +6606,8 @@ class Host:
             self.gameplay_change_quest_sources = placements.keys()
         breakables = (self.destructible_roster.observe(game, epoch) if self.resident_native_host
                       else game.get(native_destructibles.KEY))
+        fixed = self.fixed_explosive_roster.snapshot(game, epoch) if self.resident_native_host else None
         if self.resident_native_host:
-            self.fixed_explosive_roster.observe(game, epoch)
             if breakables is not None:
                 self.gameplay_change_world_rosters[native_destructibles.OVERFLOW_KEY] = tuple(
                     self.destructible_roster.overflow or ())
@@ -6636,7 +6631,7 @@ class Host:
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
                  voice_revision, game.get(native_mushrooms.KEY), game.get(native_flood_jammer.RESIDENT_STATE) == "hidden",
-                 tuple(self.gameplay_change_world_rosters.items()))
+                 tuple(self.gameplay_change_world_rosters.items()), fixed)
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
             character: (tuple(self.guest_wallet_receipts.get(character, ())),

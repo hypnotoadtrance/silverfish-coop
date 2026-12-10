@@ -575,12 +575,24 @@ def fixed_explosive_identity(area, path):
     return None
 
 
+def fixed_explosive_frame(rows, area, epoch):
+    props = {path: row["destroyed"] for path, row in rows.items() if row["destroyed"] == row["damaged_mesh"]}
+    if not props:
+        return None
+    frame = {"map": area, "epoch": epoch, "props": props}
+    burning = {path: rows[path]["burning"] for path in props if "burning" in rows[path]}
+    if burning:
+        frame["burning"] = burning
+    return frame
+
+
 class FixedExplosiveHostView:
     def __init__(self):
         self.scope = None
         self.streamed = {}
         self.observed = None
         self.rows = {}
+        self._snapshot = None
 
     def observe(self, game, epoch):
         area = game["map"]
@@ -589,13 +601,19 @@ class FixedExplosiveHostView:
             self.scope = scope
             self.streamed.clear()
             self.observed, self.rows = None, {}
+            self._snapshot = None
         incoming = game.get(FIXED_EXPLOSIVES)
-        if game.get("state") != "hosting" or incoming == self.observed:
+        # Native status emits one row per observed prop. No rows supply no new state.
+        if game.get("state") != "hosting" or not incoming or incoming == self.observed:
             return self.rows
         self.observed = incoming
         live = {}
-        for path, row in (incoming or {}).items():
-            if row["destroyed"] != row["damaged_mesh"] or not (identity := fixed_explosive_identity(area, path)):
+        for path, row in incoming.items():
+            if not (identity := fixed_explosive_identity(area, path)):
+                continue
+            if row["destroyed"] != row["damaged_mesh"]:
+                if path in self.rows:
+                    live[path] = identity, self.rows[path]
                 continue
             live[path] = identity, row
             if identity == path:
@@ -613,7 +631,12 @@ class FixedExplosiveHostView:
                 rows[path] = row
                 size += width
         self.rows = rows
+        self._snapshot = fixed_explosive_frame(rows, area, epoch)
         return rows
+
+    def snapshot(self, game, epoch):
+        self.observe(game, epoch)
+        return self._snapshot
 
 
 class FixedExplosivePlayback:

@@ -3728,17 +3728,21 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.avatar_looks.source_rows.return_value = {}
         host.party = {}
         host.last_game = {"state": "hosting", "map": OBSERVATORY, service.NATIVE_RESIDENT_HOST_STATUS: True}
+        fixed = service.native_anomaly_effects.FIXED_EXPLOSIVES
+        prop = f"{OBSERVATORY}.{OBSERVATORY.rsplit('/', 1)[-1]}:PersistentLevel.Prop_Standing_FuelTank_C_1"
+        host.last_game[fixed] = {prop: {"destroyed": False, "damaged_mesh": False, "burning": False, "health": 20}}
         transport = Mock(spec=service.link.HostLink)
         transport.send_gameplay_change.side_effect = [OSError("relay busy"), OSError("relay busy"), None]
 
         async def ticks():
             yield
-            host.last_game["native_wallet"] = 200
+            host.last_game[fixed] = {prop: {**host.last_game[fixed][prop], "burning": True}}
             yield
             self.assertEqual(transport.send_drop_poses.call_count, 2)
             yield
-            host.last_game["native_wallet"] = 275
+            host.last_game[fixed] = {prop: {"destroyed": True, "damaged_mesh": True, "burning": False, "health": 0}}
             yield
+            host.last_game[fixed] = {prop: {**host.last_game[fixed][prop], "health": -1}}
             yield
 
         with patch.object(service.link, "network_ticks", ticks):

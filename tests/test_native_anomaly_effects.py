@@ -482,6 +482,21 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(roster.observe(game, epoch), {streamed: intact, twin: intact})
         self.assertEqual(roster.observe(game, "c" * 32), {streamed: intact})
 
+    def test_fixed_prop_keeps_confirmed_wreck_through_missing_and_partial_reads(self):
+        area, epoch = "/CommunityMaps/Shelter", "b" * 32
+        source = area + ".Shelter:PersistentLevel.Prop_Explosive_PowerBox_C_2"
+        wreck = {"destroyed": True, "damaged_mesh": True}
+        game = {"map": area, "state": "hosting", "save_scope": "c" * 32}
+        roster = FixedExplosiveHostView()
+        self.assertEqual(roster.observe({**game, FIXED_EXPLOSIVES: {source: wreck}}, epoch), {source: wreck})
+        self.assertEqual(roster.observe(game, epoch), {source: wreck})
+        partial = {source: {"destroyed": False, "damaged_mesh": True}}
+        self.assertEqual(roster.observe({**game, FIXED_EXPLOSIVES: partial}, epoch), {source: wreck})
+
+        replacement = {source: {"destroyed": False, "damaged_mesh": False}}
+        self.assertEqual(roster.observe({**game, FIXED_EXPLOSIVES: replacement}, epoch), replacement)
+        self.assertEqual(roster.observe({**game, "save_scope": "d" * 32}, epoch), {})
+
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):
         epoch = "d" * 32
         host = {"state": "hosting", "map": ANGLER_MAP,
