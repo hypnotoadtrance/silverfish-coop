@@ -107,6 +107,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4242,8 +4243,8 @@ namespace
 
     struct ResidentShotReceipt
     {
-        RC::Unreal::FWeakObjectPtr world, pawn, save, projectile;
-        std::string visit, guid, operation, body;
+        RC::Unreal::FWeakObjectPtr projectile;
+        std::string guid, operation, body;
         std::int64_t sequence{};
         NativeCommand action;
         std::string shot_status;
@@ -4252,7 +4253,14 @@ namespace
         std::vector<ResidentContactReceipt> contacts;
         std::array<std::uint8_t, silverfish::native_guest_item::resident_projectile_limit> prop_ordinals{};
     };
-    thread_local std::deque<ResidentShotReceipt> resident_shot_receipts;
+    struct ResidentGuestShots
+    {
+        RC::Unreal::FWeakObjectPtr world, pawn, save;
+        std::string visit;
+        std::deque<ResidentShotReceipt> receipts;
+    };
+    thread_local std::list<ResidentGuestShots> resident_guest_shots;
+    constexpr std::size_t resident_shots_per_guest = 192;
 
     struct ResidentMeleeReceipt
     {
@@ -4275,7 +4283,7 @@ namespace
     void clear_resident_combat_receipts()
     {
         resident_reload_receipts.clear();
-        resident_shot_receipts.clear();
+        resident_guest_shots.clear();
         resident_melee_receipts.clear();
         resident_dig_receipts.clear();
         throwable_settlements.clear();
@@ -4293,7 +4301,7 @@ namespace
         std::erase_if(resident_layout_receipts, retired);
         std::erase_if(resident_quest_xp_receipts, [](const auto& receipt) { return !receipt.save.Get(); });
         std::erase_if(resident_consumable_receipts, retired);
-        std::erase_if(resident_shot_receipts, retired);
+        std::erase_if(resident_guest_shots, retired);
         std::erase_if(resident_held, [&](const auto& held) {
             return held.world.Get() != roster.world ||
                 !items::still_equipped(held.pawn.Get(), held.save.Get(), held.actor.Get()) ||
@@ -8022,7 +8030,6 @@ namespace
         namespace items = silverfish::native_guest_item;
         const bool contact = action == NativeCommand::resident_weapon_contact;
         const bool reloading = action == NativeCommand::resident_weapon_reload_result;
-        auto& receipts = resident_shot_receipts;
         const auto first = body.find('|');
         const auto second = first == std::string_view::npos ? std::string_view::npos : body.find('|', first + 1);
         if (second == std::string_view::npos) return {"native_weapon_shot_payload"};
@@ -8033,26 +8040,32 @@ namespace
         const auto firing = contact ? unsigned_field(body.substr(0, first)) : std::optional{sequence};
         const auto guid = contact ? body.substr(first + 1, second - first - 1) : body.substr(0, first);
         if (!firing || *firing <= 0 || (contact && *firing >= sequence)) return {"native_weapon_shot_sequence"};
-        const auto owner = [&](const ResidentShotReceipt& entry) {
+        const auto owner = [&](const ResidentGuestShots& entry) {
             return entry.world.Get() == guest.host.world && entry.pawn.Get() == guest.pawn &&
                 entry.save.Get() == guest.save && entry.visit == visit;
         };
-        const auto found = std::ranges::find_if(receipts, [&](const auto& entry) {
-            return owner(entry) && entry.sequence == *firing;
-        });
+        const auto history = std::ranges::find_if(resident_guest_shots, owner);
+        ResidentShotReceipt* found{};
+        if (history != resident_guest_shots.end())
+        {
+            auto& receipts = history->receipts;
+            const auto match = std::ranges::lower_bound(receipts, *firing, {}, &ResidentShotReceipt::sequence);
+            if (match != receipts.end() && match->sequence == *firing)
+                found = &*match;
+        }
         if (contact)
         {
-            if (found == receipts.end() || found->action != NativeCommand::resident_weapon_shot ||
+            if (!found || found->action != NativeCommand::resident_weapon_shot ||
                 found->shot_status != "applied" || found->guid != guid)
                 return {recovering ? std::string{combat_receipt_unavailable} : "native_weapon_contact_shot_unavailable"};
             return settle_resident_contacts(guest, *found, sequence, operation, body, body.substr(second + 1), recovering);
         }
 
-        if (found != receipts.end())
+        if (found)
             return found->action == action && found->operation == operation && found->body == body
                 ? ResidentShotOutcome{found->shot_status} : ResidentShotOutcome{"native_weapon_shot_operation_conflict"};
         if (recovering) return {std::string{combat_receipt_unavailable}};
-        if (std::ranges::any_of(receipts, [&](const auto& entry) { return owner(entry) && entry.sequence > sequence; }))
+        if (history != resident_guest_shots.end() && history->receipts.back().sequence > sequence)
             return {"native_weapon_shot_sequence"};
         std::string_view status;
         RC::Unreal::UClass* projectile{};
@@ -8090,10 +8103,20 @@ namespace
         const std::string outcome{status};
         if (status == "applied" || status.starts_with("mutation_unverified_"))
         {
-            if (receipts.size() >= 192) receipts.pop_front();
-            receipts.push_back(ResidentShotReceipt{guest.host.world, guest.pawn, guest.save, projectile,
-                std::string{visit}, std::string{guid}, std::string{operation}, std::string{body},
-                sequence, action, outcome, projectile_count});
+            // Another guest's firing or reloads must not evict a round that is still in flight.
+            if (history == resident_guest_shots.end())
+            {
+                if (resident_guest_shots.size() >= silverfish::session_observation::host_roster_limit)
+                    resident_guest_shots.pop_front();
+                resident_guest_shots.push_back({guest.host.world, guest.pawn, guest.save, std::string{visit}, {}});
+            }
+            else
+                resident_guest_shots.splice(resident_guest_shots.end(), resident_guest_shots, history);
+
+            auto& receipts = resident_guest_shots.back().receipts;
+            if (receipts.size() >= resident_shots_per_guest) receipts.pop_front();
+            receipts.push_back(ResidentShotReceipt{projectile, std::string{guid}, std::string{operation},
+                std::string{body}, sequence, action, outcome, projectile_count});
         }
         if (status == "applied")
         {
