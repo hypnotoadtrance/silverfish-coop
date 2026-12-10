@@ -109,6 +109,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             (combat.MeleeContactInput(scope, 1, MELEE_CONTACT), "native_melee_contact_owner_unavailable", "hit"),
             (combat.DigInput(scope, 2, DIG_CONTACT), "stock_guest_dig_owner_unqualified", "-"),
             (combat.ContactInput(scope, 3, PELLETS), "native_weapon_contact_owner_unavailable", "pellets:dk"),
+            (combat.ContactInput(scope, 3, PELLETS), "native_weapon_contact_room_pending", "pellets:dk"),
         ):
             with self.subTest(action=record.action):
                 host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,

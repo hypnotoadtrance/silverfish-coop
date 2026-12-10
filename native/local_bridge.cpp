@@ -4228,9 +4228,16 @@ namespace
 
     struct ResidentContactReceipt
     {
+        struct RoomWait
+        {
+            std::size_t index;
+            BridgeClock::time_point expires;
+        };
+
         std::string operation, body, status, effect;
         std::int64_t sequence{};
         std::size_t settled_contacts{};
+        std::optional<RoomWait> room_wait;
     };
 
     struct ResidentShotReceipt
@@ -7836,9 +7843,24 @@ namespace
     {
         while (batch.settled_contacts < count)
         {
-            const auto result = apply(batch.settled_contacts);
+            constexpr std::string_view missing = "native_weapon_contact_target";
+            constexpr std::string_view room_pending = "native_weapon_contact_room_pending";
+            const bool expired = batch.room_wait && batch.room_wait->index == batch.settled_contacts &&
+                batch.room_wait->expires <= BridgeClock::now();
+            auto result = expired ? missing : apply(batch.settled_contacts);
             if (result == "native_weapon_contact_owner_unavailable")
                 return {"native_weapon_contact_owner_unavailable"};
+            if (result == room_pending)
+            {
+                // Give each batch one short room wait, keeping its settled pellet ordinals.
+                if (!batch.room_wait)
+                {
+                    batch.room_wait = ResidentContactReceipt::RoomWait{
+                        batch.settled_contacts, BridgeClock::now() + std::chrono::milliseconds{500}};
+                    return {std::string{room_pending}};
+                }
+                result = missing;
+            }
             const bool applied = result == "damaged" || result == "defeated" || result == "impacted";
             ++batch.settled_contacts;
             if (!pellets || result.starts_with("mutation_unverified_"))

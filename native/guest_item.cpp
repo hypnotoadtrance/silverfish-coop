@@ -2145,7 +2145,11 @@ namespace
                 candidate = props::resolve_runtime_reference(context.world, silverfish::native_save_scope::selected_id(), id);
             }
             else if (valid_contact_path(identity))
+            {
                 candidate = silverfish::native_zone::find_level_actor(context.world, identity);
+                if (!candidate && silverfish::native_zone::registered_streamed_actor_unavailable(context.world, identity))
+                    return "native_weapon_contact_room_pending";
+            }
             if (authority(candidate))
             {
                 prop_body = props::projectile_body(context.world, candidate, true);
