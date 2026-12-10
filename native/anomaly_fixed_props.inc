@@ -5,6 +5,7 @@
     constexpr auto fixed_audio_type = STR("/Script/Engine.AudioComponent");
     constexpr auto fixed_fire_type = STR("/Script/Niagara.NiagaraComponent");
     constexpr std::size_t fixed_roster_limit = 256, fixed_roster_bytes = 28 * 1024;
+    constexpr std::size_t fixed_tracking_limit = 4 * fixed_roster_limit;
 
     struct FixedState
     {
@@ -30,8 +31,9 @@
         std::vector<U::FWeakObjectPtr> levels;
         std::unordered_map<std::string, FixedState> desired;
         std::string rows;
+        std::size_t sample_cursor{};
         Clock::time_point next_sample{}, next_levels{};
-        bool initialized{}, overflow{};
+        bool initialized{};
     };
 
     thread_local FixedView host_fixed, guest_fixed;
@@ -111,7 +113,7 @@
             view = {};
             view.world = world;
         }
-        if (view.overflow || std::ranges::any_of(view.actors, [actor](const auto& entry) {
+        if (std::ranges::any_of(view.actors, [actor](const auto& entry) {
             return entry.actor.Get() == actor;
         })) return;
         const bool streamed = actor->GetLevel() != object(world, STR("PersistentLevel"));
@@ -133,11 +135,7 @@
         auto* fire_audio = burning ? owned_fixed_component(actor, STR("Fire01_Cue"), fixed_audio_type) : nullptr;
         auto* hum = guest && !standing ? owned_fixed_component(actor, STR("Audio"), fixed_audio_type) : nullptr;
         std::erase_if(view.actors, [&](const auto& entry) { return entry.id == id; });
-        if (view.actors.size() == fixed_roster_limit)
-        {
-            view.overflow = true;
-            return;
-        }
+        if (view.actors.size() >= fixed_tracking_limit) return;
         view.actors.push_back({actor, mesh, intact, wreck, hum, fire, fire_audio, std::move(id), destroyed, burning,
             property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed")), health, standing,
             reflected::read_bool(hum, STR("/Script/Engine.AudioComponent:IsPlaying")) == true, {}});
@@ -173,7 +171,6 @@
         })) return;
         view.levels = std::move(*levels);
         view.initialized = true;
-        view.overflow = false;
         std::erase_if(view.actors, [&](const auto& entry) {
             return !qualifying_fixed(entry.actor.Get(), world);
         });
@@ -256,13 +253,12 @@
     bool refresh_fixed_guest(FixedView& view, U::UWorld* world)
     {
         initialize_fixed(view, world, true);
-        if (view.overflow) return false;
         bool accepted = true;
         for (auto& entry : view.actors)
         {
-            if (!qualifying_fixed(entry.actor.Get(), world)) continue;
             const auto state = view.desired.find(entry.id);
-            if (state == view.desired.end() || entry.applied == state->second) continue;
+            if (state == view.desired.end() || entry.applied == state->second ||
+                !qualifying_fixed(entry.actor.Get(), world)) continue;
             if (update_fixed(entry, world, state->second.destroyed, state->second.fire)) entry.applied = state->second;
             else accepted = false;
         }

@@ -2724,13 +2724,18 @@ namespace silverfish::native_anomaly_fields
         if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_listen_world(world)) return empty;
         auto& view = host_fixed;
         initialize_fixed(view, world, false);
-        if (view.overflow) return empty;
         const auto now = Clock::now();
         if (now < view.next_sample) return view.rows;
         view.next_sample = now + std::chrono::milliseconds(200);
         view.rows.clear();
-        for (const auto& entry : view.actors)
+        const auto count = view.actors.size();
+        const auto sample_count = std::min(count, fixed_roster_limit);
+        // The bridge can carry one census slice. Leave the rest for the next sample.
+        auto index = count > sample_count && view.sample_cursor < count ? view.sample_cursor : 0;
+        for (std::size_t offset = 0; offset < sample_count; ++offset)
         {
+            const auto& entry = view.actors[index];
+            if (++index == count) index = 0;
             auto* actor = entry.actor.Get();
             auto* mesh = entry.mesh.Get();
             if (!qualifying_fixed(actor, world) || !mesh || object(actor, STR("RootComponent")) != mesh) continue;
@@ -2751,6 +2756,7 @@ namespace silverfish::native_anomaly_fields
             view.rows.push_back(!entry.burning ? '-' : !destroyed && entry.burning->GetPropertyValueInContainer(actor) ? '1' : '0');
             view.rows.push_back('\n');
         }
+        view.sample_cursor = index;
         return view.rows;
     }
 
