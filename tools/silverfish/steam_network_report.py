@@ -25,6 +25,12 @@ _CAPTURE_ERRORS = (OSError, RuntimeError, ValueError)
 _SNAPSHOT_TRIGGERS = ("periodic", "local_update", "host_hint")
 _DISPATCH_TIMELINE_FIELDS = ("dispatch_us", "title_hook_us", "bridge_command_us", "placed_respawn_probe_us")
 _DISPATCH_TIMELINE_TOTALS = ("bridge_command_total_us", "placed_respawn_probe_total_us")
+_SNAPSHOT_TIMELINE_BYTES = ("snapshot_encoded_bytes", "snapshot_received_bytes")
+_PACKET_TIMELINE_BYTES = (
+    "sent_ack_only_bytes", "received_ack_only_bytes",
+    "sent_stream_frame_bytes", "received_stream_frame_bytes",
+    "sent_snapshot_stream_retransmit_bytes", "sent_interaction_stream_retransmit_bytes",
+)
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
@@ -37,6 +43,9 @@ TIMELINE_COLUMNS = (
       for field in (f"{stage}_unreal_packets", f"{stage}_unreal_packets_over_1024")),
     *_DISPATCH_TIMELINE_FIELDS,
     *_DISPATCH_TIMELINE_TOTALS,
+    *_SNAPSHOT_TIMELINE_BYTES,
+    "sent_unreal_frame_bytes", "received_unreal_frame_bytes",
+    *_PACKET_TIMELINE_BYTES,
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -394,6 +403,14 @@ class _Report:
                 packet_sizes.extend((sum(mix_activity.get(key, 0) for key in keys), mix_activity.get(keys[-1], 0)))
             else:
                 packet_sizes.extend((None, None))
+        unreal_bytes = (None, None)
+        if mix_available:
+            unreal_bytes = (
+                mix_activity.get("sent_unreal_compact_frame_bytes", 0)
+                + mix_activity.get("sent_unreal_fragment_frame_bytes", 0),
+                mix_activity.get("received_unreal_compact_frame_bytes", 0)
+                + mix_activity.get("received_unreal_fragment_frame_bytes", 0),
+            )
         self.timeline.append((
             *window_ms, *group, sent_bytes, received_bytes, sdk_received, adapters.get("busiest_receive_bytes"),
             activity.get("quic_payload_bytes_sent"), activity.get("quic_payload_bytes_received"),
@@ -408,6 +425,9 @@ class _Report:
             *packet_sizes,
             *(longest.get(field) for field in _DISPATCH_TIMELINE_FIELDS),
             *((frame_timing or {}).get(field) for field in _DISPATCH_TIMELINE_TOTALS),
+            *(activity.get(field) for field in _SNAPSHOT_TIMELINE_BYTES),
+            *unreal_bytes,
+            *(mix_activity.get(field, 0) if mix_available else None for field in _PACKET_TIMELINE_BYTES),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,

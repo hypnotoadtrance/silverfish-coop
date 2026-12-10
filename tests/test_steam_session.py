@@ -453,6 +453,48 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([tuple(row[field] for field in fields) for row in rows],
                          [(12, 2, 8, 1), (0, 0, 0, 0), (None, None, None, None), (None, None, None, None)])
 
+    def test_network_timeline_keeps_payload_breakdown_outside_local_peaks(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        link_before, link_after = object(), object()
+        link_initial = {"snapshot_encoded_bytes": 6_000, "snapshot_received_bytes": 800}
+        mix_initial = {
+            "sent_unreal_compact_frame_bytes": 90_000, "sent_unreal_fragment_frame_bytes": 30_000,
+            "received_unreal_compact_frame_bytes": 80_000, "received_unreal_fragment_frame_bytes": 20_000,
+            "sent_ack_only_bytes": 400, "received_ack_only_bytes": 5_000,
+            "sent_stream_frame_bytes": 10_000, "received_stream_frame_bytes": 8_000,
+            "sent_snapshot_stream_retransmit_bytes": 500, "sent_interaction_stream_retransmit_bytes": 200,
+        }
+
+        def sample(when, steam, transport, mix, *, link=link_before, started=18):
+            report.sample(when, frame, (0, steam, 0, steam, 3), {},
+                          live_link=(link, started, transport), packet_mix=mix)
+
+        sample(20, 0, dict.fromkeys(link_initial, 0), {})
+        sample(21, 250_000, link_initial, mix_initial)
+        link_next = {"snapshot_encoded_bytes": 6_800, "snapshot_received_bytes": 950}
+        mix_next = {**mix_initial, "sent_unreal_compact_frame_bytes": 96_000,
+                    "received_unreal_fragment_frame_bytes": 21_200, "received_ack_only_bytes": 5_900,
+                    "sent_stream_frame_bytes": 10_900, "received_stream_frame_bytes": 8_200,
+                    "sent_snapshot_stream_retransmit_bytes": 600}
+        sample(22, 270_000, link_next, mix_next)
+        sample(23, 270_000, link_next, mix_next)
+        sample(24, 270_000, dict.fromkeys(link_next, 0), None, link=link_after, started=23.5)
+
+        result = report.result("host", VERSION)
+        self.assertEqual(result["overall"]["peak_receive_interval"]["received_bytes"], 250_000)
+        timeline = result["sample_timeline"]
+        rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        expected = {"snapshot_encoded_bytes": 800, "snapshot_received_bytes": 150,
+                    "sent_unreal_frame_bytes": 6_000, "received_unreal_frame_bytes": 1_200,
+                    "sent_ack_only_bytes": 0, "received_ack_only_bytes": 900,
+                    "sent_stream_frame_bytes": 900, "received_stream_frame_bytes": 200,
+                    "sent_snapshot_stream_retransmit_bytes": 100, "sent_interaction_stream_retransmit_bytes": 0}
+        self.assertEqual({name: rows[1][name] for name in expected}, expected)
+        self.assertEqual({name: rows[2][name] for name in expected}, dict.fromkeys(expected, 0))
+        self.assertEqual({name: rows[3][name] for name in expected}, dict.fromkeys(expected))
+
     def test_frame_histogram_merges_windows_before_computing_percentiles(self):
         report = steam_network_report._Report()
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
