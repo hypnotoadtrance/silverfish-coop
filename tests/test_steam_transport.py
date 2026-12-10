@@ -1143,6 +1143,43 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.01)
             self.assertEqual(guest._guest.get_extra_info("sockname"), (route.host, route.port))
 
+    async def test_steam_denial_while_rejoin_call_is_pending_retires_the_old_route(self):
+        platform = Platform()
+        host_api, guest_api = platform.client(HOST), platform.client(GUEST)
+        host, guest = await self.start(host_api), await self.start(guest_api)
+        await host.host(32124, fingerprint=FINGERPRINT)
+        route = await guest.join(LOBBY)
+        reconnecting = asyncio.Event()
+
+        def pending_join(lobby):
+            self.assertEqual(lobby, LOBBY)
+            reconnecting.set()
+            return 28
+
+        async with guest.maintain_guest_relay(route):
+            with patch.object(guest_api, "join_lobby", side_effect=pending_join) as rejoin:
+                platform.members.remove(GUEST)
+                departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, relay._ROSTER_DISCONNECTED)
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+                await asyncio.wait_for(reconnecting.wait(), 1)
+                self.assertIsNone(guest.lobby)
+                self.assertTrue(guest.guest_can_retry(LOBBY))
+
+                unrelated = struct.pack("<QQQI4x", LOBBY + 1, GUEST, HOST, relay._ROSTER_DENIED)
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, unrelated, 0)
+                self.assertTrue(guest.guest_can_retry(LOBBY))
+                denied = struct.pack("<QQQI4x", LOBBY, GUEST, HOST, relay._ROSTER_DENIED)
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, denied, 0)
+                self.assertFalse(guest.guest_can_retry(LOBBY))
+                self.assertIsNone(guest._guest)
+
+                platform.members.add(GUEST)
+                success = struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1)
+                guest._callback(_CALLBACK_ENTER, success, 28)
+                self.assertNotIn(GUEST, platform.members)
+                self.assertIsNone(guest.lobby)
+                rejoin.assert_called_once_with(LOBBY)
+
     def test_lobby_departure_or_sustained_absence_releases_established_flow(self):
         for explicit_departure in (False, True):
             with self.subTest(explicit_departure=explicit_departure):

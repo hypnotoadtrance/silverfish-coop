@@ -188,6 +188,7 @@ class SteamTransport:
         self._running_guest_route: SteamRoute | None = None
         self._running_guest_departure = asyncio.Event()
         self._local_lobby_exit: tuple[int, float] | None = None
+        self._guest_absent_since: float | None = None
         self._owner_lobby_exit: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
@@ -595,6 +596,7 @@ class SteamTransport:
         self._generation += 1
         self._guest_lobby_left = None
         self._local_lobby_exit = None
+        self._guest_absent_since = None
         self._owner_lobby_exit = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
@@ -656,6 +658,15 @@ class SteamTransport:
         return (self._guest is not None and self.lobby == lobby
                 or self.lobby is None and self._guest_lobby_left == lobby)
 
+    def _depart_local(self, *, allow_retry: bool) -> None:
+        lobby = self.lobby if allow_retry and self._guest is not None else None
+        keep_endpoint = (lobby is not None and self._running_guest_route is not None
+                         and self._running_guest_route.lobby == lobby)
+        self._release_lobby(retain_guest=keep_endpoint)
+        self._guest_lobby_left = lobby
+        if keep_endpoint:
+            self._running_guest_departure.set()
+
     def _refresh_roster(self, *, departed: int | None = None, change: int = 0) -> None:
         if self.lobby is None or self._owner is None:
             return
@@ -665,39 +676,47 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
+        local = self.api.local_id
         now = time.monotonic()
         explicit_exit = bool(change & _ROSTER_EXIT)
-        if change & _ROSTER_DEPARTURE and departed == self.api.local_id:
+        if change & _ROSTER_DEPARTURE and departed == local:
             # A chat update can arrive before membership changes in the roster API.
             self._local_lobby_exit = change, now + _RELAY_ABSENCE_GRACE
         if self._local_lobby_exit is not None:
             local_change, expires = self._local_lobby_exit
             # Confirm the departure using a populated roster or a lost owner lookup.
-            left = self.api.local_id not in members and (bool(members) or owner != self._owner)
+            left = local not in members and (bool(members) or owner != self._owner)
             if now >= expires:
                 self._local_lobby_exit = None
             elif left:
-                retry = (self.lobby if self._guest is not None and local_change & (_ROSTER_LEFT | _ROSTER_DISCONNECTED)
-                         and not local_change & _ROSTER_DENIED else None)
-                retain_guest = (retry is not None and self._running_guest_route is not None
-                                and self._running_guest_route.lobby == retry)
-                self._release_lobby(retain_guest=retain_guest)
-                self._guest_lobby_left = retry
-                if retain_guest:
-                    self._running_guest_departure.set()
+                allow_retry = bool(local_change & (_ROSTER_LEFT | _ROSTER_DISCONNECTED)
+                                   and not local_change & _ROSTER_DENIED)
+                self._depart_local(allow_retry=allow_retry)
                 return
-        if explicit_exit and departed == self._owner and departed != self.api.local_id:
+        if explicit_exit and departed == self._owner and departed != local:
             self._owner_lobby_exit = now + _RELAY_ABSENCE_GRACE
         if self._owner_lobby_exit is not None:
             if now >= self._owner_lobby_exit:
                 self._owner_lobby_exit = None
-            elif self.api.local_id in members and self._owner not in members:
+            elif local in members and self._owner not in members:
                 # Steam can still report the old owner after the roster
                 # confirms their departure. The campaign cannot follow a new owner.
                 self.leave()
                 return
-        if (owner not in members or self.api.local_id not in members
-                or len(members) > _MAX_MEMBERS or not all(map(_steam_id, members))):
+        # A populated roster that continuously omits this guest can confirm
+        # membership loss without a chat callback. Empty or conflicting samples
+        # only suspend forwarding, since they can occur during an SDK outage.
+        owner_present = owner in members and len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
+        if (owner_present and local not in members and self._guest is not None
+                and self._running_guest_route is not None and self._running_guest_route.lobby == self.lobby):
+            if self._guest_absent_since is None:
+                self._guest_absent_since = now
+            elif now - self._guest_absent_since >= _RELAY_ABSENCE_GRACE:
+                self._depart_local(allow_retry=True)
+                return
+        else:
+            self._guest_absent_since = None
+        if not owner_present or local not in members:
             # Suspend forwarding until Steam returns a complete roster. Keep the
             # UDP endpoints so QUIC can resume on the same route.
             self._members = set()
@@ -942,14 +961,17 @@ class SteamTransport:
                 self.queue_invite(int(match[1]))
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
+            if (peer == self.api.local_id and change & _ROSTER_DENIED
+                    and (lobby == self._guest_lobby_left or (self._running_guest_route is not None
+                         and lobby == self.lobby == self._running_guest_route.lobby))):
+                # Steam can deny membership before JoinLobby returns its handle's result.
+                self.leave()
+                return
             if lobby == self.lobby:
-                if (peer == self.api.local_id and change & _ROSTER_DENIED
-                        and self._owner is None and self._guest_lobby_left == lobby):
-                    self.leave()
-                    return
                 if change & _ROSTER_ENTERED:
                     if peer == self.api.local_id:
                         self._local_lobby_exit = None
+                        self._guest_absent_since = None
                     if peer == self._owner:
                         self._owner_lobby_exit = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,

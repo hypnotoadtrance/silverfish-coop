@@ -2140,6 +2140,34 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(wire._protocol, original_protocol)
                 admit.assert_called_once()
 
+                # The SDK can retain the owner and report a populated roster
+                # without the guest, without delivering a chat departure callback.
+                with (patch.object(guest_api, "lobby_owner", return_value=HOST),
+                      patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as rejoin):
+                    self.platform.members.remove(GUEST)
+                    guest.transport._refresh_roster()
+                    self.assertFalse(guest.transport._allowed(HOST))
+                    self.assertIs(guest.transport._guest, original_relay)
+                    self.platform.members.add(GUEST)
+                    guest.transport._refresh_roster()
+                    rejoin.assert_not_called()
+                    self.assertTrue(guest.transport._allowed(HOST))
+
+                    self.platform.members.remove(GUEST)
+                    guest.transport._refresh_roster()
+                    await self.ready(lambda: rejoin.called and guest.transport._allowed(HOST)
+                                     and host.transport._allowed(GUEST))
+                    rejoin.assert_called_once_with(LOBBY)
+                self.assertIs(guest.transport._guest, original_relay)
+                self.assertIs(wire._protocol, original_protocol)
+                admit.assert_called_once()
+                action = {"action": "after-silent-roster-loss"}
+                self.assertEqual(await wire.request(action), {"member": request["guest_id"]})
+                self.assertEqual(handle_request.call_count, 2)
+                handle_request.assert_called_with(request["guest_id"], action)
+                guest_game.sendto(b"after silent roster loss", wire.address)
+                self.assertEqual(await host_packets.receive(), (b"after silent roster loss", original_game_endpoint))
+
                 newer = LOBBY + 1
                 guest.transport.queue_invite(newer)
                 self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"
