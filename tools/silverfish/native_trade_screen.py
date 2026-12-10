@@ -71,7 +71,7 @@ class GuestPresence:
     def __init__(self):
         self.window = None
         self.pending_close = {}
-        self.task = None
+        self.tasks = {}
         self.next_touch = 0.0
 
     @staticmethod
@@ -89,9 +89,11 @@ class GuestPresence:
         return None
 
     async def close(self):
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        tasks = tuple(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.__init__()
 
     async def _send(self, client, window, edge, operation):
@@ -111,9 +113,10 @@ class GuestPresence:
                 pending.retry_at = time.monotonic() + _CLOSE_RETRY_SECONDS
 
     def poll(self, client, visit, settling):
-        if self.task is not None and self.task.done():
-            self.task.result()
-            self.task = None
+        for kind, task in tuple(self.tasks.items()):
+            if task.done():
+                del self.tasks[kind]
+                task.result()
         if visit is None:
             return
         now = time.monotonic()
@@ -147,20 +150,17 @@ class GuestPresence:
             self.window = observed
             self.next_touch = now + _RENEW_SECONDS
 
-        if self.task is not None:
-            return
-        # A finished window can release its trader even while another window
-        # is open or settling. Only renew a closed screen during its own settlement.
+        # The host keeps separate cash and barter reservations. Serialize
+        # each kind so delays in one cannot starve the other's lease.
         for pending in self.pending_close.values():
-            if not waiting(pending.window) and now >= pending.retry_at:
-                self.task = asyncio.create_task(self._send_close(client, pending))
-                return
-        if self.window is not None and now >= self.next_touch:
-            self.task = asyncio.create_task(self._send(client, self.window, "touch", uuid.uuid4().hex))
+            kind = pending.window.kind
+            if kind not in self.tasks and not waiting(pending.window) and now >= pending.retry_at:
+                self.tasks[kind] = asyncio.create_task(self._send_close(client, pending))
+        if self.window is not None and self.window.kind not in self.tasks and now >= self.next_touch:
+            self.tasks[self.window.kind] = asyncio.create_task(self._send(client, self.window, "touch", uuid.uuid4().hex))
             self.next_touch = now + _RENEW_SECONDS
-            return
         for pending in self.pending_close.values():
-            if pending.window in settling and now >= pending.next_touch:
-                self.task = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex))
+            kind = pending.window.kind
+            if kind not in self.tasks and pending.window in settling and now >= pending.next_touch:
+                self.tasks[kind] = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex))
                 pending.next_touch = now + _RENEW_SECONDS
-                return
