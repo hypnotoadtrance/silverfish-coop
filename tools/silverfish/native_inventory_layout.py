@@ -33,6 +33,7 @@ _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScra
 _RESIDENT_GUEST = "native_resident_guest_status"
 _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
 _PERSONAL_RETRY_DELAY = .75
+_ROOM_CONTACT_RETRY_DELAY = .05
 _DIALOGUE_TEMPLATE_ATTEMPTS = 3
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
@@ -455,16 +456,19 @@ class GuestPersonalActions:
         retry = await self._send(client, record)
         if retry:
             # The game may suspend polling until the connection is ready again.
-            now = time.monotonic()
-            if record is self._bypass:
-                delay = _PERSONAL_RETRY_DELAY if self._bypass_retry_at else record.first_retry_delay
-                self._bypass_retry_at = now + delay
+            bypass = record is self._bypass
+            previous = self._bypass_retry_at if bypass else self.next_retry
+            delay = retry
+            if retry is True:
+                delay = _PERSONAL_RETRY_DELAY if previous else record.first_retry_delay
+            deadline = time.monotonic() + delay
+            if bypass:
+                self._bypass_retry_at = deadline
             else:
-                delay = _PERSONAL_RETRY_DELAY if self.next_retry else record.first_retry_delay
-                self.next_retry = now + delay
-        return retry
+                self.next_retry = deadline
+        return bool(retry)
 
-    async def _send(self, client, record: PersonalInput) -> bool:
+    async def _send(self, client, record: PersonalInput) -> bool | float:
         if self.current_scope(client) != record.scope:
             return True
         if record is not self._bypass:
@@ -479,13 +483,8 @@ class GuestPersonalActions:
         except (RuntimeError, ValueError) as error:
             reason = str(error)
             if reason == "native_weapon_contact_room_pending":
-                # The host gives the room a short window to load. An earlier
-                # connection or owner retry must not consume that window.
-                if record is self._bypass:
-                    self._bypass_retry_at = 0.0
-                else:
-                    self.next_retry = 0.0
-                return True
+                # Retry at the network tick interval while the host's room wait is active.
+                return _ROOM_CONTACT_RETRY_DELAY
             if reason in _RETRYABLE:
                 return True
             if record.quest_activation and reason == "stock_dialogue_template_pending":

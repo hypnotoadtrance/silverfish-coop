@@ -100,17 +100,17 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(relay.task, "Time spent disconnected should count toward retry backoff")
                     if room_wait:
                         self.assertTrue(await relay.task)
-                        clock.return_value = 11.1
+                        clock.return_value = 11.02
                         await relay.poll(client, True)
                         self.assertIsNone(relay.task, "Room retries must still be paced")
-                        clock.return_value = 11.2
+                        clock.return_value = 11.06
                         await relay.poll(client, True)
                         self.assertIsNotNone(relay.task, "A new room wait needs a retry before the host deadline")
                         self.assertTrue(await relay.task)
-                        clock.return_value = 11.3
+                        clock.return_value = 11.08
                         await relay.poll(client, True)
                         self.assertIsNone(relay.task, "The same pending room still needs a paced retry")
-                        clock.return_value = 11.4
+                        clock.return_value = 11.12
                         await relay.poll(client, True)
                         self.assertIsNotNone(relay.task, "A second pending response must not back off past the deadline")
                     self.assertFalse(await relay.task)
