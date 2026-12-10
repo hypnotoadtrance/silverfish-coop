@@ -33,6 +33,8 @@ class Catalog:
         self.requests = []
         self.hold_port = None
         self.cancelled_reads = []
+        self.delay_portrait = False
+        self.portrait_ready = False
 
     def begin_native(self, generation):
         self.generation = generation
@@ -57,7 +59,12 @@ class Catalog:
         else:
             assert password == ""
         draft = STEAM_DRAFT if fingerprint else DRAFT
+        if fingerprint and self.delay_portrait:
+            return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", "-", True)
         return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", AVATAR if fingerprint else "")
+
+    def native_creator_image(self, generation, import_id):
+        return AVATAR if generation == self.generation and import_id == STEAM_DRAFT and self.portrait_ready else "-"
 
 
 class Steam:
@@ -267,8 +274,18 @@ async def verify(engine, progress):
         await click("cancel", "multiplayer", keys=("steam-public",))
         assert catalogue.cancelled_reads == ["31959", "31960"] and steam.cancelled == [11] and steam.route is None
         await click("steam-public", "join-steam-public", keys=("lobby-11",))
+        catalogue.delay_portrait = True
         await click("lobby-11", "join-catalogue", keys=("character-" + CHARACTER,))
+        assert not any(choice.avatar for choice in forms._page.choices)
+        await click("character-" + CHARACTER, "join-confirm")
+        await click("back", "join-catalogue", focus="character-" + CHARACTER)
+        catalogue.portrait_ready = True
+        async with asyncio.timeout(3):
+            while not any(choice.avatar == AVATAR for choice in forms._page.choices):
+                await asyncio.sleep(.04)
         await controls.input("avatar", "character-" + CHARACTER)
+        await wait_menu("join-catalogue", focus="character-" + CHARACTER)
+        catalogue.delay_portrait = False
         await click("character-" + CHARACTER, "join-confirm")
         steam.public_available = False
         searches = steam.searches
@@ -309,7 +326,7 @@ async def verify(engine, progress):
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,
             "cached_lobby_back": True,
             "gameplay_refusal_reason": "wipe_in_progress", "steam_launch_refusal": "steam_lobby_closed",
-            "manage_character_avatar": True, "join_character_avatar": True}
+            "manage_character_avatar": True, "join_character_avatar": True, "delayed_join_portrait": True}
 
 
 async def run_fixture(engine):

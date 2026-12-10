@@ -208,6 +208,7 @@ class NativeJoinCatalog:
     characters: Roster
     creator: str | None
     creator_image: str = field(repr=False)
+    avatar_loading: bool = False
 
 
 class TitleJoinSettings:
@@ -238,6 +239,7 @@ class TitleJoinSettings:
         self._direct_profile, self._qualify_connection = direct_profile, qualify_connection
         self._endpoint_fingerprint = endpoint_fingerprint
         self._profile_avatars = profile_avatars
+        self._avatar_work: tuple[tuple[str, str], asyncio.Task[str]] | None = None
         self.request_path, self.response_path = bridge / REQUEST_FILE, bridge / RESPONSE_FILE
         self._storage = bridge / "title-join-imports"
         self._generation = self._resolved = None
@@ -274,6 +276,7 @@ class TitleJoinSettings:
                 or not _token(generation)):
             raise _DraftError("title_join_stale_generation")
         if generation != self._generation:
+            self._cancel_avatar()
             self._generation = generation
             self._resolved = None
             self._imports.clear()
@@ -281,6 +284,7 @@ class TitleJoinSettings:
     def disarm_native(self) -> None:
         """End a native title offer after its selected connection has been resolved."""
         if self._native_title:
+            self._cancel_avatar()
             self._generation = None
             self._resolved = None
             self._imports.clear()
@@ -324,9 +328,10 @@ class TitleJoinSettings:
         endpoint = _endpoint_values(address, port, password, fingerprint)
         draft = _Direct(secrets.token_hex(16))
         self._native_pending = True
+        self._cancel_avatar()
         self._imports.clear()
         try:
-            roster, creator, image = await self._connect_endpoint(draft, endpoint)
+            roster, creator, account = await self._connect_endpoint(draft, endpoint)
         except (direct_ip.HostTrustRequired, _DraftError):
             raise
         except (OSError, RuntimeError, ValueError):
@@ -337,7 +342,7 @@ class TitleJoinSettings:
             raise _DraftError("title_join_stale_generation")
         draft.characters = roster
         self._imports[draft.identity] = draft
-        return NativeJoinCatalog(draft.identity, roster, creator, image)
+        return self._native_catalogue(draft, creator, account)
 
     async def create_native(self, generation: str, import_id: str, attempt: str,
                             character: GuestCharacter) -> NativeJoinCatalog:
@@ -358,7 +363,7 @@ class TitleJoinSettings:
         try:
             for replay in (False, True):
                 try:
-                    roster, creator, image = await self._fetch(draft, name, attempt, appearance, profile,
+                    roster, creator, account = await self._fetch(draft, name, attempt, appearance, profile,
                                                                 deadline=deadline)
                 except link.LinkError:
                     if replay:
@@ -377,7 +382,47 @@ class TitleJoinSettings:
         if self._closed or generation != self._generation or self._imports.get(import_id) is not draft:
             raise _DraftError("title_join_stale_generation")
         draft.characters = roster
-        return NativeJoinCatalog(import_id, roster, creator, image)
+        return self._native_catalogue(draft, creator, account)
+
+    async def _read_avatar(self, account: str) -> str:
+        try:
+            async with asyncio.timeout(_AVATAR_LOOKUP_TIMEOUT):
+                images = await self._profile_avatars({account})
+                if isinstance(images, dict) and isinstance(image := images.get(account), str):
+                    return image
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return "-"
+
+    def _cancel_avatar(self) -> None:
+        work, self._avatar_work = self._avatar_work, None
+        if work is not None:
+            _, task = work
+            task.cancel()
+            self._retired.add(task)
+            task.add_done_callback(self._forget_task)
+
+    def _native_catalogue(self, draft, creator, account):
+        key = (draft.identity, account) if account and draft.characters and self._profile_avatars is not None else None
+        if self._avatar_work is not None and self._avatar_work[0] != key:
+            self._cancel_avatar()
+        if key is not None and self._avatar_work is None:
+            self._avatar_work = key, asyncio.create_task(self._read_avatar(account))
+        return NativeJoinCatalog(draft.identity, draft.characters, creator,
+                                 self.native_creator_image(self._generation, draft.identity),
+                                 self._avatar_work is not None and not self._avatar_work[1].done())
+
+    def native_creator_image(self, generation: str, import_id: str) -> str:
+        work = self._avatar_work
+        if (generation == self._generation and import_id in self._imports and work is not None
+                and work[0][0] == import_id and work[1].done() and not work[1].cancelled()):
+            return work[1].result()
+        return "-"
+
+    async def _legacy_catalogue(self, pending):
+        characters, creator, account = await pending
+        image = await self._read_avatar(account) if account and characters and self._profile_avatars is not None else "-"
+        return characters, creator, image
 
     def _forget_task(self, task):
         self._retired.discard(task)
@@ -464,23 +509,17 @@ class TitleJoinSettings:
             if created is not None and created not in characters:
                 raise _DraftError("catalog_invalid")
 
-        creator, image = None, "-"
+        creator, creator_account = None, None
         owner = reply.get("creator")
         if isinstance(owner, dict) and owner.keys() == {"name", "steam_account"}:
             display_name, account = owner["name"], owner["steam_account"]
             if (isinstance(display_name, str) and 1 <= len(display_name) <= 64 and display_name.isprintable()
                     and display_name == display_name.strip() and valid_steam_account(account)):
-                creator = display_name
-                if self._profile_avatars is not None and characters:
-                    try:
-                        async with asyncio.timeout(_AVATAR_LOOKUP_TIMEOUT):
-                            image = (await self._profile_avatars({account})).get(account, "-")
-                    except (OSError, RuntimeError, ValueError):
-                        pass
-        return characters, creator, image
+                creator, creator_account = display_name, account
+        return characters, creator, creator_account
 
     async def _connect(self, draft: _Direct, payload: bytes):
-        return await self._connect_endpoint(draft, _endpoint(payload))
+        return await self._legacy_catalogue(self._connect_endpoint(draft, _endpoint(payload)))
 
     async def _connect_endpoint(self, draft, endpoint):
         from .service import PROTOCOL, staged_build, validate_invite
@@ -572,7 +611,8 @@ class TitleJoinSettings:
                 return self._error(operation_id, "unknown_import")
             if len(draft.characters) >= MAX_CHARACTERS:
                 return self._error(operation_id, "create_refused")
-        task = asyncio.create_task(self._fetch(draft, request.name, operation_id, request.appearance, request.profile))
+        task = asyncio.create_task(self._legacy_catalogue(
+            self._fetch(draft, request.name, operation_id, request.appearance, request.profile)))
         self._pending = _Pending(task, operation_id, draft, created_file)
 
     def _complete(self):
@@ -669,6 +709,8 @@ class TitleJoinSettings:
         self._closed = True
         if self._native_title:
             self.disarm_native()
+            if self._retired:
+                await asyncio.gather(*self._retired, return_exceptions=True)
             return
         self._resolved = None
         self._switch(None)

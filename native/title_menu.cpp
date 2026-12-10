@@ -227,6 +227,19 @@ namespace
             return;
         }
         auto& model = *update.page;
+        const bool portrait_refresh = page == Page::form && form_page && model.key == "join-catalogue" &&
+            form_page->key == model.key && form_page->heading == model.heading && form_page->note == model.note &&
+            model.fields.empty() && form_page->fields.empty() &&
+            std::ranges::equal(form_page->choices, model.choices, [](const auto& old, const auto& next) {
+                return old.key == next.key && old.label == next.label && old.detail == next.detail;
+            }) &&
+            !std::ranges::equal(form_page->choices, model.choices, {}, &forms::Choice::avatar, &forms::Choice::avatar);
+        // A portrait can arrive on the same tick as a stock button press.
+        if (portrait_refresh)
+        {
+            if (const auto pressed = view.take_press(input); pressed && dispatch(input, *pressed)) return;
+        }
+        const auto focus = portrait_refresh ? view.focused(input) : std::nullopt;
         std::vector<surface::Choice> choices;
         std::vector<surface::Field> fields;
         choices.reserve(model.choices.size());
@@ -234,14 +247,14 @@ namespace
         for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label, choice.avatar, choice.detail});
         for (const auto& field : model.fields) fields.push_back({field.key, field.label, field.value, field.password});
         rendering = true;
-        const bool mounted = view.render(input, {model.heading, model.note, choices, model.focus, fields});
+        const bool mounted = view.render(input, {model.heading, model.note, choices, focus.value_or(model.focus), fields});
         rendering = false;
         if (mounted)
         {
             page = Page::form;
             form_page = std::move(model);
         }
-        else
+        else if (!portrait_refresh)
         {
             (void)render(input, Page::multiplayer);
         }

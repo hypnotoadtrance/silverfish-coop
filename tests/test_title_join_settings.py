@@ -118,11 +118,14 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_catalogue_survives_profile_image_timeout(self):
         account = "76561198000000002"
         reply = {"ok": True, "characters": [ROW], "creator": {"name": "Steam Test Guest", "steam_account": account}}
-        pending = asyncio.Event()
+        pending, finished = asyncio.Event(), asyncio.Event()
 
         async def stalled_avatar(accounts):
             self.assertEqual(accounts, {account})
-            await pending.wait()
+            try:
+                await pending.wait()
+            finally:
+                finished.set()
 
         connection = Mock()
         photos = AsyncMock(side_effect=stalled_avatar)
@@ -136,8 +139,12 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
               patch.object(direct_ip, "connect", AsyncMock(return_value=connection)),
               patch("tools.silverfish.title_join_settings._AVATAR_LOOKUP_TIMEOUT", .01, create=True)):
             catalogue = await settings.connect_native(GEN, "127.0.0.1", "7777")
+            self.assertFalse(finished.is_set())
+            self.assertTrue(catalogue.avatar_loading)
+            await asyncio.wait_for(finished.wait(), timeout=1)
         self.assertEqual(catalogue.characters, ((CHARACTER, "Àlex"),))
         self.assertEqual((catalogue.creator, catalogue.creator_image), ("Steam Test Guest", "-"))
+        self.assertEqual(settings.native_creator_image(GEN, catalogue.import_id), "-")
         self.assertIs(settings.resolve(GEN, catalogue.import_id, CHARACTER), connection)
         photos.assert_awaited_once_with({account})
 

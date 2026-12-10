@@ -936,8 +936,17 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         profile = self.directory / "guest-profile"
         profile.mkdir()
+        portrait_ready, portrait_finished = asyncio.Event(), asyncio.Event()
+        portrait = steam_session._avatar_hex(bytes((72, 152, 218, 255)) * 1024)
+
+        async def profile_avatars(accounts):
+            await portrait_ready.wait()
+            portrait_finished.set()
+            return dict.fromkeys(accounts, portrait)
+
         settings = TitleJoinSettings(self.directory, mailbox, direct_profile=profile,
-                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True, timeout=6)
+                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True, timeout=6,
+                                     profile_avatars=profile_avatars)
         generation = "a" * 32
         forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
         self.addAsyncCleanup(settings.close)
@@ -989,6 +998,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     character_key = f"character-{character}"
                 self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
                 self.assertIn(character_key, {item.key for item in catalogue.choices})
+                self.assertFalse(portrait_finished.is_set())
+                self.assertTrue(all(not choice.avatar for choice in catalogue.choices))
+                wire = Mock(action=Mock(return_value=None), reply=Mock(return_value=True))
+                controller = NativeTitleForms(wire, Mock(), mailbox, settings=settings)
+                controller._join, controller._side, controller._page = forms, "join", catalogue
+                controller._lease = 9
+                portrait_ready.set()
+                await asyncio.wait_for(portrait_finished.wait(), timeout=1)
+                await controller.service(Mock())
+                lease, serial, refreshed = wire.reply.call_args.args
+                self.assertEqual((lease, serial), (9, 0))
+                self.assertEqual(refreshed, replace(catalogue, choices=tuple(
+                    replace(choice, avatar=portrait) if choice.key.startswith("character-") else choice
+                    for choice in catalogue.choices)))
+                await controller.service(Mock())
+                wire.reply.assert_called_once()
                 self.assertEqual((await forms.handle(character_key, {})).name, "join-confirm")
                 self.assertEqual((await forms.handle("back", {})).focus, character_key)
                 abandoned_draft = forms._catalogue.import_id
@@ -1211,6 +1236,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             page = await forms.resume_creator(generation, attempt, GuestCharacter(name, appearance, profile))
             self.assertEqual(page.name, "join-catalogue")
             self.assertIn(name, {choice.label for choice in page.choices}, page.note)
+            await asyncio.sleep(0)
             photos.assert_awaited_once_with({str(account)})
             key, = (choice.key for choice in page.choices if choice.label == name)
             await forms.handle(key, {})

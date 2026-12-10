@@ -181,7 +181,7 @@ class JoinForms:
         catalogue = self._catalogue
         rows = catalogue.characters
         choices = self._paged(rows, lambda row: "character-" + row[0], lambda row: row[1],
-                              avatar=catalogue.creator_image or "")
+                              avatar=self._catalogue_avatar())
         if self._retry_creation is not None:
             choices.append(Choice("retry-create", "Retry Character Creation"))
         if len(rows) < MAX_CHARACTERS:
@@ -190,6 +190,23 @@ class JoinForms:
             note = f"Created by {catalogue.creator}"
         return self._show("join-catalogue", "Choose a character", (*choices, _BACK), note=note,
                           focus=focus or choices[0].key)
+
+    def _catalogue_avatar(self):
+        catalogue = self._catalogue
+        image = (self._settings.native_creator_image(self._offer, catalogue.import_id)
+                 if catalogue.avatar_loading else catalogue.creator_image)
+        return image if image and image != "-" else ""
+
+    def portrait_refresh(self, page):
+        if (page is None or page.name != "join-catalogue" or self._catalogue is None
+                or not self._catalogue.avatar_loading or self._offer != self._generation()
+                or self._creator_active or self._steam_route_closed()):
+            return None
+        if not (image := self._catalogue_avatar()):
+            return None
+        if any(choice.key.startswith("character-") and choice.avatar != image for choice in page.choices):
+            return replace(page, choices=tuple(replace(choice, avatar=image) if choice.key.startswith("character-")
+                                               else choice for choice in page.choices))
 
     async def resume_creator(self, generation: str, attempt: str, character: GuestCharacter | None, *,
                              failed: bool = False) -> Page:
