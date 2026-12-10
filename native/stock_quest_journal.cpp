@@ -721,13 +721,15 @@ namespace
                 {
                     const auto prior = std::ranges::find(last.rows, value->id, &Row::id);
                     const auto* existing = quests.entries.find_value(current, *key);
-                    // The live journal already owns the verified definition and
-                    // its asset references. Reuse it for this exact host source.
-                    if (prior != last.rows.end() && prior->verified_template && prior->source == value->source &&
-                        existing && quests.final->GetPropertyValueInContainer(existing) == prior->final &&
+                    // The table path identifies the authored row. Preview bytes can change
+                    // with the host's display budget without changing that identity.
+                    // Keep the last preview if this update carries progress alone.
+                    if (prior != last.rows.end() && journal::split_source(prior->source).first == path &&
+                        (prior->verified_template || display_source.empty()) && existing &&
+                        quests.final->GetPropertyValueInContainer(existing) == prior->final &&
                         quests.valid_details(existing))
                     {
-                        value->verified_template = true;
+                        value->verified_template = prior->verified_template;
                         deferred_definition = true;
                         requested.push_back({std::move(*value), *key, existing, {}});
                         continue;
