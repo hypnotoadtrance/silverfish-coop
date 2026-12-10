@@ -10498,7 +10498,8 @@ namespace
                 action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project ||
                 action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_apply ||
                 action == NativeCommand::resident_matrix_stock || action == NativeCommand::resident_avatar ||
-                action == NativeCommand::resident_quest_project || action == NativeCommand::resident_board_view)
+                action == NativeCommand::resident_quest_project || action == NativeCommand::resident_board_view ||
+                action == NativeCommand::resident_breakables_project)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
