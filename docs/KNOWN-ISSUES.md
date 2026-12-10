@@ -18,7 +18,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 | Avatars and party HUD | Isolated tests verified host and guest appearance, head and tail attachment, and the full five-player HUD. Recheck host gear on both guests, head and eye motion, utility poses, and portraits and markers after rejoin. |
 | Progress and travel | Isolated tests covered delayed arrival, stacked High Jump, a stalled destination connection, and party wipe recovery. Recheck characters, retained gear, and journals after travel, rejoin, and party wipe on Steam. |
 | Shared world and loot | Isolated tests covered locker and latch state, lamp breakage, pickup respawn, streamed prop damage, and media playback. During the next split-room test, add a fixed power box or fuel tank alongside the vehicle trunk, moving drop, and Crossroads buried package. |
-| Quests and content mods | Isolated tests covered stock and mounted quests, randomized pickups, turn-ins, and mounted-map joining. Retest Simmi and the board, a quest pickup in a room the host has unloaded, and a matching content pack on separate PCs. |
+| Quests and content mods | Isolated tests covered stock and mounted quests, randomized pickups, turn-ins, and mounted-map joining. Retest Simmi and the board while another guest loots. Also check a quest pickup in a room the host has unloaded and an offer from a matching content pack. |
 
 [Build-by-build results and limitations](NATIVE-INTEGRATION.md#private-package-without-lua)
 
