@@ -6,7 +6,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 1. **Steam setup and recovery.** Retest the stock-integrated menus, passwordless joining, simultaneous character creation, and rejoin after a guest crash or a host return to title.
 2. **Three-player combat and trading.** Retest Friendly Fire, guest reload and damage, and exclusive access to both trader types. Capture the crash report if the host closes during a trade.
-3. **Performance.** Compare the same route and party size on Steam, with the party HUD on and off. Isolated Depot and Crossroads tests maintained about 20 heartbeats per second. The 100 ms response target and the cause of reported receive spikes still need separate-PC measurements. [Timing capture](PLAYING-COOP.md#network-timing)
+3. **Performance.** Compare the same route and party size on Steam, with the party HUD on and off. Isolated Depot and Crossroads tests maintained about 20 heartbeats per second. The 100 ms response target and reported receive spikes still need separate-PC measurements. Enable the traffic report on each PC to compare the same interval across the party. [Timing capture](PLAYING-COOP.md#network-timing)
 
 ## Open defects and targeted follow-ups
 
