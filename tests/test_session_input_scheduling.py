@@ -1141,7 +1141,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.CRATE_ITEM_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.DEVICE_STATE_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1175,6 +1175,61 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(compact_wire), len(actor_wire))
         self.assertLess(len(compact_wire), len(service.link._encode_response(legacy, snapshot=True)))
         self.assertEqual(stats.snapshot_world_delta_responses, 1)
+
+    def test_device_state_delta_rebuilds_exact_retirements_and_fire_after_reply_loss(self):
+        snapshot = gameplay_snapshot
+        epoch = "c" * 32
+        envelope = {"zone": OBSERVATORY, "zone_epoch": epoch, "viewer_role": "guest", "travel_in_progress": False}
+        root = "/CommunityMaps/Foundry.Foundry:PersistentLevel."
+        alarms = {f"AlarmLight_BP_C {root}AlarmLight_BP_C_{index}":
+                  {"powered": True, "angles": [0., 0., 0.], "panel": "-", "lights": {}, "observed_at": 100}
+                  for index in range(240)}
+        alarm, neighbor, *_ = alarms
+        props = {root + f"Prop_Standing_FuelTank_C_{index}": False for index in range(64)}
+        tank = next(iter(props))
+        power, fixed = service.native_stock_switch.KEY, service.native_anomaly_effects.FIXED_EXPLOSIVES
+        scope = {"map": OBSERVATORY, "epoch": epoch}
+        initial = {power: {**scope, "switches": alarms}, fixed: {**scope, "props": props}}
+        state = {power: {**scope, "switches": {key: value for key, value in alarms.items() if key != alarm},
+                         "retired": {alarm: 101}}, fixed: {**scope, "props": props, "burning": {tank: True}}}
+        host, guest = snapshot.HostSnapshots(), snapshot.ClientSnapshots()
+
+        def send(peer, base, gameplay, level):
+            return host.encode(peer, "scout", base, {**envelope, "gameplay": gameplay}, field_updates=level)
+
+        level = getattr(snapshot, "DEVICE_STATE_LEVEL", snapshot.CRATE_ITEM_LEVEL)
+        device_changes = "device_changes"
+        first = send("guest", "", initial, level)
+        guest.read(first)
+        prior = send("legacy", "", initial, snapshot.CRATE_ITEM_LEVEL)
+        older = send("legacy", prior[snapshot.REVISION], state, snapshot.CRATE_ITEM_LEVEL)
+        send("guest", guest.base, {**state, fixed: initial[fixed]}, level)  # A lost response.
+        newer = send("guest", guest.base, state, level)
+        rows = newer.get(snapshot.DELTA, {}).get(snapshot.ROW_CHANGES, {})
+        self.assertEqual(rows.get(power), {"changed": {}, "removed": [alarm],
+                                         device_changes: {"changed": {alarm: 101}, "removed": []}})
+        self.assertEqual(rows[fixed], {"changed": {}, "removed": [],
+                                      device_changes: {"changed": {tank: True}, "removed": []}})
+        self.assertTrue(guest.device_state_updates)
+        self.assertEqual(guest.read(newer), state)
+        self.assertIn(neighbor, guest.read_only_section(power)["switches"])
+        self.assertEqual(older["gameplay"], state)
+        traffic = service.link._TransportStatistics()
+        compact = service.link._encode_response(newer, snapshot=True, stats=traffic)
+        self.assertEqual(traffic.snapshot_rows_changed, 3)
+        self.assertLess(len(compact), len(service.link._encode_response(older, snapshot=True)))
+
+        for section, actor, invalid in ((power, alarm, True), (fixed, tank, 1)):
+            with self.subTest(section=section):
+                reader = snapshot.ClientSnapshots()
+                reader.read(first)
+                corrupted = deepcopy(newer)
+                corrupted[snapshot.DELTA][snapshot.ROW_CHANGES][section][device_changes]["changed"][actor] = invalid
+                with self.assertRaisesRegex(RuntimeError, "matching baseline"):
+                    reader.read(corrupted)
+
+        restored = send("guest", guest.base, initial, level)
+        self.assertEqual(guest.read(restored), initial)
 
     def test_fixed_prop_delta_only_sends_changed_wreck_rows(self):
         snapshot = gameplay_snapshot
@@ -1518,7 +1573,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.CRATE_ITEM_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.DEVICE_STATE_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1776,7 +1831,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.guest_personal_actions.health_after = 10
         health["sequence"] = 10
         await refresh()
-        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.CRATE_ITEM_LEVEL)
+        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.DEVICE_STATE_LEVEL)
         self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 10)
         self.assertEqual(received[-1][snapshot.DELTA], {"changed": {}, "removed": []})
         self.assertEqual(client.gameplay_snapshots.base, base)

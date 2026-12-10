@@ -59,10 +59,13 @@ PLACED_PICKUP_UPDATES = "gameplay_placed_pickup_updates"
 PLACED_PICKUP_LEVEL = 7
 CRATE_ITEM_UPDATES = "gameplay_crate_item_updates"
 CRATE_ITEM_LEVEL = 8
+DEVICE_STATE_UPDATES = "gameplay_device_state_updates"
+DEVICE_STATE_LEVEL = 9
 HEALTH_SEQUENCE = "health_seq"
 JOURNAL_ROW_CHANGES = "native_stock_quest_journal_rows"
 ROW_CHANGES = "rows"
 ITEM_CHANGES = "item_changes"
+DEVICE_CHANGES = "device_changes"
 FIELD_CHANGES = "fields"
 ROSTER_CHANGES = "rosters"
 WORLD_SECTION = "host_world"
@@ -71,6 +74,8 @@ _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
 _PICKUP_SECTION = "native_resident_placed_pickups"
 _CRATE_SECTION = "native_loot_rolls"
+_SWITCH_SECTION = "native_stock_switches"
+_FIXED_SECTION = "native_fixed_explosives"
 _CRATE_ITEM_IDENTITY = {"guid", "class_path"}
 _PICKUP_FIELDS = {
     "native_placed_pickup_items": (_PICKUP_SECTION, "items"),
@@ -88,11 +93,12 @@ _TABLES = {
     _CRATE_SECTION: None,
     "native_stock_enemy_loot": None,
     "native_stock_doors": "doors",
-    "native_stock_switches": "switches",
+    _SWITCH_SECTION: "switches",
     "native_explosive_canisters": "props",
-    "native_fixed_explosives": "props",
+    _FIXED_SECTION: "props",
 }
-_SEQUENCED_TABLES = {"native_stock_doors", "native_stock_switches"}
+_SEQUENCED_TABLES = {"native_stock_doors", _SWITCH_SECTION}
+_DEVICE_STATE_FIELDS = {_SWITCH_SECTION: "retired", _FIXED_SECTION: "burning"}
 _SCENE_FIELD = "native_scene"
 _JOURNAL_FIELD = "native_stock_quest_journal"
 _FIELD_PATHS = {
@@ -203,21 +209,34 @@ def _crate_item_patch(before, after):
     return patch or None
 
 
-def _row_patch(section, before, after, *, crate_updates=False):
+def _row_patch(section, before, after, *, crate_updates=False, device_updates=False):
     field = _TABLES[section]
     old, new = _table(before, field), _table(after, field)
     if old is None or new is None:
         return None
     metadata = {}
+    state_field = _DEVICE_STATE_FIELDS.get(section) if device_updates else None
+    state_changes = state_rows = 0
     if field is not None:
-        if before.keys() != after.keys():
+        if before.keys() - {state_field} != after.keys() - {state_field}:
             return None
-        for key in after.keys() - {field}:
+        for key in after.keys() - {field, state_field}:
             if _same_value(before[key], after[key]):
                 continue
             if key != "sequence" or section not in _SEQUENCED_TABLES or not _sequence(after[key]):
                 return None
             metadata[key] = after[key]
+    if state_field is not None and (state_field in before or state_field in after):
+        old_states, new_states = before.get(state_field, {}), after.get(state_field, {})
+        # The stock frames omit an empty state map. Preserve other shapes in a full frame.
+        if (type(old_states) is not dict or type(new_states) is not dict
+                or state_field in before and not old_states or state_field in after and not new_states):
+            return None
+        state_rows = len(new_states)
+        if not _same_value(old_states, new_states):
+            updated, deleted = _difference(old_states, new_states)
+            state_changes = len(updated) + len(deleted)
+            metadata[DEVICE_CHANGES] = {"changed": updated, "removed": deleted}
     changed, removed = _difference(old, new)
     items = {}
     if crate_updates and section == _CRATE_SECTION:
@@ -225,10 +244,11 @@ def _row_patch(section, before, after, *, crate_updates=False):
             if patch := _crate_item_patch(old[crate], changed[crate]):
                 items[crate] = patch
                 del changed[crate]
-    count = len(changed) + len(removed)
+    count = len(changed) + len(removed) + state_changes
+    total = len(new) + state_rows
     if items:
         return {"changed": changed, "removed": removed, ITEM_CHANGES: items}
-    if metadata and not count or 0 < count <= len(new) // 2 and len(new) >= 4:
+    if metadata and not count or 0 < count <= total // 2 and total >= 4:
         return {"changed": changed, "removed": removed, **metadata}
     return None
 
@@ -281,9 +301,31 @@ def _apply_rows(gameplay: dict, sections: dict) -> None:
         if field is None:
             gameplay[section] = updated
         else:
-            gameplay[section] = {**previous, field: updated}
+            frame = {**previous, field: updated}
             if "sequence" in patch:
-                gameplay[section]["sequence"] = patch["sequence"]
+                frame["sequence"] = patch["sequence"]
+            if DEVICE_CHANGES in patch:
+                state_field = _DEVICE_STATE_FIELDS[section]
+                state = patch[DEVICE_CHANGES]
+                states = _apply(previous.get(state_field, {}), state["changed"], state["removed"])
+                if states:
+                    frame[state_field] = states
+                else:
+                    frame.pop(state_field, None)
+            gameplay[section] = frame
+
+
+def _valid_device_updates(section, previous, patch):
+    field = _DEVICE_STATE_FIELDS.get(section)
+    if field is None or type(patch) is not dict or patch.keys() != {"changed", "removed"}:
+        return False
+    states = previous.get(field, {})
+    changed, removed = patch["changed"], patch["removed"]
+    if type(states) is not dict or not _valid_patch(states, changed, removed):
+        return False
+    if section == _SWITCH_SECTION:
+        return all(_sequence(version) and version > 0 for version in changed.values())
+    return all(type(burning) is bool for burning in changed.values())
 
 
 def _valid_crate_item_updates(table, rows):
@@ -481,7 +523,8 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        crate_updates = valid_base and type(field_updates) is int and field_updates == CRATE_ITEM_LEVEL
+        device_updates = valid_base and type(field_updates) is int and field_updates == DEVICE_STATE_LEVEL
+        crate_updates = device_updates or valid_base and type(field_updates) is int and field_updates == CRATE_ITEM_LEVEL
         placed_pickup_updates = (crate_updates
                                  or valid_base and type(field_updates) is int and field_updates == PLACED_PICKUP_LEVEL)
         health_sequence_updates = (placed_pickup_updates
@@ -535,7 +578,8 @@ class HostSnapshots:
                         continue
                     if section == _PICKUP_SECTION and not pickup_updates:
                         continue
-                    if patch := _row_patch(section, old[section], changed[section], crate_updates=crate_updates):
+                    if patch := _row_patch(section, old[section], changed[section], crate_updates=crate_updates,
+                                           device_updates=device_updates):
                         rows[section] = patch
                         del changed[section]
             scene_updates = compact or type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
@@ -575,6 +619,7 @@ class HostSnapshots:
             reply[HEALTH_SEQUENCE_UPDATES] = True
             reply[PLACED_PICKUP_UPDATES] = True
             reply[CRATE_ITEM_UPDATES] = True
+            reply[DEVICE_STATE_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -611,6 +656,7 @@ class ClientSnapshots:
         self.health_sequence_updates = False
         self.placed_pickup_updates = False
         self.crate_item_updates = False
+        self.device_state_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -633,6 +679,7 @@ class ClientSnapshots:
         self.health_sequence_updates = self.roster_updates and reply.get(HEALTH_SEQUENCE_UPDATES) is True
         self.placed_pickup_updates = self.health_sequence_updates and reply.get(PLACED_PICKUP_UPDATES) is True
         self.crate_item_updates = self.placed_pickup_updates and reply.get(CRATE_ITEM_UPDATES) is True
+        self.device_state_updates = self.crate_item_updates and reply.get(DEVICE_STATE_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -669,6 +716,9 @@ class ClientSnapshots:
                 return None
             if ITEM_CHANGES in rows and (section != _CRATE_SECTION or not self.crate_item_updates
                                          or not _valid_crate_item_updates(table, rows)):
+                return None
+            if DEVICE_CHANGES in rows and (not self.device_state_updates
+                                           or not _valid_device_updates(section, previous_section, rows[DEVICE_CHANGES])):
                 return None
             if section == _PICKUP_SECTION and (not rows["changed"].keys() <= _PICKUP_TABLES
                                                or not set(rows["removed"]) <= {"replenished"}

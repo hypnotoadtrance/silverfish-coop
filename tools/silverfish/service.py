@@ -9173,7 +9173,8 @@ class Client:
         if self.gameplay_snapshots.base is not None:
             request[gameplay_snapshot.BASE] = self.gameplay_snapshots.base
             if self.gameplay_snapshots.compact_deltas:
-                request[gameplay_snapshot.FIELD_UPDATES] = (gameplay_snapshot.CRATE_ITEM_LEVEL
+                request[gameplay_snapshot.FIELD_UPDATES] = (gameplay_snapshot.DEVICE_STATE_LEVEL
+                    if self.gameplay_snapshots.device_state_updates else gameplay_snapshot.CRATE_ITEM_LEVEL
                     if self.gameplay_snapshots.crate_item_updates else gameplay_snapshot.PLACED_PICKUP_LEVEL
                     if self.gameplay_snapshots.placed_pickup_updates else gameplay_snapshot.HEALTH_SEQUENCE_LEVEL
                     if self.gameplay_snapshots.health_sequence_updates else gameplay_snapshot.ROSTER_LEVEL

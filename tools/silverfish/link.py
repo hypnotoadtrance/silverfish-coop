@@ -44,6 +44,7 @@ from .native_guest_drop_record import MAX_DROPS as MAX_STOCK_DROPS
 from .gameplay_snapshot import BASE as GAMEPLAY_BASE
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
 from .udp_socket import ignore_peer_resets
+from .gameplay_snapshot import DEVICE_CHANGES as GAMEPLAY_DEVICE_CHANGES
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
 from .gameplay_snapshot import ITEM_CHANGES as GAMEPLAY_CRATE_ITEMS
 from .gameplay_snapshot import JOURNAL_ROW_CHANGES as GAMEPLAY_JOURNAL_ROWS
@@ -804,8 +805,10 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
         if rows:
             stats.snapshot_row_delta_responses += 1
             stats.snapshot_world_delta_responses += GAMEPLAY_WORLD in rows
-            stats.snapshot_rows_changed += sum(len(patch["changed"]) + len(patch["removed"])
-                                               + len(patch.get(GAMEPLAY_CRATE_ITEMS, {})) for patch in rows.values())
+            stats.snapshot_rows_changed += sum(
+                len(patch["changed"]) + len(patch["removed"]) + len(patch.get(GAMEPLAY_CRATE_ITEMS, {}))
+                + len(patch.get(GAMEPLAY_DEVICE_CHANGES, {}).get("changed", ()))
+                + len(patch.get(GAMEPLAY_DEVICE_CHANGES, {}).get("removed", ())) for patch in rows.values())
         stats.snapshot_field_delta_responses += bool(fields)
         if isinstance(fields, dict) and GAMEPLAY_JOURNAL_ROWS in fields:
             stats.snapshot_journal_deltas_encoded += 1
