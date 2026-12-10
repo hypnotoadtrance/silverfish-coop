@@ -337,9 +337,9 @@ namespace
         if (skeletal)
         {
             Call set{component, STR("/Script/Engine.SkeletalMeshComponent:SetSkeletalMeshAsset"), 1};
-            if (!set.reference(STR("NewMesh"), asset) || !set.run()) return false;
-            silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
-                component, U::Cast<U::AActor>(reflect::owner(component)));
+            if (!set.reference(STR("NewMesh"), asset) || !set.run() ||
+                !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
+                    component, U::Cast<U::AActor>(reflect::owner(component)))) return false;
         }
         else
         {

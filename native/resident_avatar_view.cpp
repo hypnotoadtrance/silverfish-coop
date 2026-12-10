@@ -423,11 +423,8 @@ namespace
         existing = slot.Get();
         if (!existing) slot = existing = bind_component(pawn, parent, kind, socket);
         const bool skeletal_change = skeletal && reference(existing, STR("SkinnedAsset")) != asset;
-        if (existing && set_mesh(existing, asset, skeletal))
-        {
-            if (skeletal_change) view::keep_animation_updates_on_game_thread(existing, pawn);
-            return true;
-        }
+        if (existing && set_mesh(existing, asset, skeletal) &&
+            (!skeletal_change || view::keep_animation_updates_on_game_thread(existing, pawn))) return true;
         destroy(slot, pawn);
         return false;
     }
@@ -531,9 +528,12 @@ namespace
         // A new mesh can change the socket bindings while keeping this component alive.
         // The equipment pass will remount against the new mesh in this frame.
         if (body_changed && !new_body) silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
-        if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
-            return false;
-        if (body_changed) view::keep_animation_updates_on_game_thread(body, pawn);
+        if (!set_mesh(body, selected.body, true)) return false;
+        // Selecting the stock idle can replace the animation instance.
+        if (body_changed &&
+            (!view::keep_animation_updates_on_game_thread(body, pawn) ||
+             !play_stock_idle(body, movement, selected) ||
+             !view::keep_animation_updates_on_game_thread(body, pawn))) return false;
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
         entry.eyes.restore(entry.head.Get());
         if (!apply_head(entry, pawn, body, selected.head)) return false;
