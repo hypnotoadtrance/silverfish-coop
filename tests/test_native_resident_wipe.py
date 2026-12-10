@@ -157,7 +157,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     resident_quest_rewards=SimpleNamespace(settle=AsyncMock(), active={}), resident_wipe=worker,
                     resident_sealed_packages=SimpleNamespace(pending=None, poll_host=AsyncMock()),
                     resident_package_handoff=SimpleNamespace(pending=None, poll=AsyncMock()),
-                    resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
+                    resident_placed_pickups=SimpleNamespace(checkpoint_pending=False), service_resident_placed_pickups=AsyncMock(),
                     party={"players": {}}, native_recipients=dict, native_health_readback=None,
                     store=SimpleNamespace(character_names=Mock(return_value={})),
                     resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),

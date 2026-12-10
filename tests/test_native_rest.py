@@ -91,6 +91,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.native_loot_input = False
         host.observe = AsyncMock()
         host.stock_doors = SimpleNamespace(settle=Mock())
+        host.pending_shop_trade = host.pending_board_contract = None
+        host.resident_barter = SimpleNamespace(pending=None)
         host.mindcore_carry = None
         host.sync_native_health_limits = Mock()
         host.project_guest_sprints = AsyncMock()
@@ -101,7 +103,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.resident_wipe = SimpleNamespace(draft=None)
         host.resident_sealed_packages = SimpleNamespace(pending=None, poll_host=AsyncMock())
         host.resident_package_handoff = SimpleNamespace(pending=None, poll=AsyncMock())
-        host.resident_placed_pickups = SimpleNamespace(pending={})
+        host.resident_placed_pickups = SimpleNamespace(checkpoint_pending=False)
         host.resident_drops = SimpleNamespace(pending={})
         host.service_resident_placed_pickups = AsyncMock()
         host.service_resident_transport = AsyncMock()

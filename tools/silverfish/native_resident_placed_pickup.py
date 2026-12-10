@@ -308,6 +308,7 @@ class PendingClaim:
     dispatch_index: int
     retry_at: float = 0.0
     last_deferred: str | None = None
+    unverified: bool = False
 
 
 class HostClaims:
@@ -334,11 +335,15 @@ class HostClaims:
             self.pending.clear()
             self._dispatch_index = 0
 
+    @property
+    def checkpoint_pending(self):
+        return any(entry.unverified for entry in self.pending.values())
+
     def blocked(self, owner, source):
         if owner in self.pending or any(entry.claim.source == source for entry in self.pending.values()):
             return True
         # Do not let new results evict an unacknowledged command in the game.
-        return any(self._dispatch_index - entry.dispatch_index >= _NATIVE_RECEIPT_CAPACITY - 1
+        return any(entry.unverified and self._dispatch_index - entry.dispatch_index >= _NATIVE_RECEIPT_CAPACITY - 1
                    for entry in self.pending.values())
 
     def _stock_available(self, visit, source, class_path):
@@ -518,6 +523,11 @@ class HostClaims:
         claim = entry.claim
         _, epoch, area, scope = claim.visit
         self.pending.move_to_end(claim.owner)
+        earlier_unverified = entry.unverified
+        if retry and not earlier_unverified:
+            self._dispatch_index += 1
+            entry.dispatch_index = self._dispatch_index
+        entry.unverified = True
         try:
             route = ("auto",) if claim.auto_equip else ()
             receipt = await bridge.command(ACTION, scope, area, claim.owner, claim.pawn,
@@ -541,12 +551,17 @@ class HostClaims:
                 raise PickupReplyError("Native authored quest placement changed identity")
         except PickupRefused as error:
             reason = str(error)
-            if reason != _QUEST_ROOM_HIDDEN and not reason.startswith("mutation_unverified_"):
+            if reason == _QUEST_ROOM_HIDDEN:
+                # The game refused this attempt before any inventory mutation.
+                # An earlier unreadable result still needs its exact receipt.
+                entry.unverified = earlier_unverified
+            elif not reason.startswith("mutation_unverified_"):
                 del self.pending[claim.owner]
                 raise
             self._deferred(host, entry, error)
             raise party.RuleError(PENDING) from error
         except LocalCommandNotSubmitted as error:
+            entry.unverified = earlier_unverified
             if not retry:
                 del self.pending[claim.owner]
                 raise party.RuleError(BRIDGE_BUSY) from error

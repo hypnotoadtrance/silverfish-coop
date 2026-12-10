@@ -1014,12 +1014,12 @@ class Host:
         # The live claim may already have copied the items while its ledger receipt is pending.
         if self.resident_bags.pending:
             raise party.RuleError(native_resident_bags.PENDING)
-        if self.resident_placed_pickups.pending:
+        if self.resident_placed_pickups.checkpoint_pending:
             # A caller's proposed state was built before the missing ledger receipt.
             if proposed_party is not None:
                 raise party.RuleError(native_resident_placed_pickup.PENDING)
             await self.resident_placed_pickups.reconcile(self, bridge)
-            if self.resident_placed_pickups.pending:
+            if self.resident_placed_pickups.checkpoint_pending:
                 raise party.RuleError(native_resident_placed_pickup.PENDING)
         if self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending:
             if proposed_party is not None:
@@ -6192,7 +6192,7 @@ class Host:
                 can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
                            and self.pending_board_contract is None
                            and not buried_pending
-                           and not self.resident_placed_pickups.pending
+                           and not self.resident_placed_pickups.checkpoint_pending
                            and not self.resident_bags.pending
                            and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)
                            and not (self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending)
@@ -6233,12 +6233,12 @@ class Host:
                 settlement_pending = (self.resident_quest_rewards.active or self.resident_barter.pending
                                       or self.pending_shop_trade is not None or self.pending_board_contract is not None)
                 if (not self.native_checkpoint_unsafe and not settlement_pending and self.native_requests.empty()
-                        and not self.resident_placed_pickups.pending and not buried_pending
+                        and not self.resident_placed_pickups.checkpoint_pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge, transport)
                 if (not self.stopping and not settlement_pending
                         and (self.native_requests.empty() or self.native_checkpoint_unsafe)
-                        and not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
+                        and not self.resident_placed_pickups.checkpoint_pending and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
                     # A transport that already owns the checkpoint guard has to be
                     # able to resume before requests can drain.
@@ -6246,7 +6246,8 @@ class Host:
                     if not self.stopping and not self.native_checkpoint_unsafe and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_requests(bridge, transport)
-                if (not self.stopping and not settlement_pending and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
+                if (not self.stopping and not settlement_pending and not self.native_checkpoint_unsafe
+                        and not self.resident_placed_pickups.checkpoint_pending
                         and not buried_pending and not self.resident_package_handoff.pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)

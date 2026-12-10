@@ -35,7 +35,7 @@ def custody(state):
 class ResidentDigCheckpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_pending_permanent_excavation_defers_checkpoint_until_adoption(self):
         host = SimpleNamespace(resident_bags=SimpleNamespace(pending={}),
-            resident_placed_pickups=SimpleNamespace(pending={}), native_profile=None,
+            resident_placed_pickups=SimpleNamespace(checkpoint_pending=False), native_profile=None,
             last_game={"native_buried_birth_pending": True}, commit_checkpoint=AsyncMock(return_value=8))
         bridge = SimpleNamespace(command=AsyncMock())
         with self.assertRaisesRegex(party.RuleError, "host_save_capture_pending_buried_reward"):

@@ -678,6 +678,15 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.worker.blocked(FRIEND, HANDOFF_STREAM))
         self.assertFalse(self.host.party.get(native_loose_pickup.STATE))
         self.host.queue_guest_save.assert_not_called()
+        self.host.resident_bags = SimpleNamespace(pending=None)
+        self.host.resident_placed_pickups = self.worker
+        self.host.native_profile = None
+        self.host.commit_checkpoint = AsyncMock(return_value=5)
+        proposed = dict(self.host.party)
+        self.assertEqual(await service.Host.checkpoint_native(self.host, self.bridge, proposed_party=proposed), 5)
+        self.host.commit_checkpoint.assert_awaited_once_with(proposed, unleased_states=None, require_guest_frames=frozenset())
+        self.bridge.command.assert_awaited_once()
+        self.assertTrue(self.worker.blocked(FRIEND, HANDOFF_STREAM))
         self.worker.pending[OWNER].retry_at = 0
         await self.worker.reconcile(self.host, self.bridge)
         first = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
@@ -685,6 +694,23 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_count, 2)
         self.assertEqual(*self.bridge.command.await_args_list)
         self.assertFalse(self.worker.pending)
+
+    async def test_hidden_quest_refusal_keeps_an_earlier_unverified_pickup_fenced(self):
+        guest = f"Player_FP_C {HANDOFF_LEVEL}.Player_FP_C_1"
+        self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN},
+                                                       "guest": {"name": guest}})
+        self.host.native_recipients = lambda: {OWNER: {"pawn": guest, "connected": True}}
+        self.host.resident_bags = SimpleNamespace(pending=None)
+        self.host.resident_placed_pickups = self.worker
+        request = pickup.target(EPOCH, HANDOFF_STREAM, HANDOFF_CLASS)
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), pickup.PickupRefused(pickup._QUEST_ROOM_HIDDEN)]
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.worker.pending[OWNER].retry_at = 0
+        await self.worker.reconcile(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await service.Host.checkpoint_native(self.host, self.bridge, proposed_party=dict(self.host.party))
 
     async def test_lost_native_reply_blocks_only_conflicting_claims_and_replays_exact_operation(self):
         other = pickup.target(EPOCH, OTHER, CLASS)
@@ -742,7 +768,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_checkpoint_proposal_cannot_omit_a_recovering_pickup(self):
         self.host.resident_bags = SimpleNamespace(pending=None)
-        self.host.resident_placed_pickups = SimpleNamespace(pending={OWNER: object()}, reconcile=AsyncMock())
+        self.host.resident_placed_pickups = SimpleNamespace(checkpoint_pending=True, reconcile=AsyncMock())
         with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
             await service.Host.checkpoint_native(self.host, self.bridge, proposed_party=dict(self.host.party))
         self.host.resident_placed_pickups.reconcile.assert_not_called()

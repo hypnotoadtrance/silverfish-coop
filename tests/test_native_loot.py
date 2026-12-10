@@ -67,7 +67,7 @@ class LootCheckpointEscrowTests(unittest.IsolatedAsyncioTestCase):
         host = SimpleNamespace(
             party=live, native_profile=object(), allowed_maps={CROSSROADS, OBSERVATORY}, pending_host_save=None,
             pending_guest_saves={}, resident_bags=SimpleNamespace(pending=False),
-            resident_placed_pickups=SimpleNamespace(pending=False), capture_guest_records=AsyncMock(return_value={}),
+            resident_placed_pickups=SimpleNamespace(checkpoint_pending=False), capture_guest_records=AsyncMock(return_value={}),
             commit_checkpoint=AsyncMock(side_effect=commit),
         )
         host.zone_epoch = "a" * 32

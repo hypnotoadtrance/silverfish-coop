@@ -90,7 +90,7 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.host.pending_host_save = None
         self.host.pending_guest_saves = {}
         self.host.party = {}
-        self.host.resident_placed_pickups = SimpleNamespace(pending={})
+        self.host.resident_placed_pickups = SimpleNamespace(checkpoint_pending=False)
         self.host.resident_bags = native_resident_bags.HostBags()
         native_host_save.directory(self.host.native_profile).mkdir(parents=True)
         self.host.allowed_maps = {CROSSROADS}

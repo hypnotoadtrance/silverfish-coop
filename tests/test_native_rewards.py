@@ -41,7 +41,7 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         host.pending_host_save = None
         host.pending_guest_saves = {}
         host.resident_bags = SimpleNamespace(pending=False)
-        host.resident_placed_pickups = SimpleNamespace(pending=False)
+        host.resident_placed_pickups = SimpleNamespace(checkpoint_pending=False)
 
         self.live_xp = dict.fromkeys(self.pawns.values(), 10)
         self.slots = {}
