@@ -1644,8 +1644,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async with AsyncExitStack() as guest_scope:
             stop_reason = None
+            reopened = LOBBY + 1
             async with public_host(LOBBY) as (server, store, generation):
                 route, connection = await enroll(LOBBY)
+                # An accepted invitation can arrive after the current title has
+                # authenticated the campaign but before it hands off to gameplay.
+                guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
+                await self.ready(lambda: not guest.transport.pending_invites.empty())
                 await guest_scope.enter_async_context(guest.playing(
                     route.host, route.port, role="guest", guest_stop_reason=lambda: stop_reason))
                 created = await service._character_catalog(connection.session(), "Public Scout", "d" * 32)
@@ -1667,13 +1672,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await transport.close()
 
-            reopened = LOBBY + 1
             # The encrypted session has ended, but Steam still reports the old lobby.
-            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
-            await self.ready(lambda: not guest.transport.pending_invites.empty())
             self.assertEqual(guest.transport.lobby, LOBBY)
             self.assertFalse(guest.title_join.poll_invite())
             self.assertFalse(guest.transport.pending_invites.empty())
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+            await self.ready(lambda: guest.transport.pending_invites.qsize() == 2)
             with patch.object(steam_session, "time", wraps=time) as clock:
                 clock.monotonic.return_value = time.monotonic() + service.DEFAULT_RECONNECT_GRACE
                 await guest_scope.aclose()

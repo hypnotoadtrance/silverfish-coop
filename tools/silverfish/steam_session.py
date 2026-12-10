@@ -128,14 +128,17 @@ class _TitleSteamJoin:
     def poll_invite(self) -> bool:
         return not self._session._lock.locked() and self._ready_invite() is not None
 
-    def _reset_offers(self, *, departed: SteamRoute | None = None, allow_rejoin: bool = False):
+    def _clear_offers(self):
         self._public.clear()
         self._public_expires = 0.0
+        self._invite = self._retry_route = None
+
+    def _reset_offers(self, *, departed: SteamRoute | None = None, allow_rejoin: bool = False):
+        self._clear_offers()
         departed_lobby = departed.lobby if departed is not None else None
         now = time.monotonic()
         self._retry_route = (departed, now + _TITLE_OFFER_LIFETIME) if departed is not None and allow_rejoin else None
         newest = self._newest_invite(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
-        self._invite = None
         # Keep an eligible invite accepted while the game still owned the title.
         if departed_lobby is not None and newest is not None:
             expires = min(now + _TITLE_OFFER_LIFETIME,
@@ -411,11 +414,14 @@ class SteamSession:
                         network_run = None
                     if self.title_join is None:
                         _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
-                    else:
+                    elif guest_route is None:
                         self.title_join._reset_offers()
-                        if guest_route is not None:
-                            # An initial timing sample can yield while Steam delivers a departure.
-                            await relay.enter_async_context(self.transport.maintain_guest_relay(guest_route))
+                    else:
+                        # The title is closing, but a newer accepted invite can
+                        # still be needed after this guest session returns.
+                        self.title_join._clear_offers()
+                        # An initial timing sample can yield while Steam delivers a departure.
+                        await relay.enter_async_context(self.transport.maintain_guest_relay(guest_route))
                 async with steam_network_report.capture(self.work, network_run, self.transport, role):
                     try:
                         yield guest_route
