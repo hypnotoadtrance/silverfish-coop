@@ -10,7 +10,7 @@ from tools.silverfish.native_anomaly_effects import (
     ELECTRODE_VIEW, RESIDENT_ELECTRODES, ElectrodePlayback, electrode_resident_reply, valid_electrode_roster,
     ANGLER_COLORS, ANGLER_MAP, ANGLER_VIEW, RESIDENT_ANGLER, AnglerPlayback, angler_resident_reply,
     CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
-    KEY, VORTEX_SENSORS,
+    KEY, MAX_SENSORS, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
     project_fixed_explosives, project_observer_opacity, project_sensors, valid_acid_pools,
 )
@@ -496,6 +496,44 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         replacement = {source: {"destroyed": False, "damaged_mesh": False}}
         self.assertEqual(roster.observe({**game, FIXED_EXPLOSIVES: replacement}, epoch), replacement)
         self.assertEqual(roster.observe({**game, "save_scope": "d" * 32}, epoch), {})
+
+    async def test_full_fixed_prop_census_keeps_streamed_wreck_fire_and_corrections(self):
+        area, session, epoch, save = "/CommunityMaps/Shelter", "a" * 32, "b" * 32, "c" * 32
+        room = "/CommunityMaps/Pump-Room_Instance17.Pump-Room:PersistentLevel."
+        box = room + "Prop_Explosive_PowerBox_C_2"
+        tank = room + "Prop_Standing_FuelTank_C_3"
+        intact = {"destroyed": False, "damaged_mesh": False}
+        wreck = {"destroyed": True, "damaged_mesh": True}
+        fire, cold = {**intact, "burning": True}, {**intact, "burning": False}
+        host = {"map": area, "state": "hosting", "save_scope": save}
+        roster = FixedExplosiveHostView()
+        prefix = area + ".Shelter:PersistentLevel.Prop_Explosive_PowerBox_C_"
+        census = {prefix + str(index): intact for index in range(MAX_SENSORS)}
+
+        roster.observe({**host, FIXED_EXPLOSIVES: {box: wreck, tank: fire}}, epoch)
+        late = roster.snapshot({**host, FIXED_EXPLOSIVES: census}, epoch)
+        self.assertEqual(len(late["props"]), MAX_SENSORS)
+        self.assertTrue(late["props"][box])
+        self.assertEqual(late["burning"], {tank: True})
+
+        roster.observe({**host, FIXED_EXPLOSIVES: {box: intact, tank: cold}}, epoch)
+        again = roster.snapshot({**host, FIXED_EXPLOSIVES: census}, epoch)
+        self.assertFalse(again["props"][box])
+        self.assertEqual(again["burning"], {tank: False})
+
+        visit = session, epoch, area, "Guest"
+        view = {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}}
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
+                      stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock(return_value=view)))
+        playback = FixedExplosivePlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
+            await playback.project_resident(client, late, visit)
+            await playback.project_resident(client, again, visit)
+        destroyed, restored = (request.args[-1].split("|") for request in client.bridge.command.await_args_list)
+        self.assertIn(f"{box}:1:-", destroyed)
+        self.assertIn(f"{tank}:0:1", destroyed)
+        self.assertIn(f"{box}:0:-", restored)
+        self.assertIn(f"{tank}:0:0", restored)
 
     async def test_partial_fixed_prop_census_keeps_confirmed_persistent_changes(self):
         area, session, epoch, save = "/CommunityMaps/Shelter", "a" * 32, "b" * 32, "c" * 32

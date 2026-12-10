@@ -590,7 +590,7 @@ class FixedExplosiveHostView:
     def __init__(self):
         self.scope = None
         self.streamed = {}
-        self.changed_placed = {}
+        self.changed = {}
         self.observed = None
         self.rows = {}
         self._snapshot = None
@@ -601,7 +601,7 @@ class FixedExplosiveHostView:
         if self.scope != scope:
             self.scope = scope
             self.streamed.clear()
-            self.changed_placed.clear()
+            self.changed.clear()
             self.observed, self.rows = None, {}
             self._snapshot = None
         incoming = game.get(FIXED_EXPLOSIVES)
@@ -613,25 +613,32 @@ class FixedExplosiveHostView:
         for path, row in incoming.items():
             if not (identity := fixed_explosive_identity(area, path)):
                 continue
-            history = self.streamed if identity == path else self.changed_placed
             if row["destroyed"] != row["damaged_mesh"]:
-                if known := history.get(path):
+                if known := self.changed.get(path) or self.streamed.get(path):
                     live[path] = known
                 elif path in self.rows:
                     live[path] = identity, self.rows[path]
                 continue
             live[path] = identity, row
-            if identity == path or path in history or row["destroyed"] or row.get("burning"):
+            if path in self.changed or row["destroyed"] or row.get("burning"):
+                self.streamed.pop(path, None)
+                history = self.changed
+            elif identity == path:
+                history = self.streamed
+            else:
+                history = None
+            if history is not None:
                 history.pop(path, None)
                 history[path] = identity, row
                 if len(history) > MAX_SENSORS:
                     del history[next(iter(history))]
-        # An unloaded room has no new native observation. Prefer live rows
-        # and retain confirmed room and persistent prop changes within the visit.
+        # An intact census can fill the packet while a changed prop's room is
+        # unloaded. Keep confirmed changes and their corrections ahead of defaults.
         rows, size = {}, 0
-        absent = ((path, history[path]) for history in (self.streamed, self.changed_placed)
-                  for path in reversed(history) if path not in live)
-        for path, (identity, row) in chain(live.items(), absent):
+        candidates = chain(reversed(self.changed.items()), live.items(), reversed(self.streamed.items()))
+        for path, (identity, row) in candidates:
+            if path in rows:
+                continue
             width = len(identity) + 5  # two state fields and the row separator
             if len(rows) < MAX_SENSORS and size + width <= MAX_FIXED_ROSTER_BYTES + 1:
                 rows[path] = row
