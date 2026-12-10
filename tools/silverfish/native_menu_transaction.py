@@ -5,6 +5,9 @@ import asyncio
 from .link import LinkError
 
 
+_BUSY_DELAYS = (.05, .1, .2)
+
+
 async def wait_for_visit(client, visit, save, *, screen=None):
     session, epoch, area, pawn = visit
     async with asyncio.timeout(8):
@@ -34,17 +37,26 @@ async def request(client, visit, save, send, *, screen=None, pending=None):
     try:
         result = await send_current()
     except ValueError as error:
-        if str(error) != pending:
-            raise
+        refusal = error
+        queue_delays = iter(_BUSY_DELAYS)
         async with asyncio.timeout(8):
             while True:
-                await asyncio.sleep(.25)
+                reason = str(refusal)
+                if reason == "native_actions_busy":
+                    # Admission was refused. Give the host a gameplay pass to drain its queue.
+                    delay = next(queue_delays, None)
+                elif reason == pending:
+                    delay = .25
+                else:
+                    raise refusal
+                if delay is None:
+                    raise refusal
+                await asyncio.sleep(delay)
                 await wait_for_visit(client, visit, save, screen=screen)
                 try:
                     result = await send_current()
                 except ValueError as retry:
-                    if str(retry) != pending:
-                        raise
+                    refusal = retry
                 else:
                     break
     await wait_for_visit(client, visit, save, screen=screen)

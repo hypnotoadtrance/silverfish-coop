@@ -14,6 +14,57 @@ from tools.silverfish import native_board_contract, native_rewards, native_turre
 
 
 class WireBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_host_queue_retries_mounted_board_catalogue_and_accept(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], "MountedContact"
+        table = "/CommunityMaps/Foundry-Contracts/DT_Contacts.DT_Contracts"
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        scope = session, epoch, area, pawn
+        menu, compact = native_board_contract.MENU_KEY, native_board_contract.MENU_REPLY
+        bridge = SimpleNamespace(input_namespace=uuid.uuid4(), native_wire_board_requests=Mock(), command=AsyncMock())
+        view = wire.WireBoardView(bridge, Mock())
+        self.addAsyncCleanup(view.close)
+        base = {"map": area, "save_scope": save, "pawns": {"local": {"name": pawn}},
+                "native_resident_guest_status": True}
+        catalog = {native_board_contract.CATALOG_KEY: {"map": area, "pawn": "HostReplica", "board": board,
+                                                       "offers": [quest], "turnins": [], "templates": {quest: table}}}
+        busy = ValueError("native_actions_busy")
+        client = SimpleNamespace(host_session=session, zone_epoch=epoch, stock_interaction_scope=lambda: scope,
+                                 gameplay_action=AsyncMock(side_effect=[busy, catalog, busy, {"quest_id": quest, "step": 1}]))
+
+        def frame(sequence, opened, state, selected):
+            return {**base, menu: {"map": area, "pawn": pawn, "board": board, "quest": selected,
+                                   "state": state, "sequence": sequence, "open": opened}}
+
+        async def press(kind, sequence, opened, selected):
+            client.last_game = frame(sequence, opened, wire.WAITING[kind], selected)
+            bridge.native_wire_board_requests.return_value = [(sequence, opened, kind, area, pawn, board, selected)]
+            await view.poll_guest(client, True)
+            await asyncio.wait_for(view.guest_job[2], 1)
+
+        bridge.command.return_value = {**frame(1, 1, "visible", "-"), compact: True}
+        await press("stock-view", 1, 1, "-")
+        self.assertIsNotNone(view.stock_open)
+        self.assertEqual(view.stock_open.offers, {quest})
+        self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 2)
+        self.assertIn(table.encode("ascii"), bridge.command.await_args.kwargs["catalog_body"])
+
+        bridge.command.return_value = {compact: True}
+        await press("stock-start", 2, 1, quest)
+        target = native_board_contract.menu_target(epoch, board, quest)
+        self.assertEqual(client.gameplay_action.await_args.args[::2], ("native-quest-start", target))
+        self.assertEqual(client.gameplay_action.await_args_list[2:], [client.gameplay_action.await_args] * 2)
+        bridge.command.assert_awaited_with(native_board_contract.MENU_RESULT, "2", area, pawn, quest, "accepted", timeout=2)
+
+        async def close_while_loading(*_):
+            client.last_game = base
+            raise ValueError("native_actions_busy")
+
+        client.gameplay_action = AsyncMock(side_effect=close_while_loading)
+        await press("stock-view", 3, 3, "-")
+        client.gameplay_action.assert_awaited_once()
+        self.assertEqual(bridge.command.await_count, 2)
+
     async def test_guest_catalogue_wait_allows_updates_and_reopening(self):
         area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
         board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
