@@ -623,6 +623,15 @@ namespace
             return std::format("stock-mounted-journal-seeded\t{}\t{}", 1, final->GetPropertyValueInContainer(entry));
         }
         auto* entry = active.row(name);
+        if (role == Role::host && action == "mounted-advance")
+        {
+            if (!entry || step->GetPropertyValueInContainer(entry) != 1)
+                return "stock_mounted_journal_advance_unavailable";
+            const int end = final->GetPropertyValueInContainer(entry);
+            if (end <= 1) return "stock_mounted_journal_advance_unavailable";
+            step->SetPropertyValueInContainer(entry, end);
+            return std::format("stock-mounted-journal-advanced\t{}", end);
+        }
         if (role == Role::host && action == "mounted-complete-document-stock-id" && entry)
         {
             step->SetPropertyValueInContainer(entry, -10);
