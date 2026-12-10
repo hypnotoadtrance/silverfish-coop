@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import replace
 import threading
 import unittest
-from unittest.mock import patch
 
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
@@ -66,31 +65,47 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.operations.count(("delete-save", None)), 1)
         self.assertIsNone(self.forms.selected_campaign(ENTRY.name))
 
-    async def test_manage_characters_preserves_names_when_profile_image_stalls(self):
+    async def test_manage_characters_stays_usable_while_steam_portraits_load(self):
         account = "76561198000000002"
         self.character = (*CHARACTER[:3], account)
+        started = asyncio.Event()
+        release = asyncio.Event()
         image_cancelled = asyncio.Event()
 
         async def stalled_image(accounts):
             self.assertEqual(accounts, {account})
+            started.set()
             try:
-                await asyncio.Event().wait()
-            finally:
+                await release.wait()
+            except asyncio.CancelledError:
                 image_cancelled.set()
+                raise
+            return {account: "portrait"}
 
         forms = HostForms(HostDefaults("StartingSave", "0.0.0.0", 7777), self.scan, self.manage,
                           steam_available=True, profile_avatars=stalled_image)
+        self.addAsyncCleanup(forms.close)
         await forms.open()
         saves = await forms.handle("manage", {})
         await forms.handle(action(saves, "save-"), {})
-        with patch("tools.silverfish.title_host_campaigns._PROFILE_IMAGE_TIMEOUT", .01, create=True):
-            roster = await asyncio.wait_for(forms.handle("characters", {}), .25)
-        self.assertTrue(image_cancelled.is_set())
+        roster = await asyncio.wait_for(forms.handle("characters", {}), .5)
+        await asyncio.wait_for(started.wait(), .5)
+        self.assertFalse(image_cancelled.is_set())
         self.assertEqual(roster.name, "host-characters")
         character = next(choice for choice in roster.choices if choice.key.startswith("character-"))
         self.assertEqual((character.label, character.detail, character.avatar), ("Scout", "Created by Steam Friend", ""))
         selected = await forms.handle(character.key, {})
         self.assertEqual(selected.note, "Created by Steam Friend")
+        await asyncio.wait_for(image_cancelled.wait(), .5)
+        self.assertIsNone(forms.portrait_refresh(roster))
+
+        roster = await forms.handle("back", {})
+        release.set()
+        async with asyncio.timeout(.5):
+            while (updated := forms.portrait_refresh(roster)) is None:
+                await asyncio.sleep(0)
+        self.assertEqual((updated.focus, updated.choices[0].avatar), (character.key, "portrait"))
+        self.assertIsNone(forms.portrait_refresh(updated))
 
     async def test_focus_survives_back_and_deletion_on_later_pages(self):
         entries = tuple(replace(ENTRY, name=f"FieldTrip{index}", campaign_id=f"{index:032x}")

@@ -172,8 +172,11 @@ async def verify(engine, progress):
     dummy = SessionPlan(never_start, lambda: {}, lambda _: False, resolve_claim=resolve)
     defaults = HostDefaults("FixtureCampaign", "127.0.0.1", 7777)
 
+    show_manage_portrait = asyncio.Event()
+
     async def profile_avatars(accounts):
         assert accounts == {STEAM_ACCOUNT}
+        await show_manage_portrait.wait()
         return {STEAM_ACCOUNT: AVATAR}
 
     host = HostForms(defaults, lambda: tuple(campaigns), manage, profile_avatars=profile_avatars)
@@ -223,9 +226,20 @@ async def verify(engine, progress):
         await click("host", "host-menu", keys=("manage",))
         await click("manage", "host-manage", keys=("save-" + CAMPAIGN + "-0",))
         await click("save-" + CAMPAIGN + "-0", "host-save")
-        await click("characters", "host-characters", keys=("character-" + CHARACTER,))
-        await controls.input("avatar", "character-" + CHARACTER)
-        await click("character-" + CHARACTER, "host-character")
+        character_key = "character-" + CHARACTER
+        await click("characters", "host-characters", keys=(character_key,))
+        assert not any(choice.avatar for choice in forms._page.choices)
+        assert any(choice.key == character_key and choice.detail == "Created by Fixture Steam User"
+                   for choice in forms._page.choices)
+        await click(character_key, "host-character")
+        await click("back", "host-characters", focus=character_key)
+        show_manage_portrait.set()
+        async with asyncio.timeout(3):
+            while not any(choice.avatar == AVATAR for choice in forms._page.choices):
+                await asyncio.sleep(.04)
+        await controls.input("avatar", character_key)
+        await wait_menu("host-characters", focus=character_key)
+        await click(character_key, "host-character")
         confirmation = await click("delete-character", "host-confirm", focus="back")
         first = next(key for key in confirmation["actions"] if key != "back")
         await click("back", "host-character")
@@ -329,7 +343,8 @@ async def verify(engine, progress):
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,
             "cached_lobby_back": True,
             "gameplay_refusal_reason": "wipe_in_progress", "steam_launch_refusal": "steam_lobby_closed",
-            "manage_character_avatar": True, "join_character_avatar": True, "delayed_join_portrait": True}
+            "manage_character_avatar": True, "delayed_manage_portrait": True,
+            "join_character_avatar": True, "delayed_join_portrait": True}
 
 
 async def run_fixture(engine):

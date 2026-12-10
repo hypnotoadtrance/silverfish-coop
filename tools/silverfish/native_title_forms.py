@@ -449,8 +449,9 @@ class NativeTitleForms:
         elif (not self._show_notice() and self._steam is not None and self._join is not None
               and "join" in self._actions and self._steam.poll_invite()):
             self._task = asyncio.create_task(self._invite())
-        elif self._side == "join" and self._join is not None:
-            page = self._join.portrait_refresh(self._page)
+        else:
+            handler = self._host if self._side == "host" else self._join if self._side == "join" else None
+            page = handler.portrait_refresh(self._page) if handler is not None else None
             if page is not None and self._wire.reply(self._lease, 0, page):
                 self._page = page
 

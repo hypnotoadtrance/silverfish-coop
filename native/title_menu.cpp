@@ -227,7 +227,8 @@ namespace
             return;
         }
         auto& model = *update.page;
-        const bool portrait_refresh = page == Page::form && form_page && model.key == "join-catalogue" &&
+        const bool portrait_refresh = page == Page::form && form_page &&
+            (model.key == "join-catalogue" || model.key == "host-characters") &&
             form_page->key == model.key && form_page->heading == model.heading && form_page->note == model.note &&
             model.fields.empty() && form_page->fields.empty() &&
             std::ranges::equal(form_page->choices, model.choices, [](const auto& old, const auto& next) {

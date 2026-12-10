@@ -65,7 +65,7 @@ class _CharacterRequest:
 
 
 async def character_profile_images(lookup, accounts) -> dict[str, str]:
-    """Fetch optional images without blocking access to the saved character list."""
+    """Bound the optional Steam image lookup for a page of saved characters."""
     if lookup is not None:
         accounts = {account for account in accounts if valid_steam_account(account)}
         if accounts:

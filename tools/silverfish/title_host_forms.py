@@ -1,7 +1,7 @@
 """Host setup and save management for the native title form bridge."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 import re
 
@@ -79,9 +79,11 @@ class HostForms:
         self._profile_avatars = profile_avatars
         self._lock = asyncio.Lock()
         self._confirmation_serial = 0
+        self._portrait_work = None
         self._reset()
 
     def _reset(self):
+        self._cancel_portraits()
         self._page = None
         self._campaigns = ()
         self._campaign_choices = {}
@@ -108,6 +110,7 @@ class HostForms:
             self._reset()
 
     def _show(self, name, heading, choices, *, fields=(), note="", focus=""):
+        self._cancel_portraits()
         self._page = Page(name, heading, tuple(choices), tuple(fields), note, focus)
         return self._page
 
@@ -211,7 +214,25 @@ class HostForms:
         return self._show("host-save", _clip(_campaign_label(entry), 40), choices,
                           note=note or _campaign_summary(entry), focus=focus)
 
-    async def _character_list(self, note="", *, focus_position=None):
+    def _cancel_portraits(self):
+        work, self._portrait_work = self._portrait_work, None
+        if work is not None:
+            work[1].cancel()
+
+    def portrait_refresh(self, page):
+        work = self._portrait_work
+        # Each lookup belongs to the exact list page that started it.
+        if work is None or work[0] is not page or not work[1].done() or work[1].cancelled():
+            return None
+        images = work[1].result()
+        if not images:
+            return None
+        owners = {"character-" + character.id: character.account for character in self._characters}
+        choices = tuple(replace(choice, avatar=images.get(owners.get(choice.key), "")) for choice in page.choices)
+        if choices != page.choices:
+            return replace(page, choices=choices)
+
+    def _character_list(self, note="", *, focus_position=None):
         focus = ""
         if focus_position is not None:
             focus = "back"
@@ -220,14 +241,17 @@ class HostForms:
                 self._character_page = index // _PAGE_SIZE
                 focus = "character-" + self._characters[index].id
         self._character_page, visible, navigation = self._window(self._characters, self._character_page)
-        avatars = await character_profile_images(self._profile_avatars, (character.account for character in visible))
         choices = [Choice("character-" + character.id, _clip(character.name, 56),
-                          avatars.get(character.account, ""), detail=f"Created by {_clip(character.creator, 56)}")
+                          detail=f"Created by {_clip(character.creator, 56)}")
                    for character in visible]
         if not self._characters:
             note = (note + " " if note else "") + "No guest characters in this save."
-        return self._show("host-characters", "Manage Characters", choices + navigation + [Choice("back", "Back")],
+        page = self._show("host-characters", "Manage Characters", choices + navigation + [Choice("back", "Back")],
                           note=note or _clip(_campaign_label(self._selected), 40), focus=focus)
+        if self._profile_avatars is not None and visible:
+            accounts = tuple(character.account for character in visible)
+            self._portrait_work = page, asyncio.create_task(character_profile_images(self._profile_avatars, accounts))
+        return page
 
     def _character_page_view(self):
         return self._show("host-character", _clip(self._character.name, 40),
@@ -263,7 +287,7 @@ class HostForms:
             return await self._read_characters(note, refresh=False, focus_position=focus_position)
         except (OSError, CampaignError, ValueError, RuntimeError):
             return self._save(_SAVE_ERROR, focus="characters")
-        return await self._character_list(note, focus_position=focus_position)
+        return self._character_list(note, focus_position=focus_position)
 
     async def _delete(self, confirmation):
         action = "delete-character" if confirmation.character else "delete-save"
@@ -423,13 +447,13 @@ class HostForms:
                         return self._save(focus="characters")
                     if key in {"previous", "next"}:
                         self._character_page += 1 if key == "next" else -1
-                        return await self._character_list()
+                        return self._character_list()
                     token = key.removeprefix("character-")
                     self._character = next(character for character in self._characters if character.id == token)
                     return self._character_page_view()
                 case "host-character":
                     if key == "back":
-                        return await self._character_list(focus_position=self._characters.index(self._character))
+                        return self._character_list(focus_position=self._characters.index(self._character))
                     return self._confirm(character=self._character)
                 case "host-confirm":
                     confirmation, self._confirmation = self._confirmation, None
