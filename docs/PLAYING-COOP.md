@@ -49,7 +49,7 @@ A downed teammate is marked with an exclamation point. Get close, look at them, 
 Open **Multiplayer → Host Game → Manage Saves** on the host PC. Select a campaign to open its details.
 
 - **Manage Characters** lists the guest characters for that campaign. Confirm **Delete Character** to erase the selected guest's progress and remove that character from their Join list. Manage Characters refreshes and stays open.
-- Steam character rows show the recorded creator’s Steam name and profile picture when Steam can supply the image. A returning guest’s existing characters gain that attribution after a successful Steam connection and the next campaign save. Character names already stored in the campaign keep their saved values.
+- Steam character rows show the recorded creator’s Steam name. The profile picture appears when Steam supplies it. You can select a character while the picture loads. A returning guest’s existing characters gain that attribution after a successful Steam connection and the next campaign save. Character names already stored in the campaign keep their saved values.
 - Confirm **Delete Save** to erase the campaign and its characters. The host character belongs to the campaign and is deleted with it.
 - Both confirmations start on **Cancel**. Confirmed deletions are permanent. The mod keeps a deletion record to prevent older Steam Cloud backups from bringing the data back. When another PC imports a newer backup that deletes a guest character, it removes that character from its recovery checkpoint and clears the guest save files referenced only by the deleted character. Singleplayer slots are stored separately.
 

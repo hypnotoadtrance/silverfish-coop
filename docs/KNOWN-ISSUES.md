@@ -12,7 +12,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 | Area | Latest evidence and remaining check |
 | --- | --- |
-| Steam and title | Invites and Public discovery worked in player tests. Isolated checks covered open and password-protected joining, delayed metadata and character creation, and safe host recovery. Recheck password prompts, names in Manage Saves, audible menu feedback, and reconnect after a guest crash. |
+| Steam and title | Invites and Public discovery worked in player tests. Isolated checks covered open and password-protected joining, delayed metadata and character creation, and safe host recovery. `rc-2bb05ec` verified character selection before a delayed profile picture arrived. Recheck password prompts, names in Manage Saves, audible menu feedback, and reconnect after a guest crash. |
 | Trading and host stability | A three-player Steam session crashed in an animation worker while players traded. The exact actor and asset remain unknown. Isolated multiplayer tests covered exclusive access, lost trade replies, and outfit updates. Recheck simultaneous access and trade while someone changes armor or draws a weapon. |
 | Combat | Isolated pairs verified guest kills and room-dependent impacts. `rc-9a64d83` passed a packaged timing check for an impact retry after an earlier delay. Recheck reload, ammo switching, impacts near doorways, and Friendly Fire in all directions on Steam. |
 | Avatars and party HUD | Isolated tests verified host and guest appearance, head and tail attachment, and the full five-player HUD. Recheck host gear on both guests, head and eye motion, utility poses, and portraits and markers after rejoin. |
