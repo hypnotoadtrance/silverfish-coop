@@ -422,9 +422,8 @@ namespace
             destroy(slot, pawn);
         existing = slot.Get();
         if (!existing) slot = existing = bind_component(pawn, parent, kind, socket);
-        const bool skeletal_change = skeletal && reference(existing, STR("SkinnedAsset")) != asset;
         if (existing && set_mesh(existing, asset, skeletal) &&
-            (!skeletal_change || view::keep_animation_updates_on_game_thread(existing, pawn))) return true;
+            (!skeletal || view::keep_animation_updates_on_game_thread(existing, pawn))) return true;
         destroy(slot, pawn);
         return false;
     }
@@ -528,11 +527,10 @@ namespace
         // A new mesh can change the socket bindings while keeping this component alive.
         // The equipment pass will remount against the new mesh in this frame.
         if (body_changed && !new_body) silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
-        if (!set_mesh(body, selected.body, true)) return false;
+        if (!set_mesh(body, selected.body, true) || !view::keep_animation_updates_on_game_thread(body, pawn)) return false;
         // Selecting the stock idle can replace the animation instance.
         if (body_changed &&
-            (!view::keep_animation_updates_on_game_thread(body, pawn) ||
-             !play_stock_idle(body, movement, selected) ||
+            (!play_stock_idle(body, movement, selected) ||
              !view::keep_animation_updates_on_game_thread(body, pawn))) return false;
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
         entry.eyes.restore(entry.head.Get());
@@ -666,7 +664,10 @@ namespace
         {
             const bool inspect = frame.now >= entry.next_attachment_check;
             if (inspect) entry.next_attachment_check = frame.now + std::chrono::milliseconds{200};
-            if (!inspect || attachments_current(entry, movement))
+            auto* tail = entry.tail.Get();
+            if (!inspect || (attachments_current(entry, movement) &&
+                    view::keep_animation_updates_on_game_thread(entry.body.Get(), pawn) &&
+                    (!reflect::exact(tail, skeletal_component) || view::keep_animation_updates_on_game_thread(tail, pawn))))
             {
                 if (target) entry.revision = revision;
                 if (entry.revision && shows_stock && visibility(movement, false))
@@ -804,20 +805,25 @@ bool view::keep_animation_updates_on_game_thread(U::UObject* component, U::AActo
         reflect::object_field(pawn, STR("Mesh")) == component) return false;
     auto* type = reflect::find<U::UClass>(STR("/Script/Engine.AnimInstance"));
     auto* threaded = reflect::field<U::FBoolProperty>(type, STR("bUseMultiThreadedAnimationUpdate"));
-    if (!threaded) return false;
+    auto* layers = reflect::member<U::FArrayProperty>(component, STR("LinkedInstances"));
+    auto* layer = layers ? U::CastField<U::FObjectProperty>(layers->GetInner()) : nullptr;
+    if (!threaded || !layer || layer->GetPropertyClass().Get() != type || layer->GetSize() != sizeof(void*)) return false;
+    U::FScriptArrayHelper linked(layers, layers->ContainerPtrToValuePtr<void>(component));
+    if (linked.Num() < 0 || linked.Num() > 64) return false;
 
-    // These display instances change stock assets in response to replicated gear
-    // and pose changes. Keep asset-player updates on the same thread as those
-    // changes. This leaves stock actors and parallel pose evaluation alone.
-    for (const auto* name : {STR("AnimScriptInstance"), STR("PostProcessAnimInstance")})
-    {
-        auto* instance = reflect::object_field(component, name);
-        if (!instance) continue;
+    // Linked layers can be initialized separately from the main animation.
+    // Restrict only the stock instances owned by this co-op display component.
+    const auto qualify = [&](U::UObject* instance) {
+        if (!instance) return true;
         if (!reflect::live(instance) || instance->GetOuterPrivate() != component || !instance->IsA(type))
             return false;
-        threaded->SetPropertyValueInContainer(instance, false);
-        if (threaded->GetPropertyValueInContainer(instance)) return false;
-    }
+        if (threaded->GetPropertyValueInContainer(instance)) threaded->SetPropertyValueInContainer(instance, false);
+        return !threaded->GetPropertyValueInContainer(instance);
+    };
+    if (!qualify(reflect::object_field(component, STR("AnimScriptInstance"))) ||
+        !qualify(reflect::object_field(component, STR("PostProcessAnimInstance")))) return false;
+    for (int index = 0; index < linked.Num(); ++index)
+        if (!qualify(layer->GetObjectPropertyValue(linked.GetRawPtr(index)))) return false;
     return true;
 }
 
