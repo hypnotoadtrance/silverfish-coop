@@ -4711,6 +4711,18 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
     runtime.write_json(shared / "a-mounted-journal-projected.json", {**identity, "row": expected})
+
+    def progress_without_preview():
+        frame = client.gameplay.get("host_world", {}).get(journal.KEY, {})
+        retry = client.stock_quest_journal.retry_projection
+        return (frame.get("epoch") == visit and frame.get("rows", {}).get(MOUNTED_JOURNAL_QUEST) == [final, final]
+                and frame.get("templates", {}).get(MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE
+                and MOUNTED_JOURNAL_QUEST not in frame.get("fallbacks", {})
+                and retry and f"{MOUNTED_JOURNAL_QUEST}|{final}|{final}|{MOUNTED_JOURNAL_TABLE}" in retry[0].split(","))
+
+    await wait_for(progress_without_preview, "the mounted quest progress without a preview", timeout=10)
+    assert await fixture.action(74, "mounted-view-fallback") == f"stock-mounted-journal-visible\t{final}\t{final}".encode()
+    runtime.write_json(shared / "a-mounted-journal-progressed.json", identity)
     await message(shared / "b-mounted-journal-retired.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
                    MOUNTED_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
@@ -4720,7 +4732,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
             await asyncio.sleep(.1)
     runtime.write_json(shared / "a-mounted-journal-proof.json", {
         **identity, "verified": True, "row": expected, "stock_projected_without_template": True,
-        "mounted_fallback_visible": True, "retired": True,
+        "mounted_fallback_visible": True, "progress_without_preview": True, "retired": True,
     })
     await message(shared / "b-mounted-board-enabled.json", match, timeout=10)
     menu, _ = await open_stock_board(fixture, client, identity, after=prior_menu)
@@ -4942,7 +4954,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     })
 
 
-async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged, stock_balances, guest_backpack,
+async def prove_host_mounted_journal(shared, fixture, host, identity, checkpoint_unchanged, stock_balances, guest_backpack,
                                      seed_guest_stack):
     settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
     voucher = settings.get("mounted_voucher_turnin") is True
@@ -4951,9 +4963,22 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     match = lambda row: quick_slot_match(identity, row)
     runtime.write_json(shared / "b-mounted-journal-seeded.json", {**identity, "steps": list(map(int, seed[1:])), "deposit": voucher})
     await message(shared / "a-mounted-journal-projected.json", match, timeout=22)
-    assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
-    runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
-    await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
+    original_frame = host.stock_quest_journal.frame
+
+    def without_mounted_preview(area, epoch):
+        frame = original_frame(area, epoch)
+        if frame is None or MOUNTED_JOURNAL_QUEST not in frame.get("fallbacks", {}):
+            return frame
+        return {**frame, "fallbacks": {key: preview for key, preview in frame["fallbacks"].items()
+                                       if key != MOUNTED_JOURNAL_QUEST}}
+
+    with patch.object(host.stock_quest_journal, "frame", new=without_mounted_preview):
+        advanced = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
+        assert advanced[:2] == ["stock-mounted-journal-finished", seed[2]], advanced
+        await message(shared / "a-mounted-journal-progressed.json", match, timeout=14)
+        assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
+        runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
+        await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
     assert await fixture.action(72, "mounted-board-enable") == b"stock-mounted-board-enabled"
     runtime.write_json(shared / "b-mounted-board-enabled.json", identity)
     try:
@@ -5262,7 +5287,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     async def seed_guest_stack(guid):
         return await fixture.action(22, quick_slot_arguments(host, character, pawn, guid))
 
-    await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"],
+    await prove_host_mounted_journal(shared, fixture, host, identity, lambda: baseline == checkpoint(engine)["revision"],
                                     stock_balances, guest_backpack, seed_guest_stack)
 
     before = await stock_balances()
