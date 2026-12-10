@@ -4,7 +4,7 @@ from bisect import bisect_left
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from time import perf_counter_ns, time_ns
+from time import monotonic, perf_counter_ns, time_ns
 
 
 _BOUNDS_US = (10_000, 25_000, 50_000, 75_000, 100_000, 150_000, 250_000, 500_000, 1_000_000)
@@ -70,6 +70,16 @@ class _Capture:
         self.heartbeat_window = {}
         self.snapshot_window = {}
         self.interaction_window = {}
+        self.live_link = None
+
+    def bind_link(self, statistics):
+        self.live_link = object(), monotonic(), statistics
+
+    def link_statistics(self):
+        if self.live_link is None:
+            return None
+        identity, started_at, statistics = self.live_link
+        return identity, started_at, statistics()
 
     def gameplay_heartbeat(self, elapsed_us):
         window = self.heartbeat_window

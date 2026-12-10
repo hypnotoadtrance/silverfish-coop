@@ -308,25 +308,26 @@ class _Report:
         self.epoch_offset = time.time() - time.monotonic()
 
     def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None,
-               adapter_counters=None, heartbeat_window=None, snapshot_window=None, interaction_window=None):
+               adapter_counters=None, heartbeat_window=None, snapshot_window=None, interaction_window=None,
+               live_link=None):
         packets, lobby_members = (counters[:4], counters[4]) if counters is not None else (None, None)
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
                 or frame.get("awaiting_zone_guest") or not valid_campaign_package(area)):
             area = None
         group = area, lobby_members
-        transport = frame.get("transport", {})
+        link_id, link_started, transport = live_link if live_link is not None else (None, None, frame.get("transport", {}))
         observation = frame.get("generation"), frame.get("zone_epoch")
         previous = self.previous
         if previous and now <= previous[0]:
             return
-        self.previous = (now, group, observation, transport, pressure, peers, packet_mix, adapter_counters)
+        self.previous = (now, group, observation, (link_id, transport), pressure, peers, packet_mix, adapter_counters)
         last_steam = self.last_steam
         if packets is not None:
             self.last_steam = now, packets
         if not previous:
             return
-        (last_time, last_group, last_observation, last_transport, last_pressure, last_peers,
+        (last_time, last_group, last_observation, (last_link_id, last_transport), last_pressure, last_peers,
          last_mix, last_adapters) = previous
         elapsed = now - last_time
         # A counter delta belongs to this window only when both boundaries are known.
@@ -354,9 +355,12 @@ class _Report:
                     peer_activity[peer] = dict(zip(MESSAGE_FIELDS, amounts, strict=True))
         activity = {}
         rtt = 0
-        if observation[0] and observation[0] == last_observation[0]:
+        same_link = link_id is last_link_id and (link_id is not None or
+                                                observation[0] and observation[0] == last_observation[0])
+        new_link = link_id is not None and last_link_id is None and last_time <= link_started <= now
+        if same_link or new_link:
             for key in LINK_COUNTERS:
-                before, after = last_transport.get(key), transport.get(key)
+                before, after = (0 if new_link else last_transport.get(key)), transport.get(key)
                 if type(before) is int and type(after) is int and after >= before >= 0:
                     activity[key] = after - before
             if (area and group == last_group and observation == last_observation
@@ -490,9 +494,10 @@ async def capture(work, run, transport, role):
         heartbeat = capture_part("heartbeat", interactions.take_heartbeat_window) if interactions is not None else None
         snapshots = capture_part("snapshots", interactions.take_snapshot_window) if interactions is not None else None
         actions = capture_part("action_window", interactions.take_interaction_window) if interactions is not None else None
+        live_link = capture_part("link_counters", interactions.link_statistics) if interactions is not None else None
         capture_part("sample", report.sample, time.monotonic(), frame, counters, pressure, peers,
                      packet_mix=mix, frame_timing=timing, adapter_counters=adapters, heartbeat_window=heartbeat,
-                     snapshot_window=snapshots, interaction_window=actions)
+                     snapshot_window=snapshots, interaction_window=actions, live_link=live_link)
 
     async def watch():
         while True:

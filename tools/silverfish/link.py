@@ -2338,6 +2338,8 @@ async def start_host(
         retry=True,
     )
     ignore_peer_resets(link._server._transport)
+    if timing := interaction_timing.active.get():
+        timing.bind_link(link.statistics)
     return link
 
 
@@ -3077,4 +3079,6 @@ async def start_client(
         if not _is_loopback(local_host):
             raise ValueError("client Unreal endpoint must be a loopback address")
         client._transport = await client._open_game_socket(local_host, local_port)
+        if timing := interaction_timing.active.get():
+            timing.bind_link(client.statistics)
     return client

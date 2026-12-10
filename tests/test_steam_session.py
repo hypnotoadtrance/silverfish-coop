@@ -490,6 +490,30 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["overall"]["peak_send_interval"]["link_activity"], {"snapshot_received_bytes": 180})
         self.assertEqual(result["by_map_and_lobby_size"][0]["link_activity"], {})
 
+    def test_live_link_counters_keep_the_adapter_peak_while_status_lags(self):
+        report = steam_network_report._Report()
+        counter = "quic_payload_bytes_received"
+        # Gameplay status stays unchanged while the link and adapter see bursts.
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit", "transport": {counter: 10}}
+        original, replacement = object(), object()
+        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={"adapter": (0, 0)})
+        report.sample(11, frame, (2, 250, 10, 180_000, 2), {}, adapter_counters={"adapter": (400, 720_000)},
+                      live_link=(original, 10.25, {counter: 175_000}))
+        report.sample(12, frame, (3, 500, 11, 182_000, 2), {}, adapter_counters={"adapter": (500, 722_400)},
+                      live_link=(original, 10.25, {counter: 177_000}))
+        report.sample(13, frame, (3, 500, 12, 183_000, 2), {}, live_link=(replacement, 12.5, {counter: 900_000}))
+        report.sample(14, frame, (3, 500, 13, 185_000, 2), {}, live_link=(replacement, 12.5, {counter: 902_000}))
+        result = report.result("guest", VERSION)
+        peak = result["overall"]["peak_adapter_receive_interval"]
+        self.assertEqual(peak["link_activity"][counter], 175_000)
+        self.assertEqual(peak["received_bytes"], 180_000)
+        self.assertEqual(peak["adapter_activity"]["busiest_receive_bytes"], 720_000)
+        self.assertEqual(result["overall"]["link_activity"][counter], 179_000)
+        timeline = result["sample_timeline"]
+        index = timeline["columns"].index("quic_received_bytes")
+        self.assertEqual([sample[index] for sample in timeline["intervals"]], [175_000, 2_000, None, 2_000])
+
     def test_network_report_distinguishes_quic_payload_and_delayed_frames_at_the_peak(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
@@ -834,6 +858,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         host_timeline, guest_timeline = (report["sample_timeline"] for report in (host_report, guest_report))
         host_rows, guest_rows = ([dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
                                  for timeline in (host_timeline, guest_timeline))
+        for report, rows, active_link in ((host_report, host_rows, server), (guest_report, guest_rows, wire)):
+            received = active_link.statistics()["quic_payload_bytes_received"]
+            self.assertGreater(received, 0)
+            self.assertEqual(report["overall"]["link_activity"].get("quic_payload_bytes_received"), received)
+            self.assertEqual(sum(row["quic_received_bytes"] or 0 for row in rows), received)
         self.assertEqual(sum(row["guest_interaction_replies"] or 0 for row in guest_rows), 1)
         self.assertEqual(sum(row["guest_interactions_over_100_ms"] or 0 for row in guest_rows), 1)
         self.assertEqual(max(row["guest_interaction_round_trip_max_us"] or 0 for row in guest_rows),
