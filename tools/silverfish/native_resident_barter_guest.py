@@ -27,6 +27,11 @@ CONFIRM_ROW = "native-npc-barter-confirm"
 MAX_BODY = host.MAX_BODY
 MAX_HEADER = 2048
 _MAX_SEQUENCE = 2**53 - 1
+_CATALOG_REQUEST_SECONDS = 5
+_EXCHANGE_REQUEST_SECONDS = 8
+# Match the native barter view's retained confirmation lifetime.
+_EXCHANGE_RECOVERY_SECONDS = 25
+_SAVE_WAIT_SECONDS = 2
 _STATES = {"waiting-identity", "opening", "ready", "confirming"}
 _REASON = re.compile(r"(?:barter_view_|mutation_unverified_)[a-z0-9_]{1,90}")
 _BUSINESS_REFUSAL = re.compile(r"barter_refused_[a-z0-9_]{1,90}")
@@ -190,7 +195,9 @@ def _local_menu(client, row):
 
 
 async def _proof(client, command, menu, operation, target):
-    response = await client.gameplay_action(command, operation, target, screen=menu.screen.opened)
+    budget = _CATALOG_REQUEST_SECONDS if command == host.CATALOG else _EXCHANGE_REQUEST_SECONDS
+    async with asyncio.timeout(budget):
+        response = await client.gameplay_action(command, operation, target, screen=menu.screen.opened)
     result = await host.read_response(client, command, target, operation, response)
     report = result[host.RESULT]
     screen = menu.screen
@@ -263,7 +270,13 @@ class GuestBarter:
 
     async def flush_mutation(self, scope):
         if self.mutation_pending(scope):
-            await asyncio.shield(self.task)
+            # Stock Save and Quit shares the guest loop. Let it return if the
+            # exact trade is still pending, leaving recovery in the background.
+            try:
+                async with asyncio.timeout(_SAVE_WAIT_SECONDS):
+                    await asyncio.shield(self.task)
+            except TimeoutError as error:
+                raise party.RuleError("native_session_leave_action_pending") from error
 
     async def sync(self, client, active, events=()):
         row = client.last_game.get(SESSION)
@@ -314,7 +327,7 @@ class GuestBarter:
 
     async def _run(self, client, work, menu, *arguments):
         try:
-            async with asyncio.timeout(23 if arguments else 11):
+            async with asyncio.timeout(_EXCHANGE_RECOVERY_SECONDS if arguments else None):
                 await work(client, menu, *arguments)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
             with contextlib.suppress(OSError):

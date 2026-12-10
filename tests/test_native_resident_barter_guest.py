@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_npc_barter as stock, native_resident_barter as host
 from tools.silverfish import native_resident_barter_guest as guest
@@ -150,6 +150,24 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
                          [self.client.gameplay_action.await_args] * 2)
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
 
+    async def test_catalogue_retries_the_same_window_after_a_proof_timeout(self):
+        async def stall_first_request(*args, **kwargs):
+            if self.client.gameplay_action.await_count == 1:
+                await asyncio.Future()
+            return await self.respond(*args, **kwargs)
+
+        self.client.gameplay_action.side_effect = stall_first_request
+        # Compress the deadline for one proof attempt without shortening the rest of the test.
+        shortened = Mock(wraps=asyncio)
+        shortened.timeout.side_effect = lambda seconds: asyncio.timeout(.05 if seconds in {5, 11} else seconds)
+        with patch.object(guest, "asyncio", shortened):
+            await self.view.sync(self.client, True)
+            await asyncio.wait_for(self.view.task, 1)
+        requests = self.client.gameplay_action.await_args_list
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
+
     async def test_busy_catalog_closes_only_the_current_stock_screen(self):
         self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)
         await self.view.sync(self.client, True)
@@ -275,6 +293,42 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.view.task)
         self.client.gameplay_action.assert_awaited_once()
         self.client.bridge.command.assert_awaited_once()
+
+    async def test_exchange_timeout_keeps_the_same_trade_pending_and_save_wait_is_bounded(self):
+        await self.open_view()
+        second_request, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_receipt(*args, **kwargs):
+            if self.client.gameplay_action.await_count == 1:
+                await asyncio.Future()
+            second_request.set()
+            await release.wait()
+            return await self.respond(*args, **kwargs)
+
+        self.client.gameplay_action.reset_mock()
+        self.client.gameplay_action.side_effect = delayed_receipt
+        shortened = Mock(wraps=asyncio)
+        shortened.timeout.side_effect = lambda seconds: asyncio.timeout(
+            .05 if seconds in {8, 23} and self.client.gameplay_action.await_count == 0 else seconds)
+        with (patch.object(guest, "asyncio", shortened),
+              patch.object(guest, "_SAVE_WAIT_SECONDS", .02, create=True)):
+            await self.confirmation()
+            await asyncio.wait_for(second_request.wait(), 1)
+            # The second proof is still pending. Leaving must not cancel it or let the save proceed.
+            scope = self.client.stock_interaction_scope()
+            task = self.view.task
+            with self.assertRaisesRegex(ValueError, "native_session_leave_action_pending"):
+                await asyncio.wait_for(self.view.flush_mutation(scope), .5)
+            self.assertIs(self.view.task, task)
+            self.assertTrue(self.view.mutation_pending(scope))
+            release.set()
+            await asyncio.wait_for(task, 1)
+        requests = self.client.gameplay_action.await_args_list
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.client.bridge.command.assert_awaited_once()
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.SETTLE)
+        await self.view.flush_mutation(scope)
 
     async def test_confirmed_trade_recovers_the_same_receipt_after_the_menu_closes_offline(self):
         await self.open_view()
