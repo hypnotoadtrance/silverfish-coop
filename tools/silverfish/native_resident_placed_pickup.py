@@ -105,6 +105,13 @@ def source_map(source, class_path):
     return actor_source_map(source)
 
 
+def _same_quest_placement(current, previous):
+    return current is not None and (current is previous or (
+        previous is not None and current["class_path"] == previous["class_path"]
+        and current["quest"] == previous["quest"] and same_pose(current["transform"], previous["transform"])
+    ))
+
+
 def _quest_source(area, source, class_path, quest):
     return (native_loose_pickup._quest_source(area, source, class_path, quest)
             and source not in native_dead_drop.BY_OCCURRENCE)
@@ -845,29 +852,33 @@ class GuestView:
             rejected = self._quest_rejected.get(source)
             if rejected and row == rejected[0] and now < rejected[1]:
                 continue
-            same = row is not None and (row is previous or (
-                previous is not None and row["class_path"] == previous["class_path"]
-                and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"])))
+            same = _same_quest_placement(row, previous)
             if same and now - refreshed >= _QUEST_RENEWAL and lease is not None:
                 renewals[lease] = source, previous
             elif not same or now - refreshed >= _QUEST_RENEWAL:
                 due.append((attempt, source, row, previous))
 
-        if renewals:
-            await self._renew_authored_quests(client, scope, binding, renewals)
         latest_frame, latest_items = frame, items
-        for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
+
+        def current_items():
+            nonlocal latest_frame, latest_items
             if (not self._observe(client, scope) or self.scope != binding
                     or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE):
-                break
+                return None
             # A newer authenticated frame can arrive while a native command is pending.
             authenticated = read_frame() if read_frame is not None else client.gameplay.get(native_loose_pickup.QUEST_FRAME)
             if authenticated is not latest_frame:
                 latest_frame = authenticated
                 latest_items = self._read_quest_items(latest_frame, scope, borrowed=read_frame is not None)
-            if latest_items is None:
+            return latest_items
+
+        if renewals:
+            await self._renew_authored_quests(client, scope, binding, renewals, current_items)
+        for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
+            desired_items = current_items()
+            if desired_items is None:
                 break
-            desired = None if source in self.confirmed else latest_items.get(source)
+            desired = None if source in self.confirmed else desired_items.get(source)
             if row != desired:
                 continue
             self._quest_attempts[source] = time.monotonic()
@@ -903,9 +914,19 @@ class GuestView:
             elif source not in self.confirmed:
                 self._quest_placements[source] = row, time.monotonic(), lease
 
-    async def _renew_authored_quests(self, client, scope, binding, renewals):
+    async def _renew_authored_quests(self, client, scope, binding, renewals, current_items):
         session, epoch, area, pawn, save = binding
-        for batch in batched(sorted(renewals), _QUEST_RENEW_BATCH):
+        for candidates in batched(sorted(renewals), _QUEST_RENEW_BATCH):
+            items = current_items()
+            if items is None:
+                return
+            batch = []
+            for lease in candidates:
+                source, previous = renewals[lease]
+                if source not in self.confirmed and _same_quest_placement(items.get(source), previous):
+                    batch.append(lease)
+            if not batch:
+                continue
             try:
                 reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, "-", "-", QUEST_RENEW,
                                                     ",".join(map(str, batch)), timeout=_QUEST_COMMAND_TIMEOUT,

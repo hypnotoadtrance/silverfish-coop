@@ -1127,6 +1127,59 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(expires), len(sources))
         self.assertCountEqual(placements, sources)
 
+    async def test_quest_renewals_skip_claims_and_moves_after_an_earlier_batch(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        key = native_loose_pickup.QUEST_FRAME
+        sources = [f"{HANDOFF_LEVEL}.Case_HandOff_01_C_{index:02d}" for index in range(1, 37)]
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": dict.fromkeys(sources, HANDOFF)}
+        removed, moved, confirmed, unchanged = sources[32:36]
+        newer = {**frame, "items": {
+            source: ({**HANDOFF, "transform": {**DROP_POSE, "position": [1, 2, 3]}}
+                     if source == moved else {**HANDOFF}) for source in sources if source != removed
+        }}
+        view = pickup.GuestView()
+        batches = []
+
+        async def command(*args, **options):
+            verb = args[8]
+            if verb == "place-quest":
+                return {"status": "placed", "lease": sources.index(args[6]) + 1}
+            if verb == "clear-quest":
+                return {"status": "cleared"}
+            self.assertEqual(verb, "renew-quests")
+            leases = list(map(int, args[9].split(",")))
+            batches.append(leases)
+            if len(batches) == 1:
+                client.gameplay[key] = newer
+                view.confirmed[confirmed] = HANDOFF_CLASS
+            return {"status": "renewed", "leases": leases}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 gameplay_seen=100., gameplay={key: frame})
+        read_frame = lambda: client.gameplay[key]
+        with patch.object(pickup.time, "monotonic", return_value=100.) as clock:
+            for index in range(len(sources) // 4):
+                clock.return_value = 100 + index * .01
+                client.gameplay_seen = clock.return_value
+                await view.project_authored_quests(client, frame, scope, read_frame=read_frame)
+            self.assertEqual(set(view._quest_placements), set(sources))
+            self.assertFalse(batches)
+
+            clock.return_value = 101.
+            client.gameplay_seen = clock.return_value
+            await view.project_authored_quests(client, frame, scope, read_frame=read_frame)
+            self.assertEqual(batches, [list(range(1, 33)), [36]])
+            self.assertEqual(view._quest_placements[unchanged][1:], (101., 36))
+
+            bridge.command.reset_mock()
+            await view.project_authored_quests(client, newer, scope, read_frame=read_frame)
+            self.assertCountEqual([(call.args[6], call.args[8]) for call in bridge.command.await_args_list],
+                                  [(removed, "clear-quest"), (moved, "place-quest"), (confirmed, "clear-quest")])
+            self.assertEqual(view._quest_placements[moved][0], newer["items"][moved])
+            self.assertNotIn(removed, view._quest_placements)
+            self.assertNotIn(confirmed, view._quest_placements)
+
     async def test_terminal_quest_refusal_does_not_retry_the_same_actor_and_pose(self):
         scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
         frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
