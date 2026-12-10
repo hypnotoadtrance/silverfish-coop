@@ -7853,12 +7853,12 @@ namespace
             if (result == room_pending)
             {
                 // Give each batch one short room wait, keeping its settled pellet ordinals.
+                const auto now = BridgeClock::now();
                 if (!batch.room_wait)
-                {
                     batch.room_wait = ResidentContactReceipt::RoomWait{
-                        batch.settled_contacts, BridgeClock::now() + std::chrono::milliseconds{500}};
+                        batch.settled_contacts, now + std::chrono::milliseconds{500}};
+                if (batch.room_wait->index == batch.settled_contacts && now < batch.room_wait->expires)
                     return {std::string{room_pending}};
-                }
                 result = missing;
             }
             const bool applied = result == "damaged" || result == "defeated" || result == "impacted";

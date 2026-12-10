@@ -338,6 +338,34 @@ int main()
     });
     assert(recovered.status == "applied" && recovered.effect == "damaged" && single.settled_contacts == 1);
 
+    ResidentContactReceipt streamed{"streamed", "payload", {}, "pellets:", 4};
+    std::vector<std::size_t> traced;
+    bool room_visible = false;
+    const auto apply_streamed_pellet = [&](std::size_t ordinal) -> std::string_view {
+        traced.push_back(ordinal);
+        if (ordinal == 0) return "damaged";
+        if (ordinal == 1 && room_visible) return "defeated";
+        return "native_weapon_contact_room_pending";
+    };
+    constexpr std::string_view pending_room = "native_weapon_contact_room_pending";
+    assert(settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet).status == pending_room);
+    assert(streamed.room_wait && streamed.settled_contacts == 1 && streamed.effect == "pellets:d");
+    const auto deadline = streamed.room_wait->expires;
+    assert(settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet).status == pending_room);
+    assert(streamed.room_wait->expires == deadline && streamed.settled_contacts == 1);
+    room_visible = true;
+    const auto room_recovered = settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet);
+    assert(room_recovered.status == "applied" && room_recovered.effect == "pellets:dkx");
+    assert((traced == std::vector<std::size_t>{0, 1, 1, 1, 2}));
+
+    ResidentContactReceipt expired;
+    expired.room_wait = ResidentContactReceipt::RoomWait{0, BridgeClock::now()};
+    const auto too_late = settle_resident_contact_batch(expired, 1, false, [](std::size_t) -> std::string_view {
+        assert(false);
+        return "damaged";
+    });
+    assert(too_late.status == "native_weapon_contact_target" && expired.settled_contacts == 1);
+
     // Isolate the native receipt lookup from the stock graph, which needs a live pawn.
     const ResidentGuestSave guest{};
     constexpr std::string_view visit = "test-visit";

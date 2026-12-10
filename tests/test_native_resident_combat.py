@@ -62,7 +62,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                     sent.append(operation)
                     if report is impact and sent.count(operation) <= 2:
                         raise combat.party.RuleError(refusal)
-                    if room_wait and report is impact and sent.count(operation) == 3:
+                    if room_wait and report is impact and sent.count(operation) in (3, 4):
                         raise combat.party.RuleError("native_weapon_contact_room_pending")
                     return {report.result_key: {
                         "session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER,
@@ -106,13 +106,20 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                         clock.return_value = 11.2
                         await relay.poll(client, True)
                         self.assertIsNotNone(relay.task, "A new room wait needs a retry before the host deadline")
+                        self.assertTrue(await relay.task)
+                        clock.return_value = 11.3
+                        await relay.poll(client, True)
+                        self.assertIsNone(relay.task, "The same pending room still needs a paced retry")
+                        clock.return_value = 11.4
+                        await relay.poll(client, True)
+                        self.assertIsNotNone(relay.task, "A second pending response must not back off past the deadline")
                     self.assertFalse(await relay.task)
                     await relay.poll(client, True)
                     self.assertFalse(await relay.task)
                     self.assertFalse(await relay.poll(client, True))
                 expected = [shot, impact, impact, impact]
                 if room_wait:
-                    expected.append(impact)
+                    expected.extend((impact, impact))
                 self.assertEqual(sent, [r.operation(namespace) for r in (*expected, later_shot)])
 
     async def test_guest_retries_combat_after_an_incomplete_owner_observation(self):
