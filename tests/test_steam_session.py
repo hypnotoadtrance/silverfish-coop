@@ -1977,13 +1977,29 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             host_api.callbacks.append(event)
             guest_api.callbacks.append(event)
 
-        async with guest.playing(route.host, route.port, role="guest",
-                                 guest_stop_reason=lambda: stop_reason):
-            async with guest.transport.maintain_guest_relay(route):
+        original_relay = guest.transport._guest
+
+        @asynccontextmanager
+        async def initial_capture(*_):
+            # The real capture awaits its first adapter-counter sample before yielding.
+            self.platform.members.remove(GUEST)
+            guest.transport._callback(
+                steamworks.LOBBY_CHAT_UPDATE,
+                struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 4),
+                0,
+            )
+            self.assertIsNone(guest.transport.lobby)
+            self.assertIs(guest.transport._guest, original_relay)
+            self.assertFalse(guest.guest_relay_closed(route))
+            await self.ready(lambda: guest.transport.lobby == LOBBY and guest.transport._allowed(HOST))
+            yield
+
+        with patch.object(steam_session.steam_network_report, "capture", initial_capture):
+            async with guest.playing(route.host, route.port, role="guest", guest_stop_reason=lambda: stop_reason):
                 self.assertTrue((await wire.connect(route.host, route.port, identity.certificate_pem,
                                                     request))["accepted"])
                 original_protocol = wire._protocol
-                original_relay = guest.transport._guest
+                self.assertIs(guest.transport._guest, original_relay)
                 original_game_endpoint = server.guest_endpoint(request["guest_id"])
                 guest_game.sendto(b"before", wire.address)
                 self.assertEqual(await host_packets.receive(), (b"before", original_game_endpoint))
@@ -2066,8 +2082,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         def incomplete(lobby, key):
             return "" if key == _METADATA_KEY else metadata(lobby, key)
 
-        async with (guest.playing(route.host, route.port, role="guest"),
-                    guest.transport.maintain_guest_relay(route)):
+        async with guest.playing(route.host, route.port, role="guest"):
             with (patch.object(guest_api, "lobby_data", side_effect=incomplete),
                   patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as rejoin,
                   patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", .35),
@@ -2106,9 +2121,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         player.host_session = "a" * 32
         player.game_visit = player.host_session, "b" * 32, OBSERVATORY
         player.service_requests = AsyncMock()
-        async with (guest.playing(route.host, route.port, role="guest",
-                                  guest_stop_reason=lambda: player.session_stop_reason),
-                    guest.transport.maintain_guest_relay(route)):
+        async with guest.playing(route.host, route.port, role="guest",
+                                 guest_stop_reason=lambda: player.session_stop_reason):
             self.platform.members.remove(HOST)
             guest.transport._refresh_roster()
             self.assertEqual(guest.transport.lobby, LOBBY)
@@ -2150,26 +2164,28 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 guest_api.callbacks.append(callback)
                 await self.ready(guest.title_join.poll_invite)
                 route = await guest.title_join.take_invite()
-                async with guest.playing(route.host, route.port, role="guest",
-                                         guest_stop_reason=lambda: reason):
-                    if timing == "before":
-                        guest_api.callbacks.append(callback)
-                        await self.ready(lambda: not guest.transport.pending_invites.empty())
-                    # Steam's owner lookup can already be unavailable to the ejected guest.
-                    departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, change)
-                    event = (steamworks.LOBBY_CHAT_UPDATE, departure, 0)
-                    if timing == "stale-roster":
-                        guest_api.callbacks.append(event)
-                        await self.ready(lambda: not guest_api.callbacks)
-                        self.assertEqual(guest.transport.lobby, LOBBY)
-                    self.platform.members.remove(GUEST)
-                    if timing != "stale-roster":
-                        guest_api.callbacks.append(event)
-                    await self.ready(lambda: guest.transport.lobby is None)
-                    if timing in ("after", "stale-roster"):
-                        guest_api.callbacks.append(callback)
-                        await self.ready(lambda: not guest.transport.pending_invites.empty())
-                    self.assertFalse(guest.title_join.poll_invite())
+                # Keep membership unavailable until the gameplay reconnect window ends.
+                with patch.object(guest_api, "join_lobby", return_value=0):
+                    async with guest.playing(route.host, route.port, role="guest",
+                                             guest_stop_reason=lambda: reason):
+                        if timing == "before":
+                            guest_api.callbacks.append(callback)
+                            await self.ready(lambda: not guest.transport.pending_invites.empty())
+                        # Steam's owner lookup can already be unavailable to the ejected guest.
+                        departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, change)
+                        event = (steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+                        if timing == "stale-roster":
+                            guest_api.callbacks.append(event)
+                            await self.ready(lambda: not guest_api.callbacks)
+                            self.assertEqual(guest.transport.lobby, LOBBY)
+                        self.platform.members.remove(GUEST)
+                        if timing != "stale-roster":
+                            guest_api.callbacks.append(event)
+                        await self.ready(lambda: guest.transport.lobby is None)
+                        if timing in ("after", "stale-roster"):
+                            guest_api.callbacks.append(callback)
+                            await self.ready(lambda: not guest.transport.pending_invites.empty())
+                        self.assertFalse(guest.title_join.poll_invite())
                 self.assertEqual(host.transport.lobby, LOBBY)
                 if change != 2:
                     self.assertFalse(guest.title_join.poll_invite())

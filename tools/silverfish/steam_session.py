@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
@@ -384,35 +384,44 @@ class SteamSession:
         self._role = role
         guest_route = None
         try:
-            async with self._lock:
-                guest_route = self._route_for(address, port, allow_closed=True) if role == "guest" else None
-                # A confirmed Steam endpoint can outlive its relay before the title hands off.
-                # Keep its lobby identity so cleanup can retain a replacement invite.
-                if guest_route is not None and self.title_join is not None and not self.title_join.route_available(guest_route):
-                    replacement = None
-                    for attempt in range(2):
-                        try:
-                            replacement = await self._reopen_guest_route(guest_route)
-                        except SteamLobbyUnavailable:
-                            if attempt == 0:
-                                await asyncio.sleep(_HANDOFF_RETRY_DELAY)
-                                continue
-                        except (OSError, RuntimeError, ValueError):
-                            pass
-                        break
-                    if replacement is None:
-                        raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
-                    guest_route = replacement
-                if guest_route is None:
-                    self._leave()
-                if role == "guest" and guest_route is None:
-                    network_run = None
-                if self.title_join is None:
-                    _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
-                else:
-                    self.title_join._reset_offers()
-            async with steam_network_report.capture(self.work, network_run, self.transport, role):
-                yield guest_route
+            async with AsyncExitStack() as relay:
+                async with self._lock:
+                    guest_route = self._route_for(address, port, allow_closed=True) if role == "guest" else None
+                    # A confirmed Steam endpoint can outlive its relay before the title hands off.
+                    # Keep its lobby identity so cleanup can retain a replacement invite.
+                    if (guest_route is not None and self.title_join is not None
+                            and not self.title_join.route_available(guest_route)):
+                        replacement = None
+                        for attempt in range(2):
+                            try:
+                                replacement = await self._reopen_guest_route(guest_route)
+                            except SteamLobbyUnavailable:
+                                if attempt == 0:
+                                    await asyncio.sleep(_HANDOFF_RETRY_DELAY)
+                                    continue
+                            except (OSError, RuntimeError, ValueError):
+                                pass
+                            break
+                        if replacement is None:
+                            raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
+                        guest_route = replacement
+                    if guest_route is None:
+                        self._leave()
+                    if role == "guest" and guest_route is None:
+                        network_run = None
+                    if self.title_join is None:
+                        _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
+                    else:
+                        self.title_join._reset_offers()
+                        if guest_route is not None:
+                            # An initial timing sample can yield while Steam delivers a departure.
+                            await relay.enter_async_context(self.transport.maintain_guest_relay(guest_route))
+                async with steam_network_report.capture(self.work, network_run, self.transport, role):
+                    try:
+                        yield guest_route
+                    finally:
+                        # End guest recovery before the final diagnostics sample.
+                        await relay.aclose()
         finally:
             departed = None
             allow_rejoin = False
