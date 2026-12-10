@@ -16,6 +16,8 @@ $sfCppRuntime = Join-Path $sfConfig 'bin\UE4SS.dll'
 $sfCppAddon = Join-Path $sfConfig 'SilverfishCoopNative\main.dll'
 ```
 
+Use the current `SilverfishCoopNative` CMake target output as the release ZIP's gameplay DLL.
+
 ## Travel URL dispatch
 
 The UE4SS `LoadMap` detour borrows its entry URL while dispatching callbacks. Registered callbacks and the original engine call still receive their by-value URL arguments. The entry parameter remains owned by the detour and is destroyed there. This removes the extra internal copies at detour entry and at the pre- and post-callback loop boundaries. Apply the patch after the object-index patches and rebuild the loader with the same Windows x64 UE4SS v4.0.0 toolchain. Check the export names and ordinals, then verify the pinned DLL on the isolated paired travel route. [Travel dispatch patch](patches/ue4ss-v4-loadmap-url-dispatch.patch)
