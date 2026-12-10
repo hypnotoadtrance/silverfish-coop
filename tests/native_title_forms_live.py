@@ -100,6 +100,9 @@ class Steam:
     def route_available(self, route):
         return self.route is route and (route.lobby != 11 or self.public_available)
 
+    def route_recoverable(self, route):
+        return self.route_available(route)
+
     async def cancel_title_route(self, route):
         assert self.route is route
         self.cancelled.append(route.lobby)
