@@ -7872,8 +7872,20 @@ class Client:
                     visit = self.host_session, self.zone_epoch, self.expected_zone
                     pending = self.pending_game_join
                     guard = (pending[2],) if pending and pending[0] == visit and pending[2] else ()
-                    left = await native_zone_rejoin.command_with_ack(
-                        self.bridge, "native-resident-guest-return", scope, *guard, control=self.control)
+                    try:
+                        left = await native_zone_rejoin.command_with_ack(
+                            self.bridge, "native-resident-guest-return", scope, *guard, control=self.control)
+                    except RuntimeError as error:
+                        if not guard or str(error) != "The co-op guest return did not match its save scope":
+                            raise
+                        # Stock travel can finish returning before the guarded command runs.
+                        left = self.bridge.snapshot()
+                        previous_sequence = state.get("sequence")
+                        if (self.pending_game_join != pending or not native_zone_rejoin.may_join(self, visit)
+                                or not self._matches_pending_game_join(visit, left)
+                                or type(previous_sequence) is not int or left["sequence"] <= previous_sequence
+                                or not native_zone_rejoin.stock_title_ready(left)):
+                            raise
                     if guard and left.get("ack", {}).get("message") == native_zone_rejoin.JOINED_BEFORE_RETURN:
                         await self.wait_game_link(2, visit=visit)
                         return True
@@ -7885,9 +7897,7 @@ class Client:
             else:
                 arguments = (MENU, cover) if cover is not None else ()
                 left = await self.bridge.command("leave", *arguments)
-            if (left.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-                    and (left.get("mode"), left.get("state"), left.get("map")) == ("idle", "ready", MENU)
-                    and left.get("server_connection") is False and left.get("remote_clients") == 0):
+            if native_zone_rejoin.stock_title_ready(left):
                 self.last_game = left
             else:
                 self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"

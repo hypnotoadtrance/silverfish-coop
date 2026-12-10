@@ -165,6 +165,42 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         client.open_game_link.assert_not_awaited()
         self.assertFalse(client.stopping)
 
+    async def test_guarded_return_refusal_accepts_a_newer_ready_title_for_the_same_save(self):
+        client = self.timed_out_before_destination()
+        attempt = client.bridge.snapshot.return_value
+        ready = self.frame(12, title=True)
+
+        async def finish_return(*_, **__):
+            client.bridge.snapshot.return_value = ready
+            raise RuntimeError("The co-op guest return did not match its save scope")
+
+        client.bridge.command.side_effect = finish_return
+        await Client.reconcile_game(client)
+
+        client.bridge.command.assert_awaited_once()
+        client.bridge.wait_for.assert_not_awaited()
+        client.open_game_link.assert_awaited_once()
+        self.assertIs(client.last_game, ready)
+        self.assertIsNone(client.pending_game_join)
+        self.assertEqual(self.retry.failures, 1)
+        self.assertGreater(ready["sequence"], attempt["sequence"])
+
+    async def test_guarded_return_refusal_rejects_stale_or_foreign_title_readback(self):
+        for changes in ({"sequence": 11}, {"save_scope": "d" * 32}, {"server_connection": True}):
+            with self.subTest(changes=changes):
+                self.setUp()
+                client = self.timed_out_before_destination()
+
+                async def finish_return(*_, **__):
+                    client.bridge.snapshot.return_value = dict(self.frame(12, title=True), **changes)
+                    raise RuntimeError("The co-op guest return did not match its save scope")
+
+                client.bridge.command.side_effect = finish_return
+                with self.assertRaisesRegex(RuntimeError, "did not match its save scope"):
+                    await Client.reconcile_game(client)
+                self.assertIsNotNone(client.pending_game_join)
+                client.open_game_link.assert_not_awaited()
+
     async def test_repeated_refused_returns_stop_a_proven_pre_destination_join(self):
         client = self.timed_out_before_destination()
         for _ in range(2):

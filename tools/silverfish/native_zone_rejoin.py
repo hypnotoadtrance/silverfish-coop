@@ -28,6 +28,12 @@ def preserves_private_scope(client: "Client", snapshot: dict | None) -> bool:
     return bool(len(scope) == 32 and snapshot and snapshot.get("save_scope") == scope)
 
 
+def stock_title_ready(snapshot: dict) -> bool:
+    return (snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+            and (snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) == ("idle", "ready", MENU)
+            and snapshot.get("server_connection") is False and snapshot.get("remote_clients") == 0)
+
+
 def may_join(client: "Client", visit: tuple[str | None, str | None, str | None]) -> bool:
     return (not client.stopping and not client.check_host_end() and not client.suspended
             and not client.server_transitioning and client.transport.game_access
