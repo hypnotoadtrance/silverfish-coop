@@ -234,13 +234,16 @@
             !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(rig, pawn)) return false;
         auto* instance = cycle_instance(rig);
         const U::FWeakObjectPtr live_instance{instance};
+        const auto owns_clip = [&] {
+            return ready() && instance && live_instance.Get() == instance &&
+                cycle_instance(rig) == instance && object(instance, STR("CurrentAsset")) == clip;
+        };
         Call set{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"), 1};
-        if (!instance || !set.reference(STR("NewAnimToPlay"), clip) || !set.run() || !ready() ||
-            live_instance.Get() != instance || cycle_instance(rig) != instance ||
-            object(instance, STR("CurrentAsset")) != clip ||
-            !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) || !ready() ||
-            live_instance.Get() != instance || cycle_instance(rig) != instance ||
-            !cycle_seek(rig, U::Cast<U::AActor>(reflect::owner(rig)), 0.f)) return false;
+        // Stop and the initial seek can change the active stock animation.
+        // Change the component tick settings only while this cycle still owns it.
+        if (!instance || !set.reference(STR("NewAnimToPlay"), clip) || !set.run() || !owns_clip() ||
+            !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) || !owns_clip() ||
+            !cycle_seek(rig, pawn, 0.f) || !owns_clip()) return false;
         auto* option = cycle_tick_option(rig);
         if (!option) return false;
         cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr,
