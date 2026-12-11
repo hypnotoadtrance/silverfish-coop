@@ -735,12 +735,10 @@ class SteamTransport:
                 return
         else:
             self._local_absent_since = None
-        route = self._running_guest_route
-        if (roster_valid and not owner_present and local in members and self._guest is not None
-                and route is not None and route.lobby == self.lobby):
-            # Steam can keep reporting the host as owner while a running guest's
-            # populated roster omits that host. Reopen the same authenticated
-            # lobby if the omission persists, keeping the game's endpoint.
+        if roster_valid and not owner_present and local in members and self._guest is not None:
+            # Steam can keep reporting the owner while the populated guest roster
+            # omits that host. Let the title draft or running guest recover the
+            # same lobby if the omission persists.
             if self._owner_absent_since is None:
                 self._owner_absent_since = now
             elif now - self._owner_absent_since >= _RELAY_ABSENCE_GRACE:

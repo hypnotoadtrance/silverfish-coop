@@ -1534,7 +1534,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         async with host.playing(role="host"):
             await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
             with patch.object(service, "staged_build", return_value=BUILD):
-                for offset, name in enumerate(("Finished editing", "Saved before return", "Changed lobby")):
+                for offset, name in enumerate(("Finished editing", "Saved before return", "Changed lobby",
+                                              "Host roster recovered")):
                     with self.subTest(name=name):
                         account = GUEST + offset
                         api, seat, mailbox = await self.start(account, native_title=True)
@@ -1569,6 +1570,18 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(seat.transport.guest_can_retry(LOBBY))
                         elif offset == 2:
                             lose_membership(account)
+                        elif offset == 3:
+                            # The guest's roster can omit the host even when the
+                            # host's own connection and Steam owner lookup still work.
+                            with patch.object(api, "lobby_members", return_value=(account,)):
+                                seat.transport._refresh_roster()
+                                self.assertFalse(seat.transport._allowed(HOST))
+                                self.assertTrue(seat.title_join.route_available(previous))
+                            seat.transport._refresh_roster()
+                            self.assertTrue(seat.transport._allowed(HOST))
+                            with patch.object(api, "lobby_members", return_value=(account,)):
+                                await self.ready(lambda: seat.transport.lobby is None, timeout=2)
+                            self.assertTrue(seat.title_join.route_recoverable(previous))
                         marker = self.platform.metadata[_METADATA_KEY]
                         if offset == 2:
                             self.platform.metadata[_METADATA_KEY] = marker.replace(fingerprint, "f" * 64)
@@ -1619,7 +1632,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             draft, _, character = selected.join_settings
                             connection = settings.resolve(generation, draft, character)
                             self.assertEqual(connection.details["port"], seat._route.port)
-                            self.assertEqual(creations[name], [(connection.details["guest_id"], attempt, character)] * (offset + 1))
+                            attempts = 2 if name == "Saved before return" else 1
+                            self.assertEqual(creations[name], [(connection.details["guest_id"], attempt, character)] * attempts)
                         finally:
                             self.platform.metadata[_METADATA_KEY] = marker
                             await forms.close(discard_selection=True)
