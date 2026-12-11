@@ -15,10 +15,11 @@ _QUEST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
 _PLACED_PROP_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _LEVEL_ACTOR = re.compile(r"(/[A-Za-z0-9_/-]+)\.([A-Za-z0-9_-]+):PersistentLevel\.[A-Za-z0-9_-]+")
 TABLE_OBJECT_PATH_LIMIT = 180
+LEVEL_ACTOR_PATH_LIMIT = 384
 
 
 def actor_package(path: object) -> str | None:
-    if isinstance(path, str) and len(path) <= 384 and (match := _LEVEL_ACTOR.fullmatch(path)):
+    if isinstance(path, str) and len(path) <= LEVEL_ACTOR_PATH_LIMIT and (match := _LEVEL_ACTOR.fullmatch(path)):
         return match[1] if valid_campaign_package(match[1]) else None
     return None
 

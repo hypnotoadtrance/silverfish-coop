@@ -49,15 +49,6 @@
                 RC::to_string(actor->GetPathName()) : std::string{}});
     }
 
-    bool electrode_path(std::string_view value)
-    {
-        return value.size() <= 220 && value.starts_with('/') && value.find(":PersistentLevel.") != value.npos &&
-            std::ranges::all_of(value, [](unsigned char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                    c == '_' || c == '/' || c == '.' || c == ':';
-            });
-    }
-
     bool electrode_position(std::string_view text, ComponentLocation& point)
     {
         if (text.empty() || text.back() == ',') return false;
@@ -78,7 +69,7 @@
         if (row.size() < 5 || row[row.size() - 2] != ':' || row.back() < '0' || row.back() > '2') return {};
         ElectrodePhase result{std::string{row.substr(0, row.size() - 2)}, {}, row.back()};
         const auto identity = std::string_view{result.identity}.substr(1);
-        if (row.front() == 'p' && electrode_path(identity)) return result;
+        if (row.front() == 'p' && silverfish::world_path::level_actor(identity)) return result;
         if (row.front() == 'r' && result.mode != '2' && electrode_position(identity, result.position)) return result;
         return {};
     }
@@ -88,7 +79,7 @@
         if (actor->HasAnyFlags(U::RF_WasLoaded))
         {
             const auto path = RC::to_string(actor->GetPathName());
-            return electrode_path(path) ? "p" + path : std::string{};
+            return silverfish::world_path::level_actor(path) ? "p" + path : std::string{};
         }
         const auto point = actor->K2_GetActorLocation();
         const ComponentLocation position{point.X(), point.Y(), point.Z()};

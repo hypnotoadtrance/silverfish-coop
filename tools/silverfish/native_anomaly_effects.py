@@ -6,7 +6,7 @@ import math
 import re
 import time
 
-from .content_paths import actor_package, asset_name, placed_prop_name
+from .content_paths import LEVEL_ACTOR_PATH_LIMIT, actor_package, asset_name, placed_prop_name
 from .local_bridge import LocalCommandDeferred, SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
@@ -141,15 +141,14 @@ def valid_electrode_roster(states):
     previous = ""
     size = len(states) - 1
     for row in states:
-        if type(row) is not str or not 5 <= len(row) <= 223 or row[-2] != ":":
+        if type(row) is not str or not 5 <= len(row) <= LEVEL_ACTOR_PATH_LIMIT + 3 or row[-2] != ":":
             return False
         identity, mode = row[:-2], row[-1]
         position = identity[1:]
         if identity <= previous:
             return False
         if identity[0] == "p":
-            if (mode not in "012" or not 1 <= len(position) <= 220 or ":PersistentLevel." not in position
-                    or re.fullmatch(r"/[A-Za-z0-9_/.:]+", position) is None):
+            if mode not in "012" or actor_package(position) is None:
                 return False
         elif identity[0] == "r":
             if (mode not in "01" or _ACID_VECTOR.fullmatch(position) is None

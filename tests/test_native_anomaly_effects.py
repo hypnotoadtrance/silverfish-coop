@@ -9,7 +9,8 @@ from tools.silverfish.native_anomaly_effects import (
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosiveHostView, FixedExplosivePlayback, fixed_resident_reply,
     MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
     STOCK_EXPLOSION_VIEW, RESIDENT_STOCK_EXPLOSION, ResidentStockExplosionPlayback,
-    ELECTRODE_VIEW, RESIDENT_ELECTRODES, ElectrodePlayback, electrode_resident_reply, valid_electrode_roster,
+    ELECTRODE_ROSTER, ELECTRODE_VIEW, RESIDENT_ELECTRODES, ElectrodePlayback, electrode_resident_reply,
+    valid_electrode_roster,
     ANGLER_COLORS, ANGLER_MAP, ANGLER_VIEW, RESIDENT_ANGLER, AnglerPlayback, angler_resident_reply,
     CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, MAX_SENSORS, VORTEX_SENSORS,
@@ -302,14 +303,23 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
         client.bridge.command = AsyncMock(return_value=reply)
         placed = f"p{ANGLER_MAP}.CrossRoads_P:PersistentLevel.Electrode_BP_C_1"
+        mounted = [f"p/Coop-Pack/Maps/{room}.{room}:PersistentLevel." + "Electrode-Placement_" + "a" * 252
+                   for room in ("Depot-A", "Depot-B")]
         runtime = "r100.000,-200.000,31.500"
-        armed = [f"{placed}:1", f"{runtime}:0"]
-        retired = [f"{placed}:2", f"{runtime}:1"]
-        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": armed}
+        armed = [f"{path}:1" for path in (*mounted, placed)] + [f"{runtime}:0"]
+        retired = [f"{mounted[0]}:2", f"{mounted[1]}:1", f"{placed}:2", f"{runtime}:1"]
+        header = (f"schema\t1\nseq\t42\nsession\thost\thosting\t{ANGLER_MAP}\t1\t1\n"
+                  "native-resident-host-status\t1\n")
+        bridge = Bridge(Path("unused"), None)
+        published = bridge._parse_status(header + "native-resident-electrodes-roster\t" + "|".join(armed) + "\n")
+        self.assertEqual(published[ELECTRODE_ROSTER], armed)
+        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": published[ELECTRODE_ROSTER]}
         self.assertTrue(valid_electrode_roster(armed))
         self.assertTrue(valid_electrode_roster(retired))
         for malformed in ([f"{runtime}:2"], [f"{placed}:1", f"{placed}:2"], retired[::-1],
-                          ["r10000001.000,2.000,3.000:1"], ["r100.000,-200.000,31.500,:1"], ["p/OtherMap:2"]):
+                          ["r10000001.000,2.000,3.000:1"], ["r100.000,-200.000,31.500,:1"], ["p/OtherMap:2"],
+                          [mounted[0].replace("Coop-Pack", "Coop//Pack") + ":1"],
+                          [mounted[0] + "a" * 100 + ":1"]):
             self.assertFalse(valid_electrode_roster(malformed))
 
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
