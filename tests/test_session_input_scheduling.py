@@ -4595,9 +4595,14 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.publish_gameplay_change(transport)
         self.assertEqual(transport.send_gameplay_change.call_count, 2)
         host.publish_gameplay_change(transport)
+        # Trader stock can change without moving the shared wallet.
+        host.last_game = {**host.last_game, service.native_finite_shop.STOCK_REVISION: {"counter": 5}}
+        host.publish_gameplay_change(transport)
+        self.assertEqual(transport.send_gameplay_change.call_count, 3)
+        host.publish_gameplay_change(transport)
         host.zone_epoch = "b" * 32
         host.publish_gameplay_change(transport)
-        self.assertEqual(transport.send_gameplay_change.call_count, 2)
+        self.assertEqual(transport.send_gameplay_change.call_count, 3)
 
     def test_host_targets_private_receipt_wakeups_and_broadcasts_shared_changes(self):
         host = service.Host.__new__(service.Host)

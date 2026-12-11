@@ -553,7 +553,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         remainder = {"guid": guid, "class_path": BALL_AMMO, "text": "(Exact=Six)"}
         filed = dict(quote, state="sold", wallet_after=112, merchant_cash_after=68, inventory_remainder=remainder,
                      offers=[dict(row, guid=sold, quantity=4, ammo=4, value=12, price=12)])
-        game = {"state": "hosting", "map": area, "native_guest_save_retention": True}
+        game = {"state": "hosting", "map": area, "save_scope": save, "native_guest_save_retention": True,
+                "native_wallet": 100, native_finite_shop.STOCK_REVISION: {actor: 4}}
         host = SimpleNamespace(native_guest=True, native_zones=True, native_profile=object(), resident_native_host=True,
                                stopping=False, transitioning=False, native_checkpoint_unsafe=False, last_game=game,
                                last_seen=time.monotonic(), zone_epoch=epoch, control=Mock(), checkpoint_native=AsyncMock(),
@@ -562,7 +563,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                party=party.load_party(None))
         host.party["players"]["guest"] = {"downed": False}
         inspected = dict(game, native_finite_shop=quote)
-        settled = dict(game, native_finite_shop=filed, **{native_finite_shop.REPLY: True})
+        settled = dict(game, native_finite_shop=filed, native_wallet=112, **{native_finite_shop.REPLY: True,
+                       native_finite_shop.STOCK_REVISION: {actor: 5}})
         bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
             inspected, LocalCommandNotSubmitted("game did not claim trade"),
             inspected, LocalCommandReplyUnavailable("trade reply changed"), settled,
@@ -583,6 +585,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_not_awaited()
         self.assertEqual(result["native_finite_sale"]["remaining_quantity"], 6)
         self.assertEqual(host.party["economy"]["wallet"], 112)
+        self.assertEqual(host.last_game["native_wallet"], 112)
+        self.assertEqual(host.last_game[native_finite_shop.STOCK_REVISION], {actor: 5})
         with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
             await native_finite_shop.perform(*args, f"{guid}@12/3", session, merchant=actor)
 
@@ -811,7 +815,9 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         epoch, save = "a" * 32, "b" * 32
         guid, minted, pawn = "C" * 32, "D" * 32, "guest pawn"
         actor = MERCHANTS[GUNSMITH]
-        game = {"state": "hosting", "map": GUNSMITH, "save_scope": save, "native_guest_save_retention": True}
+        other = f"Shop_BP_C {GUNSMITH}.Shop_Gunsmith_P:PersistentLevel.Shop_BP_C_2"
+        game = {"state": "hosting", "map": GUNSMITH, "save_scope": save, "native_guest_save_retention": True,
+                "native_wallet": 100, native_finite_shop.STOCK_REVISION: {actor: 9, other: 4}}
         item = {"guid": guid, "source": "shelf", "class_path": BALL_AMMO, "price": 20, "quantity": 4, "value": 12}
         listing = {"map": GUNSMITH, "pawn": pawn, "actor": actor, "state": "listed",
                    "wallet_before": 100, "wallet_after": 100, "merchant_cash_before": 25,
@@ -821,7 +827,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                          inventory_row={"guid": minted, "class_path": BALL_AMMO, "text": "(Exact=Four)"})
         incomplete = dict(game, native_finite_shop=dict(purchased, wallet_after=79),
                           native_wallet=80, **{native_finite_shop.REPLY: True})
-        recovered = dict(incomplete, native_wallet=125, native_finite_shop=purchased)
+        recovered = dict(incomplete, native_wallet=125, native_finite_shop=purchased,
+                         **{native_finite_shop.STOCK_REVISION: {actor: 8}})
         host = SimpleNamespace(native_guest=True, native_zones=True, native_profile=object(), resident_native_host=True,
                                stopping=False, transitioning=False, native_checkpoint_unsafe=False,
                                last_game=game, last_seen=time.monotonic(), zone_epoch=epoch, control=Mock(),
@@ -840,6 +847,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_count, 2)
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
         self.assertEqual(host.party["economy"]["wallet"], 100)
+        self.assertEqual(host.last_game["native_wallet"], 100)
         self.assertFalse(host.party["receipts"])
         pending = host.pending_shop_trade
         host.party["players"]["guest"]["downed"] = True
@@ -862,6 +870,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         result = await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
         self.assertEqual(result["native_finite_purchase"]["inventory_row"]["guid"], minted)
         self.assertEqual(host.party["economy"]["wallet"], 125)
+        self.assertEqual(host.last_game["native_wallet"], 125)
+        self.assertEqual(host.last_game[native_finite_shop.STOCK_REVISION], {actor: 9, other: 4})
         self.assertEqual(await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1), result)
         with self.assertRaisesRegex(party.RuleError, "^downed$"):
             await native_finite_shop.perform(*args, "f" * 32, merchant=actor, screen=1)

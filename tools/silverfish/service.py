@@ -6667,7 +6667,8 @@ class Host:
         wipe_state = self.resident_wipe.signature() if game.get(native_resident_wipe.CAPABILITY) else None
         state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal, wipe_state,
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
-                 self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
+                 game.get(native_finite_shop.STOCK_REVISION), self.world_loot.moving_ids(*scope),
+                 self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
                  voice_revision, game.get(native_mushrooms.KEY), game.get(native_flood_jammer.RESIDENT_STATE) == "hidden",
                  tuple(self.gameplay_change_world_rosters.items()), fixed)

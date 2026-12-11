@@ -473,7 +473,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if not snapshot.get(REPLY):
             host.last_game, host.last_seen = snapshot, time.monotonic()
         candidate = party.load_party(host.party)
-        candidate["economy"].update(wallet=snapshot.get("native_wallet", proof["wallet_after"]), native_wallet_active=True)
+        balance = snapshot.get("native_wallet", proof["wallet_after"])
+        candidate["economy"].update(wallet=balance, native_wallet_active=True)
         if sale:
             candidate["players"][character].get("native_inventory", {}).pop(guid, None)
         result = {result_name: proof}
@@ -486,6 +487,16 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             required = frozenset({character}) if guest else frozenset()
             revision = await host.checkpoint_native(bridge, candidate, require_guest_frames=required)
         host.party = candidate
+        game = host.last_game
+        if (visit is not None and snapshot.get(REPLY) and game.get("state") == "hosting"
+                and (host.zone_epoch, game.get("map"), game.get("save_scope")) == visit):
+            # The compact receipt has no new full game frame. Publish the
+            # verified shared values to waiting players while keeping the
+            # current observation and any newer merchant revisions.
+            revisions = dict(game.get(STOCK_REVISION, {}))
+            for actor, revision in snapshot.get(STOCK_REVISION, {}).items():
+                revisions[actor] = max(revisions.get(actor, 0), revision)
+            host.last_game = {**game, "native_wallet": balance, STOCK_REVISION: revisions}
         if sale:
             host.native_pickup.forget_committed_row(character, guid)
         with contextlib.suppress(OSError):
