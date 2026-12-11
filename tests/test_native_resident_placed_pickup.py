@@ -884,6 +884,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             stock_interaction_scope=lambda: scope, stock_pickup_slots=asyncio.Semaphore(2),
             invite={"character_id": OWNER}, control=Mock(),
             resident_placed_pickup_view=Mock(spec=pickup.GuestView, retire=AsyncMock()),
+            placed_pickup_frame=Mock(return_value=None),
             gameplay_action=AsyncMock(side_effect=[party.RuleError(pickup.BRIDGE_BUSY),
                                                   {native_loose_pickup.PROOF: claim}]),
         )
@@ -1339,6 +1340,90 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             (pickup.VIEW, SESSION, EPOCH, SAVE, OBSERVATORY, pawn(1), SOURCE, CLASS, "apply", GUID, TEXT, prior),
             (pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(3), SOURCE, CLASS, "restore"),
         ])
+
+    async def test_inflight_pickup_uses_the_acknowledged_state_before_projection(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        target = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
+        frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS}}
+
+        for replenished in (False, True):
+            with self.subTest(replenished=replenished):
+                host = gameplay_snapshot.HostSnapshots()
+                client = service.Client.__new__(service.Client)
+                client.gameplay_snapshots = gameplay_snapshot.ClientSnapshots()
+                client.last_game = {"save_scope": SAVE}
+                client.stock_interaction_scope = lambda: scope
+                client._same_stock_input_visit = lambda asked_scope, save: (asked_scope, save) == (scope, SAVE)
+                client.invite = {"character_id": OWNER}
+                client.stock_pickup_slots = asyncio.Semaphore(1)
+                client.control = Mock()
+                client.resident_placed_pickup_view = view = pickup.GuestView()
+                statuses = ({"status": "retired"}, {"status": "added"}, {"status": "replenished"}) if replenished else (
+                    {"status": "restored"},)
+                client.bridge = SimpleNamespace(command=AsyncMock(side_effect=statuses))
+
+                def receive(placed):
+                    reply = host.encode("guest", OWNER, client.gameplay_snapshots.base or "", {
+                        "zone_epoch": EPOCH, "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False,
+                        "gameplay": {pickup.FRAME: placed},
+                    }, field_updates=gameplay_snapshot.PLACED_PICKUP_LEVEL)
+                    reply = link._decode_response(link._encode_response(reply, snapshot=True))["result"]
+                    client.gameplay = client.gameplay_snapshots.read(reply, projection_only=(pickup.FRAME,))
+                    self.assertNotIn(pickup.FRAME, client.gameplay)
+
+                async def outcome(*args, **options):
+                    if replenished:
+                        receive({**frame, "items": {}, "replenished": {STREAM_SOURCE: CLASS}})
+                        return {
+                            native_loose_pickup.PROOF: {"actor": STREAM_SOURCE, "class_path": CLASS,
+                                                       "map": OBSERVATORY, "epoch": EPOCH, "owner": OWNER},
+                            native_inventory_grant.PICKUP: {},
+                        }
+                    receive(frame)
+                    raise ValueError("The original pickup receipt is unavailable")
+
+                async def present(owner, visit, operation, claim, inventory, apply):
+                    self.assertEqual(await apply(inventory=(GUID, CLASS, TEXT, "-")),
+                                     {"pickup_inventory_result": "added"})
+                    return None, True
+
+                client.guest_ui = SimpleNamespace(present_pickup=present)
+                client.request_resident_stock_outcome = outcome
+                if replenished:
+                    receive(frame)
+                    await view.project(client, client.gameplay_snapshots.read_only_section(pickup.FRAME))
+
+                await client.finish_resident_placed_pickup(scope, SAVE, OPERATION, target)
+                if replenished:
+                    await view.project(client, client.gameplay_snapshots.read_only_section(pickup.FRAME))
+                    self.assertNotIn(STREAM_SOURCE, view.hidden)
+                    self.assertEqual([entry.args[8] for entry in client.bridge.command.await_args_list],
+                                     ["retire", "apply-inventory", "replenish"])
+                else:
+                    client.bridge.command.assert_not_awaited()
+                    self.assertEqual(view.confirmed, {STREAM_SOURCE: CLASS})
+
+    async def test_replenish_reply_preserves_a_new_retirement_observed_during_projection(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        retired = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS}}
+        replenished = {**retired, "items": {}, "replenished": {STREAM_SOURCE: CLASS}}
+        view = pickup.GuestView()
+        client = SimpleNamespace(stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+
+        async def command(*args, **options):
+            if args[8] == "replenish":
+                view.observe_publication(client, scope, dict(retired))
+                return {"status": "replenished"}
+            return {"status": "retired"}
+
+        client.bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        await view.project(client, retired)
+        await view.project(client, replenished)
+        await view.project(client, view._frame)
+
+        self.assertEqual(view.hidden, {STREAM_SOURCE: CLASS})
+        self.assertEqual([entry.args[8] for entry in client.bridge.command.await_args_list],
+                         ["retire", "replenish", "retire"])
 
     async def test_pickup_projection_reuses_acknowledged_rows_across_unrelated_snapshots(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)

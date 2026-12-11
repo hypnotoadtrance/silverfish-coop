@@ -734,31 +734,37 @@ class GuestView:
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
         return reply.get("lease") if verb == "place-quest" else status
 
-    async def project(self, client, frame):
-        scope = client.stock_interaction_scope()
+    def observe_publication(self, client, scope, frame):
         if (not self._observe(client, scope) or not isinstance(frame, dict)
                 or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]):
+            return False
+        if self._frame is frame:
+            return True
+        self._frame = frame
+        retired = {source: item for source, item in self._published_rows(scope, frame).items()
+                   if source_map(source, item) == scope[2]}
+        for source, class_path in self._published_rows(scope, frame, "replenished").items():
+            if source in retired or source_map(source, class_path) != scope[2] or "|" not in source:
+                continue
+            if self._replenished.get(source) != class_path or self.confirmed.get(source) == class_path:
+                self.pending[source] = class_path
+            # An omitted row supplies no new stock outcome. Keep the confirmed
+            # restore until a later retirement explicitly supersedes it.
+            self._replenished[source] = class_path
+        for source, class_path in retired.items():
+            if self._replenished.pop(source, None) is not None:
+                # A restore can succeed in the game before its reply is lost.
+                self.hidden.pop(source, None)
+                self.retry_at.pop(source, None)
+            self.confirmed[source] = class_path
+            if self.hidden.get(source) != class_path:
+                self.pending[source] = class_path
+        return True
+
+    async def project(self, client, frame):
+        scope = client.stock_interaction_scope()
+        if not self.observe_publication(client, scope, frame):
             return
-        if self._frame is not frame:
-            self._frame = frame
-            retired = {source: item for source, item in self._published_rows(scope, frame).items()
-                       if source_map(source, item) == scope[2]}
-            for source, class_path in self._published_rows(scope, frame, "replenished").items():
-                if source in retired or source_map(source, class_path) != scope[2] or "|" not in source:
-                    continue
-                if self._replenished.get(source) != class_path or self.confirmed.get(source) == class_path:
-                    self.pending[source] = class_path
-                # An omitted row supplies no new stock outcome. Keep the confirmed
-                # restore until a later retirement explicitly supersedes it.
-                self._replenished[source] = class_path
-            for source, class_path in retired.items():
-                if self._replenished.pop(source, None) is not None:
-                    # A restore can succeed in the game before its reply is lost.
-                    self.hidden.pop(source, None)
-                    self.retry_at.pop(source, None)
-                self.confirmed[source] = class_path
-                if self.hidden.get(source) != class_path:
-                    self.pending[source] = class_path
         now = time.monotonic()
         ready = ((source, item) for source, item in self.pending.items() if now >= self.retry_at.get(source, 0))
         for source, class_path in tuple(islice(ready, _VIEW_BATCH)):
@@ -767,6 +773,8 @@ class GuestView:
             try:
                 if self._replenished.get(source) == class_path:
                     await self._command(client, scope, source, class_path, "replenish")
+                    if self._replenished.get(source) != class_path:
+                        continue
                     self.confirmed.pop(source, None)
                     self.hidden.pop(source, None)
                     self.pending.pop(source, None)
@@ -982,9 +990,6 @@ class GuestView:
 
     async def restore(self, client, scope, source, class_path):
         if (not self._observe(client, scope) or source_map(source, class_path) != scope[2] or source in self.confirmed):
-            return False
-        published_class = self._published_rows(scope, client.gameplay.get(FRAME)).get(source)
-        if source_map(source, published_class) == scope[2]:
             return False
         await self._command(client, scope, source, class_path, "restore")
         return True

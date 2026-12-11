@@ -9332,6 +9332,10 @@ class Client:
             if self.last_game is game and self.stock_interaction_scope() == visit:
                 self.last_game = projected
 
+    def placed_pickup_frame(self):
+        section = native_resident_placed_pickup.FRAME
+        return self.gameplay_snapshots.read_only_section(section, self.gameplay.get(section))
+
     def authored_quest_frame(self):
         section = native_loose_pickup.QUEST_FRAME
         return self.gameplay_snapshots.read_only_section(section, self.gameplay.get(section))
@@ -9349,8 +9353,7 @@ class Client:
                 await self.resident_party.observe_casualties(self)
                 await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
-            pickup_frame = native_resident_placed_pickup.FRAME
-            if placed := self.gameplay_snapshots.read_only_section(pickup_frame, self.gameplay.get(pickup_frame)):
+            if placed := self.placed_pickup_frame():
                 await self.resident_placed_pickup_view.project(self, placed)
             if placement := self.gameplay.get(native_dead_drop.FRAME):
                 await self.resident_placed_pickup_view.project_quest(self, placement, visit)
@@ -10031,6 +10034,7 @@ class Client:
         except (OSError, RuntimeError, ValueError) as error:
             if not self._same_stock_input_visit(scope, save_scope) or self.stock_interaction_scope() != scope:
                 return
+            view.observe_publication(self, scope, self.placed_pickup_frame())
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 if str(error) == "native_placed_pickup_already_claimed":
                     await view.retire(self, scope, source, class_path)
@@ -10048,6 +10052,7 @@ class Client:
                 (source, class_path, scope[1], self.invite["character_id"])):
             self.control.event("native_resident_placed_pickup_reply_unmatched", operation_id=operation)
             return
+        view.observe_publication(self, scope, self.placed_pickup_frame())
         present = partial(view.present_claim, self, scope, claimed,
                           auto_equip=native_resident_placed_pickup.wants_auto_equip(target))
         try:

@@ -3069,8 +3069,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
                 client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
                                     "pawns": {"local": {"name": pawn}}}
-                client.resident_placed_pickup_view = SimpleNamespace(retire=AsyncMock(), present_claim=AsyncMock(),
-                                                                     restore=AsyncMock())
+                client.resident_placed_pickup_view = Mock(spec=pickup.GuestView, retire=AsyncMock(),
+                                                         present_claim=AsyncMock(), restore=AsyncMock())
                 client.guest_ui.present_pickup = AsyncMock(return_value=(None, True))
                 receipts = {}
                 lost = asyncio.Event()
