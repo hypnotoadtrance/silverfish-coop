@@ -1143,6 +1143,62 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.01)
             self.assertEqual(guest._guest.get_extra_info("sockname"), (route.host, route.port))
 
+    async def test_steam_denial_cancels_a_fresh_join_before_the_route_is_ready(self):
+        for phase in ("entry pending", "entry granted", "metadata pending"):
+            with self.subTest(phase=phase):
+                platform = Platform()
+                host_api, guest_api = platform.client(HOST), platform.client(GUEST)
+                host = SteamTransport(host_api, build=BUILD, version=VERSION)
+                guest = SteamTransport(guest_api, build=BUILD, version=VERSION)
+                self.addCleanup(host.close)
+                self.addCleanup(guest.close)
+
+                hosting = asyncio.create_task(host.host(32124, fingerprint=FINGERPRINT, access="public"))
+                await asyncio.sleep(0)
+                host._callback(*host_api.poll_callbacks()[0])
+                self.assertEqual(await hosting, LOBBY)
+                marker = platform.metadata[_METADATA_KEY]
+                if phase == "metadata pending":
+                    platform.metadata[_METADATA_KEY] = ""
+
+                joining = asyncio.create_task(guest.join(LOBBY))
+                await asyncio.sleep(0)
+                entered, = guest_api.poll_callbacks()
+                if phase != "entry pending":
+                    guest._callback(*entered)
+                if phase == "metadata pending":
+                    async with asyncio.timeout(1):
+                        while guest.lobby != LOBBY:
+                            await asyncio.sleep(0)
+
+                other = struct.pack("<QQQI4x", LOBBY + 1, GUEST, HOST, relay._ROSTER_DENIED)
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, other, 0)
+                self.assertFalse(joining.done())
+                self.assertEqual(guest_api.left, [])
+
+                # Member and entry results can still reflect the earlier admission.
+                denied = struct.pack("<QQQI4x", LOBBY, GUEST, HOST, relay._ROSTER_DENIED)
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, denied, 0)
+                platform.metadata[_METADATA_KEY] = marker
+                if phase == "entry pending":
+                    guest._callback(*entered)
+                with self.assertRaises(SteamTransportError):
+                    await asyncio.wait_for(joining, 1)
+                self.assertIsNone(guest.lobby)
+                self.assertIsNone(guest._guest)
+                self.assertEqual(guest_api.left, [LOBBY])
+                self.assertEqual(host.lobby, LOBBY)
+                self.assertEqual(platform.members, {HOST})
+
+                joining = asyncio.create_task(guest.join(LOBBY))
+                await asyncio.sleep(0)
+                guest._callback(*guest_api.poll_callbacks()[0])
+                route = await joining
+                self.assertEqual((route.lobby, route.fingerprint), (LOBBY, FINGERPRINT))
+                guest._callback(steamworks.LOBBY_CHAT_UPDATE, denied, 0)
+                self.assertEqual(guest.lobby, LOBBY)
+                self.assertTrue(guest._allowed(HOST))
+
     async def test_steam_denial_while_rejoin_call_is_pending_retires_the_old_route(self):
         platform = Platform()
         host_api, guest_api = platform.client(HOST), platform.client(GUEST)

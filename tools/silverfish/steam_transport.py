@@ -203,6 +203,7 @@ class SteamTransport:
         self._calls: dict[int, _LobbyCall] = {}
         self._search: tuple[int, asyncio.Future] | None = None
         self._opening: _LobbyCall | None = None
+        self._joining_guest: int | None = None
         self._join_presence = False
         self._join_presence_target: int | None = None
         self._join_presence_retry_at: float | None = None
@@ -497,7 +498,7 @@ class SteamTransport:
                 or recovering is not None and recovering.lobby != lobby):
             raise SteamTransportError("The Steam invite has an invalid lobby.")
         lobby = await self._lobby_call(lobby)
-        self.lobby = lobby
+        self.lobby = self._joining_guest = lobby
         generation = self._generation
         retained = (recovering is not None and recovering is self._running_guest_route
                     and self._guest_lobby_left == lobby and self._guest is not None and public_listing is None)
@@ -530,6 +531,9 @@ class SteamTransport:
             if generation == self._generation:
                 self.leave()
             raise
+        finally:
+            if generation == self._generation:
+                self._joining_guest = None
 
     def show_invites(self) -> bool:
         if self.lobby is None or self._host is None:
@@ -598,6 +602,7 @@ class SteamTransport:
         self._local_lobby_exit = None
         self._guest_absent_since = None
         self._owner_lobby_exit = None
+        self._joining_guest = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
             if not call.result.done():
@@ -962,9 +967,12 @@ class SteamTransport:
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if (peer == self.api.local_id and change & _ROSTER_DENIED
-                    and (lobby == self._guest_lobby_left or (self._running_guest_route is not None
-                         and lobby == self.lobby == self._running_guest_route.lobby))):
-                # Steam can deny membership before JoinLobby returns its handle's result.
+                    and (lobby in (self._guest_lobby_left, self._joining_guest)
+                         or (self._opening is not None and lobby == self._opening.lobby)
+                         or (self._running_guest_route is not None
+                             and lobby == self.lobby == self._running_guest_route.lobby))):
+                # A denial can arrive before the entry result or while its
+                # metadata and loopback endpoint are still being prepared.
                 self.leave()
                 return
             if lobby == self.lobby:
