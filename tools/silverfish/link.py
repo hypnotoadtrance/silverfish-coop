@@ -1736,11 +1736,11 @@ class _HostProtocol(_LinkProtocol):
             # A FIN can finish a buffered request, but cannot start a request with no bytes.
             if event.end_stream and not event.data:
                 return
-            if len(self._actions) >= _MAX_ACTIONS or len(self.host._tasks) >= _MAX_HOST_TASKS:
+            if len(self._actions) >= _MAX_ACTIONS:
                 self.close(error_code=_APP_ERROR, reason_phrase="application request limit exceeded")
                 return
             action = self._actions[stream_id] = _IncomingAction()
-            action.deadline = self._loop.call_later(_ACTION_TIMEOUT, self._action_read_timeout)
+            action.deadline = self._loop.call_later(_ACTION_TIMEOUT, self._action_read_timeout, stream_id)
         if action.deadline is None:
             return
         if len(action.body) + len(event.data) > _MAX_ACTION_BODY:
@@ -1751,12 +1751,23 @@ class _HostProtocol(_LinkProtocol):
             action.deadline.cancel()
             action.deadline = None
             if len(self.host._tasks) >= _MAX_HOST_TASKS:
-                self.close(error_code=_APP_ERROR, reason_phrase="host busy")
+                # Other seats can fill the callback budget. Reject this request
+                # before dispatch and keep the guest's gameplay route alive.
+                del self._actions[stream_id]
+                self._send_action_stream(stream_id, _encode_response(
+                    {"ok": False, "error": "native_actions_busy"}, snapshot=False))
                 return
             self.host._spawn(self._respond_to_action, stream_id, action)
 
-    def _action_read_timeout(self) -> None:
-        self.close(error_code=_APP_ERROR, reason_phrase="application stream timed out")
+    def _action_read_timeout(self, stream_id: int) -> None:
+        action = self._actions.get(stream_id)
+        if action is None or action.deadline is None:
+            return
+        # The request never finished, so there is no callback or mutation to recover.
+        del self._actions[stream_id]
+        self._quic.stop_stream(stream_id, _APP_ERROR)
+        self._quic.reset_stream(stream_id, _APP_ERROR)
+        self.transmit()
 
     async def _respond_to_action(self, stream_id: int, action: _IncomingAction) -> None:
         try:

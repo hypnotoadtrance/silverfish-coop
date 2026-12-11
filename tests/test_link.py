@@ -1368,6 +1368,65 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             "ok": True, "body": "rejoined",
         })
 
+    async def test_a_busy_host_refuses_only_the_new_request_on_another_guest_link(self):
+        other_request = self.guest_request("other")
+        await self.host_for_guests(self.request, other_request)
+        other = await start_client()
+        self.addAsyncCleanup(other.close)
+        self.assertTrue((await self.connect_guest())["accepted"])
+        self.assertTrue((await self.connect_guest(other_request, client=other))["accepted"])
+        other_protocol = other._protocol
+        entered, finish = asyncio.Event(), asyncio.Event()
+        handled = []
+
+        async def handler(guest_id, payload):
+            handled.append((guest_id, payload))
+            if guest_id == self.request["guest_id"]:
+                entered.set()
+                await finish.wait()
+            return {"ok": True}
+
+        self.enterContext(patch.object(self.host, "_request_callback", handler))
+        original = asyncio.create_task(self.client.request({"action": "open-trader"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            with patch.object(link, "_MAX_HOST_TASKS", 1):
+                busy = await other.request({"action": "open-door"}, timeout=2)
+                self.assertEqual(busy, {"ok": False, "error": "native_actions_busy"})
+            self.assertIs(other._protocol, other_protocol)
+            self.assertTrue(other.connected)
+            self.assertEqual(handled, [(self.request["guest_id"], {"action": "open-trader"})])
+        finally:
+            finish.set()
+            self.assertEqual(await original, {"ok": True})
+        self.assertEqual(await other.request({"action": "open-door"}), {"ok": True})
+        self.assertEqual(handled[1:], [(other_request["guest_id"], {"action": "open-door"})])
+        self.assertTrue(self.disconnected.empty())
+
+    async def test_an_incomplete_action_expires_without_disconnecting_the_guest(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        guest = self.client._protocol
+        host = self.host._protocols[self.request["guest_id"]]
+        stream_id = guest._quic.get_next_available_stream_id()
+        self.application_handler = AsyncMock(return_value={"ok": True})
+
+        with patch.object(link, "_ACTION_TIMEOUT", .15):
+            guest._quic.send_stream_data(stream_id, b'{"action":"open-door"')
+            guest.transmit()
+            async with asyncio.timeout(2):
+                while stream_id not in host._actions:
+                    await asyncio.sleep(.01)
+                while stream_id in host._actions:
+                    await asyncio.sleep(.01)
+
+        self.application_handler.assert_not_awaited()
+        self.assertIs(self.client._protocol, guest)
+        self.assertTrue(self.client.connected)
+        self.assertIs(self.host._protocols[self.request["guest_id"]], host)
+        self.assertEqual(await self.client.request({"action": "open-door"}), {"ok": True})
+        self.application_handler.assert_awaited_once_with(self.request["guest_id"], {"action": "open-door"})
+        await self.exchange(64)
+
     async def test_small_interaction_prioritizes_both_directions_and_drains_queued_game_packets(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         await self.exchange(64)
