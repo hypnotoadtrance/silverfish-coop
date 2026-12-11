@@ -2572,6 +2572,18 @@ namespace
     };
     thread_local std::deque<RetiredPower> resident_retired_power;
 
+    struct ResidentPowerReceipt
+    {
+        RC::Unreal::FWeakObjectPtr world, driver, connection, pawn, save;
+        std::string operation, actor;
+        bool powered{};
+        std::optional<power::State> state;
+        std::uint64_t version{};
+        std::string error{"stock_switch_unavailable"};
+    };
+    // As with other resident receipts, keep a bounded in-memory retry window.
+    thread_local std::deque<ResidentPowerReceipt> resident_power_receipts;
+
     struct ResidentCrateRoll
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
@@ -2608,6 +2620,7 @@ namespace
         resident_power.clear();
         resident_retained_power.clear();
         resident_retired_power.clear();
+        resident_power_receipts.clear();
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
         silverfish::native_anomaly_fields::clear_ordinary_acid();
@@ -7613,7 +7626,7 @@ namespace
 
     struct ResidentGuestSave
     {
-        RC::Unreal::UObject *pawn{}, *save{};
+        RC::Unreal::UObject *pawn{}, *save{}, *connection{};
         silverfish::native_stock_door::Seat host;
     };
 
@@ -7661,7 +7674,7 @@ namespace
                 !death::observe_resident_host(resident_damage_host(*observed), resident_damage_guests(peers, live)))
                 return {};
         }
-        return ResidentGuestSave{member->pawn, save, resident_door_seat(connection, stock)};
+        return ResidentGuestSave{member->pawn, save, member->connection, resident_door_seat(connection, stock)};
     }
 
     void dispatch_resident_mindcore_carry(std::int64_t ticket, std::span<const std::string_view> fields,
@@ -8231,11 +8244,11 @@ namespace
 
     void publish_power_reply(std::int64_t ticket, std::span<const std::string_view> fields,
         std::string_view phase, std::string_view area, std::int64_t sequence, std::string_view pawn,
-        std::string_view error, std::string rows)
+        std::string_view error, std::string rows, bool replayed = false)
     {
         std::string output;
         append_loot_columns(output, {"native-resident-stock-switch-reply", "1", fields[0], phase, area,
-            std::to_string(sequence), pawn, error.empty() ? "accepted" : "error", error});
+            std::to_string(sequence), pawn, error.empty() ? (replayed ? "replayed" : "accepted") : "error", error});
         output.append(rows);
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
@@ -8419,58 +8432,85 @@ namespace
     void dispatch_resident_power_report(std::int64_t ticket, std::span<const std::string_view> fields,
         std::string_view status, RC::Unreal::UEngine* engine)
     {
-        if (!claim_native_command(ticket, NativeCommand::resident_power_report, fields.size() == 6)) return;
+        if (!claim_native_command(ticket, NativeCommand::resident_power_report, fields.size() == 8)) return;
         const auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = silverfish::session_observation::world_package(world);
-        const auto name = fields[4];
+        const auto name = fields[4], operation = fields[6];
         std::string local, rows;
+        bool replayed = false;
         std::string_view error = "stock_switch_scope_unavailable";
-        if (world && sequence && fields[2].size() <= 512 && name.size() <= 384 &&
-            (fields[5] == "0" || fields[5] == "1"))
+        if (world && sequence && fields[7] == area && fields[2].size() <= 512 && name.size() <= 384 &&
+            native_scope_id(operation) && (fields[5] == "0" || fields[5] == "1"))
         {
-            if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
+            const auto guest = resident_guest_save(world, fields[3], fields[2]);
+            if (guest && guest->connection && door::qualified_guest(guest->host, guest->pawn, guest->save))
             {
                 local = RC::to_utf8_string(guest->host.pawn->GetFullName());
-                const auto version = static_cast<std::uint64_t>(sequence) + 1;
-                const auto retained = std::ranges::find(resident_retained_power, name, &ResidentPower::actor);
-                const auto path = name.substr(name.find(' ') + 1);
-                const auto package = path.substr(0, path.find('.'));
-                if (retained != resident_retained_power.end() && retained->state &&
-                    retained->state->lamp < power::LampCondition::broken && package != area &&
-                    !silverfish::native_zone::streamed_level_visible(world, package) &&
-                    door::qualified_guest(guest->host, guest->pawn, guest->save))
+                const bool desired = fields[5] == "1";
+                auto prior = std::ranges::find_if(resident_power_receipts, [&](const auto& receipt) {
+                    return receipt.operation == operation && receipt.world.Get() == world &&
+                        receipt.driver.Get() == guest->host.driver && receipt.connection.Get() == guest->connection &&
+                        receipt.pawn.Get() == guest->pawn && receipt.save.Get() == guest->save;
+                });
+                replayed = prior != resident_power_receipts.end();
+                if (!replayed)
                 {
-                    // The host cannot drive a hidden device, even while its level is loaded.
-                    // Retain guest power for the exact device until its host level is visible.
-                    auto row = std::move(*retained);
-                    const bool desired = fields[5] == "1";
-                    if (row.state->powered != desired)
+                    ResidentPowerReceipt receipt{world, guest->host.driver, guest->connection,
+                        guest->pawn, guest->save, std::string{operation}, std::string{name}, desired};
+                    const auto version = static_cast<std::uint64_t>(sequence) + 1;
+                    const auto retained = std::ranges::find(resident_retained_power, name, &ResidentPower::actor);
+                    const auto path = name.substr(name.find(' ') + 1);
+                    const auto package = path.substr(0, path.find('.'));
+                    if (retained != resident_retained_power.end() && retained->state &&
+                        retained->state->lamp < power::LampCondition::broken && package != area &&
+                        !silverfish::native_zone::streamed_level_visible(world, package))
                     {
-                        row.state->powered = desired;
-                        row.state->media.clear();
-                        row.state->media_origin_ms = 0;
-                        row.version = std::max(version, row.version + 1);
+                        // Retain the result for the exact device until the host level is visible.
+                        auto row = std::move(*retained);
+                        if (row.state->powered != desired)
+                        {
+                            row.state->powered = desired;
+                            row.state->media.clear();
+                            row.state->media_origin_ms = 0;
+                            row.version = std::max(version, row.version + 1);
+                        }
+                        receipt.state = row.state;
+                        receipt.version = row.version;
+                        receipt.error.clear();
+                        resident_retained_power.erase(retained);
+                        resident_retained_power.push_back(std::move(row));
                     }
-                    resident_retained_power.erase(retained);
-                    append_power_state(rows, area, name, *row.state, row.version);
-                    resident_retained_power.push_back(std::move(row));
-                    error = {};
+                    else if (resident_power.size() < resident_power_limit ||
+                        std::ranges::find(resident_power, name, &ResidentPower::actor) != resident_power.end())
+                    {
+                        const auto result = power::dispatch(guest->host, guest->pawn, guest->save, name, desired);
+                        if (!result.reason.empty()) receipt.error = result.reason;
+                        if (result.state)
+                        {
+                            if (auto* cache = publish_resident_host_power(name, *result.state, version))
+                            {
+                                receipt.state = result.state;
+                                receipt.version = cache->version;
+                                receipt.error.clear();
+                            }
+                        }
+                    }
+                    if (resident_power_receipts.size() == 256) resident_power_receipts.pop_front();
+                    resident_power_receipts.push_back(std::move(receipt));
+                    prior = std::prev(resident_power_receipts.end());
                 }
-                else if (resident_power.size() < resident_power_limit ||
-                    std::ranges::find(resident_power, name, &ResidentPower::actor) != resident_power.end())
+                if (prior->actor == name && prior->powered == desired)
                 {
-                    const auto result = power::dispatch(guest->host, guest->pawn, guest->save, name, fields[5] == "1");
-                    error = result.reason;
-                    if (result.state)
-                    {
-                        auto* cache = publish_resident_host_power(name, *result.state, version);
-                        if (cache) append_power_state(rows, area, name, *result.state, cache->version);
-                    }
+                    // A lost reply can be retried after another player has used the device.
+                    // Return the original observation and keep the newer world state in place.
+                    if (prior->state) append_power_state(rows, area, name, *prior->state, prior->version);
+                    error = prior->error;
                 }
+                else error = "operation_id_conflict";
             }
         }
-        publish_power_reply(ticket, fields, "hosting", area, sequence, local, error, std::move(rows));
+        publish_power_reply(ticket, fields, "hosting", area, sequence, local, error, std::move(rows), replayed);
     }
 
     std::optional<power::State> parse_power_state(std::string_view powered, std::string_view condition)

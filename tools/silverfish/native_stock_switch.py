@@ -6,7 +6,7 @@ from itertools import chain
 
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
-from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
+from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_map_preflight import valid_campaign_package
 from .resident_projection_retry import ProjectionRetry
 
@@ -440,7 +440,7 @@ def parse_resident_reply(raw, fields):
     _, _, nonce, phase, area, sample, pawn, status, reason = values[0]
     host = fields[1] == RESIDENT_REPORT
     expected = "hosting" if host else "connected"
-    if (phase != expected or status not in ("accepted", "error")
+    if (phase != expected or status not in ("accepted", "error") and not (host and status == "replayed")
             or not valid_campaign_package(area)):
         raise RuntimeError("The native power receipt did not match the active world")
     if status == "error":
@@ -448,7 +448,7 @@ def parse_resident_reply(raw, fields):
     sequence = parse_version(sample)
     if not sequence or not named_actor(area, pawn, "Player_FP_C"):
         raise RuntimeError("The native power receipt did not match the local seat")
-    if host:
+    if host and len(fields) == 8 and fields[7] == area:
         requested = {fields[4]: (fields[5], None, None)}
     elif fields[1] == RESIDENT_PROJECT and len(fields) >= 6 and fields[2] == area:
         requested = {}
@@ -482,10 +482,12 @@ def parse_resident_reply(raw, fields):
                 and (applied != condition or state.get(MEDIA_ORIGIN) != origin)):
             raise RuntimeError("The native power receipt did not verify the requested state")
         observed[row[2]] = state
-    if host and observed.keys() != requested.keys():
+    if host and (observed.keys() != requested.keys() or any(OBSERVED not in row for row in observed.values())):
         raise RuntimeError("The host did not read back the requested device")
     result = {"map": area, "state": phase, "sequence": sequence, native_stock_door.LOCAL_SCOPE: pawn,
               KEY: observed, "ack": {"id": nonce, "result": "accepted", "message": "stock switch report applied"}}
+    if status == "replayed":
+        result["replayed"] = True
     if retired:
         result["retired_switches"] = retired
     if unavailable:
@@ -493,6 +495,13 @@ def parse_resident_reply(raw, fields):
     return result
 
 def merge_readback(game, actor, row):
+    version = row.get(OBSERVED)
+    if _version(version):
+        live = game.get(KEY, {}).get(actor, {})
+        retained = game.get(RETAINED, {}).get(actor, {})
+        if (version < max(live.get(OBSERVED, 0), retained.get(OBSERVED, 0))
+                or version <= game.get(RETIRED, {}).get(actor, 0)):
+            return game
     updated = {**game, KEY: {**game.get(KEY, {}), actor: row}}
     door = row.get("door")
     if door:
@@ -533,17 +542,17 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
     resident_report = action == REPORT and getattr(host, "resident_native_host", False)
     try:
         if resident_report:
-            snapshot = await bridge.command(RESIDENT_REPORT, member["pawn"], character, actor, power,
+            snapshot = await bridge.command(RESIDENT_REPORT, member["pawn"], character, actor, power, operation, game["map"],
                                             timeout=3, update_status=False)
         else:
             arguments = (actor, member["pawn"]) if power is None else (actor, member["pawn"], power)
             snapshot = await bridge.command(action, *arguments, timeout=3)
-    except LocalCommandNotSubmitted as error:
+    except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
         if resident_report:
             raise party.RuleError(REPORT_BUSY) from error
         raise
     except RuntimeError as error:
-        if str(error).startswith("stock_switch_"):
+        if str(error).startswith("stock_switch_") or str(error) == "operation_id_conflict":
             raise party.RuleError(str(error)) from error
         raise
     row = snapshot.get(KEY, {}).get(actor)
@@ -556,7 +565,7 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
     if native_stock_door.LOCAL_SCOPE in snapshot:
         if host.zone_epoch != epoch or not native_stock_door.matches_local_scope(host.last_game, snapshot):
             raise party.RuleError("stock_switch_scope_unavailable")
-        if host.last_game.get("sequence", 0) <= snapshot["sequence"]:
+        if not snapshot.get("replayed") and host.last_game.get("sequence", 0) <= snapshot["sequence"]:
             host.last_game = merge_readback(host.last_game, actor, row)
     else:
         host.last_game = snapshot

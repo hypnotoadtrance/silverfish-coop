@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import gameplay_snapshot, link, native_stock_door as doors, native_stock_switch as switches, runtime, service
-from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 from tools.silverfish.travel import OBSERVATORY
 
@@ -588,7 +588,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project.assert_awaited_once_with(client, result[switches.KEY], actor, sequence="12", media_clock=None)
         expected = (switches.REPORT, operation, f"{actor}@1")
         self.assertEqual([call.args for call in client.gameplay_action.await_args_list], [expected] * 3)
-        engine.command.assert_awaited_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1",
+        engine.command.assert_awaited_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1", operation, OBSERVATORY,
                                            timeout=3, update_status=False)
         self.assertEqual(engine.command.await_args_list, [engine.command.await_args] * 2)
         client.bridge.command.assert_not_awaited()
@@ -605,6 +605,58 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project.assert_not_awaited()
         client.gameplay_action.assert_awaited_once_with(*expected)
         client.bridge.command.assert_not_awaited()
+
+    async def test_lost_native_power_reply_preserves_newer_toggle_and_retirement(self):
+        area = OBSERVATORY
+        actor = f"Prop_Radio01_C {area}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        epoch, first, second, ticket = (key * 32 for key in "1234")
+        game = {"map": area, "state": "hosting", "sequence": 20, "pawns": {"local": {"name": pawn}}}
+        roster = {guest: {"connected": True, "pawn": guest + " pawn"} for guest in ("first", "second")}
+        host = SimpleNamespace(zone_epoch=epoch, last_game=game, native_recipients=lambda: roster,
+            transitioning=False, stopping=False, native_checkpoint_unsafe=False, resident_native_host=True,
+            party={"players": {guest: {"downed": False} for guest in roster}, "wipe": None,
+                   "pending_spawns": {}, "receipts": {}})
+
+        def wire(args, sequence, version, status="accepted"):
+            power = args[4]
+            header = f"native-resident-stock-switch-reply\t1\t{ticket}\thosting\t{area}\t{sequence}\t{pawn}\t{status}\t"
+            row = f"{switches.TAG}\t{area}\t{actor}\t{power}\t0\t0\t0\t-\t-\tv={version}"
+            return switches.parse_resident_reply(f"{header}\n{row}\n", (ticket, *args))
+
+        async def native(*args, **options):
+            self.assertEqual(args[6], area)
+            self.assertEqual(options, {"timeout": 3, "update_status": False})
+            if args[5] == second:
+                return wire(args, 22, 23)
+            self.assertEqual(args[5], first)
+            if bridge.command.await_count == 1:
+                raise LocalCommandReplyUnavailable("lost after the game applied the change")
+            return wire(args, 24, 21, "replayed")
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=native))
+        old_request, new_request = f"{epoch}@{actor}@1", f"{epoch}@{actor}@0"
+        with self.assertRaisesRegex(switches.party.RuleError, switches.REPORT_BUSY):
+            await switches.interact(host, bridge, "first", old_request, first, switches.REPORT)
+        settled = await switches.interact(host, bridge, "second", new_request, second, switches.REPORT)
+        current = host.last_game
+        # The worker can still be waiting for the newer native observation.
+        host.last_game = game
+        replay = await switches.interact(host, bridge, "first", old_request, first, switches.REPORT)
+        self.assertIs(host.last_game, game)
+        self.assertFalse(settled[switches.KEY]["switches"][actor]["powered"])
+        original = replay[switches.KEY]["switches"][actor]
+        self.assertTrue(original["powered"])
+        self.assertEqual(original[switches.OBSERVED], 21)
+        self.assertEqual(bridge.command.await_args_list[0], bridge.command.await_args_list[2])
+        self.assertEqual(await switches.interact(host, bridge, "first", old_request, first, switches.REPORT), replay)
+        self.assertEqual(bridge.command.await_count, 3)
+
+        self.assertIs(switches.merge_readback(current, actor, original), current)
+        retired = {**game, switches.RETIRED: {actor: 25}}
+        self.assertIs(switches.merge_readback(retired, actor, original), retired)
+        retained = {**game, switches.RETAINED: {actor: current[switches.KEY][actor]}}
+        self.assertIs(switches.merge_readback(retained, actor, original), retained)
 
     def test_native_power_press_waits_for_a_playable_scope_and_discards_an_earlier_save(self):
         session, visit, save, old_save, stale_visit = (key * 32 for key in "12345")
