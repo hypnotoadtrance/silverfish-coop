@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from native_selectable_recovery import drop_guest_datagrams
 from test_party_members import connection, snapshot
-from tools.silverfish import link, party, service
+from tools.silverfish import link, multi_host, party, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.join_admission import ENROLLMENT_PENDING
 from tools.silverfish.multi_host import MultiHost
@@ -209,7 +209,10 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_return_link_loss_releases_the_reservation_but_preserves_the_character(self):
         await self.check_waiting_guest_after_return_stops(disconnect=True)
 
-    async def check_waiting_guest_after_return_stops(self, *, disconnect):
+    async def test_refreshed_return_route_gets_one_full_handshake_window(self):
+        await self.check_waiting_guest_after_return_stops(disconnect=False, refresh=True)
+
+    async def check_waiting_guest_after_return_stops(self, *, disconnect, refresh=False):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))
         host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
@@ -221,7 +224,7 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         identity = link.make_server_identity()
         relay = await link.start_host("127.0.0.1", 0, *game.get_extra_info("sockname"), identity,
                                      host.admit, host.disconnected, max_game_guests=3,
-                                     on_request=lambda *_: {"ok": True})
+                                     on_request=host.guest_request)
         self.addAsyncCleanup(relay.close)
         bridge = Mock()
 
@@ -273,7 +276,40 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         fixed_binding = host.members.get(existing_id).binding
         self.assertEqual(host.enrollment.pending.guest_id, returning_id)
 
-        await self.observe_frame(host, bridge, relay, destination(6, good, partial, aliases=["guest"]))
+        sequence = 6
+        if refresh:
+            reservation, _ = host.native_handshake
+            deadline = time.monotonic() + 4
+            host.native_handshake = reservation, deadline
+            existing_route = relay.guest_endpoint(existing_id)
+            original_route = relay.guest_endpoint(returning_id)
+            request = {"action": "retry-native-return", "zone_epoch": host.zone_epoch,
+                       "reservation": reservation}
+            queued = asyncio.create_task(returning.request(request, timeout=2))
+            try:
+                async with asyncio.timeout(2):
+                    while host.return_retry_request is None:
+                        await asyncio.sleep(.01)
+                await self.observe_frame(host, bridge, relay, destination(sequence, good))
+                self.assertEqual(await queued, {"ok": True})
+            finally:
+                if not queued.done():
+                    queued.cancel()
+                await asyncio.gather(queued, return_exceptions=True)
+            self.assertNotEqual(relay.guest_endpoint(returning_id), original_route)
+            self.assertEqual(relay.guest_endpoint(existing_id), existing_route)
+            self.assertEqual(host.native_handshake[0], reservation)
+
+            # A delayed stock connection can arrive after the original deadline.
+            sequence += 1
+            clock = Mock(monotonic=lambda: deadline + .01)
+            with patch.object(multi_host, "time", clock), patch.object(service, "time", clock):
+                await self.observe_frame(host, bridge, relay, destination(sequence, good, partial, aliases=["guest"]))
+            self.assertTrue(relay.connected(returning_id), "refreshed guest lost its route at the original deadline")
+            self.assertEqual(await returning.request(request, timeout=2),
+                             {"ok": False, "error": "native_return_retry_unavailable"})
+        else:
+            await self.observe_frame(host, bridge, relay, destination(sequence, good, partial, aliases=["guest"]))
         self.assertTrue(relay.connected(returning_id))
         self.assertEqual(host.enrollment.pending.guest_id, returning_id)
         if disconnect:
@@ -290,7 +326,7 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         else:
             reservation, _ = host.native_handshake
             host.native_handshake = reservation, time.monotonic() - 1
-        await self.observe_frame(host, bridge, relay, destination(7, good, partial, aliases=["guest"]))
+        await self.observe_frame(host, bridge, relay, destination(sequence + 1, good, partial, aliases=["guest"]))
 
         self.assertFalse(relay.connected(returning_id))
         self.assertIsNone(host.enrollment.pending)
@@ -304,7 +340,7 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                                driver="d2", stage="awaiting_new_pawn")
         # An old connection which becomes ready after cancellation must never
         # bind to another character. Wait for it to leave the native census.
-        await self.observe_frame(host, bridge, relay, destination(8, good, connection(4)))
+        await self.observe_frame(host, bridge, relay, destination(sequence + 2, good, connection(4)))
         invite = dict(zip(("host", "port"), relay.address), certificate=identity.certificate_pem)
         queued = asyncio.Event()
 
@@ -318,19 +354,19 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(queued.wait(), 2)
             self.assertIsNone(host.enrollment.pending)
             self.assertIsNone(relay.guest_endpoint(next_id))
-            await self.observe_frame(host, bridge, relay, destination(9, good))
+            await self.observe_frame(host, bridge, relay, destination(sequence + 3, good))
             self.assertTrue((await asyncio.wait_for(admission, 3))["accepted"])
         finally:
             if not admission.done():
                 admission.cancel()
                 await asyncio.gather(admission, return_exceptions=True)
         fifth = connection(5)
-        await self.observe_frame(host, bridge, relay, destination(10, good, fifth, aliases=["guest", "guest3"]))
+        await self.observe_frame(host, bridge, relay, destination(sequence + 4, good, fifth, aliases=["guest", "guest3"]))
         self.assertTrue(host.members.get(next_id).ready)
         await returning.disconnect()
         self.assertTrue((await connect(returning, returning_request))["resumed"])
         await self.observe_frame(host, bridge, relay,
-                                 destination(11, good, fifth, connection(6), aliases=["guest", "guest3", "guest2"]))
+                                 destination(sequence + 5, good, fifth, connection(6), aliases=["guest", "guest3", "guest2"]))
         self.assertTrue(host.members.get(returning_id).ready)
         self.assertEqual(host.members.get(returning_id).lease_id, lease)
         self.assertEqual(host.members.get(existing_id).binding, fixed_binding)

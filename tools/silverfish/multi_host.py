@@ -304,11 +304,14 @@ class MultiHost(Host):
 
     async def _refresh_pending_return(self, result, transport) -> None:
         reservation = result.reservation
+        handshake = self.native_handshake
+        now = time.monotonic()
         self.return_waiting = None
         if (result.state == "pending" and result.reason == "awaiting_new_connection" and reservation
+                and handshake is not None and handshake[0] == reservation.id and now < handshake[1]
                 and reservation.guest_id in self.returning_guests and reservation.guest_id not in self.return_retried
                 and not self._return_block_reason() and not self.stopping
-                and time.monotonic() - self.last_seen <= POSITION_MAX_AGE):
+                and now - self.last_seen <= POSITION_MAX_AGE):
             self.return_waiting = reservation.id
         queued = self.return_retry_request
         if not queued:
@@ -326,6 +329,13 @@ class MultiHost(Host):
                 if not future.done():
                     future.set_result({"ok": False, "error": "native_return_retry_route_unavailable"})
                 return
+            if self.enrollment.pending != reservation or self.native_handshake != handshake:
+                if not future.done():
+                    future.set_result({"ok": False, "error": "native_return_retry_unavailable"})
+                return
+            # The second stock connection attempt starts on a new socket.
+            # Keep its one retry bounded without inheriting the old deadline.
+            self.native_handshake = identifier, time.monotonic() + NATIVE_HANDSHAKE_TIMEOUT
             self.return_retried.add(reservation.guest_id)
             self.return_waiting = None
             self.control.event("native_guest_return_route_refreshed", guest_id=reservation.guest_id,
