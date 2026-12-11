@@ -842,6 +842,13 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["economy"]["wallet"], 100)
         self.assertFalse(host.party["receipts"])
         pending = host.pending_shop_trade
+        host.party["players"]["guest"]["downed"] = True
+        with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+            await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
+        with self.assertRaisesRegex(party.RuleError, "^downed$"):
+            await native_finite_shop.perform(*args, "f" * 32, merchant=actor, screen=1)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=2)
         host.last_game = dict(game, save_scope="1" * 32)
         await native_finite_shop.reconcile(host, bridge)
         self.assertEqual(bridge.command.await_count, 2)
@@ -855,6 +862,16 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         result = await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
         self.assertEqual(result["native_finite_purchase"]["inventory_row"]["guid"], minted)
         self.assertEqual(host.party["economy"]["wallet"], 125)
+        self.assertEqual(await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1), result)
+        with self.assertRaisesRegex(party.RuleError, "^downed$"):
+            await native_finite_shop.perform(*args, "f" * 32, merchant=actor, screen=1)
+        with self.assertRaisesRegex(party.RuleError, "^downed$"):
+            await native_finite_shop.perform(host, bridge, "guest", "native-finite-shop-list", None,
+                                             "f" * 32, merchant=actor, screen=1)
+        for changed in ({"zone_epoch": "1" * 32}, {"last_game": dict(game, save_scope="1" * 32)},
+                        {"native_recipients": lambda: {"guest": {"pawn": "replacement", "connected": True}}}):
+            with patch.multiple(host, **changed), self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
         _, apply, first_read, second_read = bridge.command.await_args_list
         self.assertEqual(first_read.args, second_read.args)
         self.assertEqual(first_read.args, (native_finite_shop.RECOVER, *apply.args))

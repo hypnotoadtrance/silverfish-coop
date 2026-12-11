@@ -226,6 +226,7 @@ async def read_trade_catalog(bridge, transfer: dict) -> dict | None:
 @dataclass
 class PendingTrade:
     visit: tuple[str, str, str]
+    request: tuple[str, str, tuple]
     command_id: str
     read: tuple[str, ...]
     finish: Callable[[dict], Awaitable[dict]]
@@ -291,7 +292,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     if not pawn or host.party["wipe"] is not None or character in host.party["pending_spawns"]:
         reason = "native_finite_shop_host_unavailable" if character == "host" else "native_finite_shop_guest_unavailable"
         raise party.RuleError(reason)
-    if host.party["players"][character]["downed"]:
+    downed = host.party["players"][character]["downed"]
+    if downed and (screen is None or action not in TRADE_REPORTS):
         raise party.RuleError("downed")
     visit = (host.zone_epoch, area, host.last_game.get("save_scope")) if resident else None
 
@@ -331,7 +333,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if merchant is not None:
             fingerprint.append(merchant)
         if screen is not None:
-            fingerprint.append(screen)
+            # The window sequence alone can repeat on another pawn or visit.
+            fingerprint.extend((screen, *visit, pawn))
         if chosen_amount:
             if (not guest or sale and not resident or not raw_quantity.isascii() or not raw_quantity.isdigit()
                     or len(raw_quantity) > 10 or not 1 <= (selected_quantity := int(raw_quantity)) <= MAX_PRICE):
@@ -344,7 +347,14 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                 if refusal := receipt["result"].get(_REFUSAL):
                     raise party.RuleError(refusal)
                 return receipt["result"]
-        if getattr(host, "pending_shop_trade", None) is not None:
+        pending = getattr(host, "pending_shop_trade", None)
+        if pending and pending.request[:2] == (character, operation_id):
+            if pending.request[2] != tuple(fingerprint):
+                raise party.RuleError("operation_id_conflict")
+            raise party.RuleError(PENDING)
+        if downed:
+            raise party.RuleError("downed")
+        if pending:
             raise party.RuleError(PENDING)
     if sale:
         preflight = "native-finite-shop-sale-quote"
@@ -510,7 +520,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             if not resident or getattr(bridge, "local_bridge", None) is None:
                 raise
             host.pending_shop_trade = PendingTrade(
-                visit, command_id, read, finish_trade, lambda reason: record(host.party, {_REFUSAL: reason}),
+                visit, (character, operation_id, tuple(fingerprint)), command_id, read,
+                finish_trade, lambda reason: record(host.party, {_REFUSAL: reason}),
             )
             host.native_checkpoint_unsafe = False
             with contextlib.suppress(OSError):
