@@ -8148,7 +8148,8 @@ namespace
         const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
         ResidentShotOutcome outcome{recovering ? std::string{combat_receipt_unavailable} : "native_weapon_shot_owner_unavailable"};
         const auto limit = action == NativeCommand::resident_weapon_reload_result
-            ? silverfish::native_guest_item::resident_reload_body_limit : 640;
+            ? silverfish::native_guest_item::resident_reload_body_limit
+            : contact ? silverfish::native_guest_item::resident_contact_body_limit : 640;
         if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= limit &&
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))

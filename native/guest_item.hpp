@@ -203,6 +203,7 @@ namespace silverfish::native_guest_item
     };
 
     inline constexpr int resident_projectile_limit = 32;
+    inline constexpr std::size_t resident_contact_body_limit = 768;
     RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver, int& expected_births,
         bool& direct_contact);
     RC::Unreal::UObject* resident_projectile_mesh(RC::Unreal::UObject* target);

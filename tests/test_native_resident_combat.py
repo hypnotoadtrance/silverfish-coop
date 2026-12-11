@@ -533,6 +533,43 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             combat.parse_body(combat.CONTACT, PLAYER_CONTACT + "|-|5,-1", 2)
 
+    async def test_mounted_npc_defeat_keeps_the_full_actor_and_bone_in_the_receipt(self):
+        level = "/Custom-Campaign/Maps/Streamed_Room.Streamed_Room:PersistentLevel."
+        actor = level + "Enemy" + "X" * (384 - len(level) - len("Enemy"))
+        bone = "Spine_" + "B" * 121
+        sequence = 2**53 - 1
+        point = "-1999999.8750,-1999499.1875,-1800000.1250"
+        velocity = "-120000.2500,-65000.3125,99550.1250"
+        body = f"{sequence - 1}|{GUID}|#17|{actor}|{point}|{velocity}|{bone}|100000.12345678,-100000.23456789"
+        fields = combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, str(sequence), body
+        self.assertGreater(len(body), 640)
+        report = combat.parse_input("\t".join(fields).encode("ascii"))
+        self.assertIsInstance(report, combat.ContactInput)
+        self.assertEqual(report.body, body)
+
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        bridge = runtime.Bridge(Path("unused"), None)
+
+        async def settle(request, timeout):
+            nonce, action, pawn, owner, epoch, sent_sequence, sent_body, operation = request.decode("ascii").strip().split("\t")
+            self.assertEqual((action, pawn, owner, epoch, sent_sequence, sent_body, operation),
+                             (combat.CONTACT, PAWN, OWNER, EPOCH, str(sequence), body, f"op:{OP}"))
+            fields = combat.CONTACT + "-reply", "1", nonce, AREA, pawn, owner, epoch, sent_sequence, operation, "applied", "pellets:k"
+            return "\t".join(fields) + "\n"
+
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=settle))
+        state = combat.HostCombat()
+        with (patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+              patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True))):
+            result = await state.apply(host, bridge, "peer", OWNER, OP, report.target, combat.CONTACT)
+            self.assertTrue(report.verifies(result[report.result_key], OWNER, OP))
+            self.assertEqual(result[report.result_key]["effect"], "pellets:k")
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, report.target, combat.CONTACT), result)
+        bridge.local_bridge.command.assert_awaited_once()
+
     async def test_contact_replays_and_defers_live_level_membership_to_native(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},

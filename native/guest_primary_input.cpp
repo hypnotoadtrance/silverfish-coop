@@ -1495,7 +1495,8 @@ namespace
     using silverfish::native_guest_item::resident_projectile_limit;
     // A three-second flight window can hold 135 pellets at the SG-71 A's stock fire rate.
     constexpr std::size_t resident_pending_projectile_limit = resident_shot_limit * 3;
-    constexpr std::size_t resident_contact_body_limit = 640;
+    // Keep the regular pellet batch size while allowing a full long-path contact.
+    constexpr std::size_t resident_pellet_batch_limit = 640;
     constexpr int single_projectile_ordinal = -1;
     constexpr double maximum_contact_health = 10'000'000.0;
     using ShotVector = silverfish::native_guest_item::ShotVector;
@@ -1715,6 +1716,7 @@ namespace
             shot, shot_guid(guid), prefix, impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
         if (!impact.bone.empty()) body.append("|").append(impact.bone);
         if (impact.fatal) append_fatal_npc_outcome(body, !impact.bone.empty(), *impact.fatal);
+        if (body.size() > silverfish::native_guest_item::resident_contact_body_limit) return 0;
         const auto pellet_offset = pellet ? body.find('#') : 0;
         resident_shots.records.push_back({++resident_shot_sequence, std::move(body), WeaponRecordKind::contact, 0,
             pellet ? shot : 0, pellet_offset});
@@ -1835,7 +1837,7 @@ namespace
         {
             const auto& next = records[count];
             if (next.pellet_shot != first.pellet_shot ||
-                first.body.size() + 1 + next.body.size() - next.pellet_offset > resident_contact_body_limit) break;
+                first.body.size() + 1 + next.body.size() - next.pellet_offset > resident_pellet_batch_limit) break;
             first.body.push_back(';');
             first.body.append(next.body, next.pellet_offset);
             ++count;
