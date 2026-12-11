@@ -2428,6 +2428,19 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await forms.open("steam-invite")).name, "join-password")
                 password_relay = guest._route
                 lose_membership()
+                build = self.platform.metadata.pop(_BUILD_KEY)
+                try:
+                    with (patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", .2),
+                          patch.object(settings, "connect_native", wraps=settings.connect_native) as enroll):
+                        retry = await forms.handle("connect", {"password": "fixture password"})
+                    self.assertEqual((retry.name, retry.focus), ("join-password", "password"))
+                    self.assertIn("Steam is still reconnecting", retry.note)
+                    field, = retry.fields
+                    self.assertTrue(field.password)
+                    self.assertEqual(field.value, "")
+                    enroll.assert_not_awaited()
+                finally:
+                    self.platform.metadata[_BUILD_KEY] = build
                 catalogue = await forms.handle("connect", {"password": "fixture password"})
                 self.assertEqual(catalogue.name, "join-catalogue", catalogue.note)
                 self.assertIsNot(guest._route, password_relay)

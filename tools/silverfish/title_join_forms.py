@@ -165,6 +165,11 @@ class JoinForms:
         return self._show("join-steam-retry", "Join via Steam", (Choice("connect", "Try again"), _BACK),
                           note=note, focus="connect")
 
+    def _retry_steam_connection(self):
+        if self._page is not None and self._page.name == "join-password":
+            return self._password(_STEAM_RECONNECT)
+        return self._retry(_STEAM_RECONNECT)
+
     def _paged(self, items, key, label, *, avatar="", detail=lambda _: ""):
         page, offset = self._index, self._index * _PAGE_SIZE
         choices = [
@@ -359,7 +364,7 @@ class JoinForms:
                     if not await self._recover_steam_route():
                         return await self._recover_closed_lobby()
                 except SteamLobbyUnavailable:
-                    return self._retry(_STEAM_RECONNECT)
+                    return self._retry_steam_connection()
             route = self._route
             address, port, fingerprint = ((route.host, str(route.port), route.fingerprint) if route else
                                           (self._address, self._port, self._fingerprint))
@@ -384,7 +389,7 @@ class JoinForms:
                 self._catalogue = catalogue
                 self._index = 0
                 return self._catalogue_page()
-        return self._retry(_STEAM_RECONNECT)
+        return self._retry_steam_connection()
 
     async def _back(self, screen):
         if screen == "join-confirm":
