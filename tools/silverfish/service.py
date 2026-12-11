@@ -406,6 +406,8 @@ class DepartureReports:
 class Host:
     map_preflight: native_map_preflight.Preflight | None = None
     departure_reports: DepartureReports | None = None
+    _native_checkpoint_unsafe = False
+    _checkpoint_guard_scope: guest_request_scope.GuestRequestScope | None = None
 
     def __init__(self, store: CampaignStore, control: Control, game_build: str, identity,
                  bind: str, port: int, fixtures: bool, death_rules: dict | None, *,
@@ -3543,6 +3545,22 @@ class Host:
     def resident_native_host(self) -> bool:
         return self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True
 
+    @property
+    def native_checkpoint_unsafe(self) -> bool:
+        return self._native_checkpoint_unsafe
+
+    @native_checkpoint_unsafe.setter
+    def native_checkpoint_unsafe(self, unsafe: bool) -> None:
+        scope = guest_request_scope.active.get()
+        if not unsafe and scope is not None and self._native_checkpoint_unsafe and self._checkpoint_guard_scope is not scope:
+            return
+        owner = scope if unsafe else None
+        if unsafe and self._native_checkpoint_unsafe and self._checkpoint_guard_scope is not scope:
+            # A separate writer has also fenced the save. A guest may not release it.
+            owner = None
+        self._checkpoint_guard_scope = owner
+        self._native_checkpoint_unsafe = unsafe
+
     async def service_guest_native_batch(self, bridge: Bridge) -> None:
         if self.stopping or self.native_checkpoint_unsafe or self.native_requests.empty():
             return
@@ -3561,13 +3579,16 @@ class Host:
                 break
             await self.service_guest_native_requests(bridge)
 
-    def native_request_refusal(self, entry: NativeGuestRequest) -> str | None:
+    def native_request_refusal(self, entry: NativeGuestRequest, *,
+                               command_scope: guest_request_scope.GuestRequestScope | None = None) -> str | None:
         if (self.authenticated_guest(entry.guest_id) != entry.identity
                 or self.guest_lease_ids().get(entry.identity[1]) != entry.lease
                 or entry.transport_current is not None and not entry.transport_current()):
             return "guest_not_active"
+        checkpoint_blocked = (self.native_checkpoint_unsafe and
+                              (command_scope is None or self._checkpoint_guard_scope is not command_scope))
         if (entry.visit != self.native_request_visit()
-                or self.stopping or self.native_checkpoint_unsafe or self.last_game.get("state") != "hosting"):
+                or self.stopping or checkpoint_blocked or self.last_game.get("state") != "hosting"):
             return "game_snapshot_unavailable"
         return None
 
@@ -3606,7 +3627,16 @@ class Host:
         if timed:
             with contextlib.suppress(OSError):
                 self.control.event("host_interaction_started", action=action, operation_id=request["operation_id"])
-        scope = guest_request_scope.GuestRequestScope(refusal=lambda: self.native_request_refusal(entry))
+        scope = guest_request_scope.GuestRequestScope()
+
+        def refuse_unstarted_command():
+            reason = self.native_request_refusal(entry, command_scope=scope)
+            if reason is not None and self._checkpoint_guard_scope is scope:
+                # Nothing reached the game. Unwind only this action's save guard.
+                self.native_checkpoint_unsafe = False
+            return reason
+
+        scope.refusal = refuse_unstarted_command
         initial_party = self.party
         token = guest_request_scope.active.set(scope)
         try:

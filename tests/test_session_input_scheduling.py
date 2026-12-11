@@ -4326,6 +4326,79 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                              [b"current apply", b"current receipt"])
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
 
+    async def test_retained_critter_pickup_owns_its_save_guard_without_blocking_other_guards(self):
+        critter = service.native_critters
+        pawn, epoch, operation = "guest pawn", "a" * 32, "b" * 32
+        request = {"action": critter.ACTION, "target": f"{epoch}@42", "operation_id": operation}
+        proof = {"map": OBSERVATORY, "number": "42", "pawn": pawn,
+                 "class_path": "/Game/Classes/Items/Item_Frog.Item_Frog_C"}
+        for interruption in (None, "retired", "external_guard"):
+            with self.subTest(interruption=interruption):
+                host = self.host_native_queue()
+                character = "character-guest"
+                host.zone_epoch = epoch
+                host.party.update(players={character: {"downed": False}}, pending_spawns={}, receipts={})
+                host.native_recipients = lambda: {character: {"connected": True, "pawn": pawn}}
+                host.last_game["native_guest_save_retention"] = True
+                host.pending_guest_saves = {character: (pawn,)}
+                bridge = LocalBridge(Mock())
+                bridge._submit.return_value = 23
+                bridge._wait.return_value = 1
+                bridge._copy.return_value = 1
+                entered = asyncio.Event()
+
+                async def command(action, *arguments, timeout):
+                    self.assertEqual((action, arguments), (critter.ACTION, ("42", pawn)))
+                    self.assertTrue(host.native_checkpoint_unsafe)
+                    entered.set()
+                    try:
+                        await bridge.command(b"stock critter pickup", timeout)
+                    except runtime.LocalCommandNotSubmitted:
+                        # Some handlers release their provisional guard on a preflight refusal.
+                        if interruption == "external_guard":
+                            host.native_checkpoint_unsafe = False
+                        raise
+                    return {**host.last_game, critter.PROOF: proof}
+
+                game = SimpleNamespace(command=command)
+                connection = Mock(return_value=True)
+                token = service.link.host_action_current.set(connection)
+                try:
+                    pending = asyncio.create_task(host.enqueue_native_request("guest", request))
+                    self.addAsyncCleanup(self.cancel_wait, pending)
+                finally:
+                    service.link.host_action_current.reset(token)
+                await host.native_request_ready.wait()
+
+                async with bridge._lock:
+                    dispatch = asyncio.create_task(host.service_guest_native_requests(game))
+                    self.addAsyncCleanup(self.cancel_wait, dispatch)
+                    await asyncio.wait_for(entered.wait(), .5)
+                    if interruption == "retired":
+                        connection.return_value = False
+                    elif interruption == "external_guard":
+                        host.native_checkpoint_unsafe = True
+                await dispatch
+                answer = await pending
+                if interruption == "external_guard":
+                    self.assertEqual(answer, {"ok": False, "error": "game_snapshot_unavailable"})
+                    self.assertTrue(host.native_checkpoint_unsafe)
+                    bridge._submit.assert_not_called()
+                    continue
+                if interruption == "retired":
+                    self.assertEqual(answer, {"ok": False, "error": "guest_not_active"})
+                    self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+                    bridge._submit.assert_not_called()
+                    retry = asyncio.create_task(host.enqueue_native_request("guest", request))
+                    self.addAsyncCleanup(self.cancel_wait, retry)
+                    await host.native_request_ready.wait()
+                    await host.service_guest_native_requests(game)
+                    answer = await retry
+                self.assertEqual(answer, {"ok": True, critter.PROOF: proof})
+                bridge._submit.assert_called_once()
+                self.assertEqual([receipt["id"] for receipt in host.party["receipts"][character]], [operation])
+                self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+
     async def test_report_separates_guest_pickup_reply_host_queue_and_settlement(self):
         loose = service.native_loose_pickup
         host = self.host_native_queue()
