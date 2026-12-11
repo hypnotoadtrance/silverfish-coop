@@ -341,6 +341,10 @@ class Host:
         holder = self.holders.get(character)
         if not pawn:
             raise party.RuleError("native_prop_carry_guest_unavailable")
+        if holder and holder["pawn"] != pawn:
+            self.holders.pop(character)
+            self.poses.pop(holder["lease"], None)
+            holder = None
         if edge == "grab":
             if len(payload) not in (6, 7, 8) or not _class(payload[2]) or holder and time.monotonic() < holder["deadline"]:
                 raise party.RuleError("native_prop_carry_guest_hands_busy")

@@ -96,6 +96,37 @@ class CarrierPoseTests(unittest.TestCase):
 
 
 class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rebound_pawn_can_grab_without_waiting_for_the_prior_lease(self):
+        epoch, session, scope, old_lease, lease, character = (digit * 32 for digit in "123456")
+        area = "/Game/Test"
+        kind = "/Game/Assets/Props/Prop_TypeWriter.Prop_TypeWriter_C"
+        actor = f"Prop_TypeWriter_C {area}.Test:PersistentLevel.Prop_TypeWriter_C_47"
+        pawn = "replacement guest pawn"
+        recipients = {character: {"pawn": pawn, "connected": True}}
+        service = SimpleNamespace(zone_epoch=epoch, resident_native_host=True, transitioning=False, stopping=False,
+                                  native_checkpoint_unsafe=False, last_game={"state": "hosting", "map": area,
+                                  "save_scope": scope}, control=Mock(generation=session),
+                                  party={"players": {character: {"downed": False}}}, native_recipients=lambda: recipients)
+        host = carry.Host(service)
+        host._reset()
+        host.holders[character] = {"lease": old_lease, "pawn": "previous guest pawn", "deadline": 3.4}
+        host.poses[old_lease] = "prior pawn pose"
+        proof = {"lease": lease, "sequence": 1, "edge": "grab", "actor": actor, "pawn": pawn, "runtime": 47}
+        bridge = SimpleNamespace(local_bridge=Mock(),
+                                 command=AsyncMock(return_value={"map": area, carry.REPLY_BYTES: 80, carry.PROOF: proof}))
+        target = f"{epoch}@{lease}@grab@1@0@0@{kind}@10@20@30@runtime:47"
+        with patch.object(carry.time, "monotonic", return_value=2.):
+            self.assertEqual(await host.operate(bridge, character, target), {carry.PROOF: proof})
+            self.assertEqual(host.holders[character]["pawn"], pawn)
+            self.assertNotIn(old_lease, host.poses)
+            with self.assertRaisesRegex(party.RuleError, "wrong_holder"):
+                host.apply_pose(bridge, character, epoch, old_lease, 2, (10, 20, 30, 0, 0, 0))
+            with self.assertRaisesRegex(party.RuleError, "guest_hands_busy"):
+                await host.operate(bridge, character, target)
+        bridge.command.assert_awaited_once_with(carry.ACTION, lease, pawn, "grab", "1", "0.0", "0.0", kind,
+                                                "10.0", "20.0", "30.0", "runtime:47", session, epoch, scope, character,
+                                                timeout=4, update_status=False)
+
     async def test_runtime_grip_uses_the_owner_reference_with_different_actor_names(self):
         epoch, session, scope = (digit * 32 for digit in "123")
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

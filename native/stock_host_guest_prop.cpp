@@ -799,10 +799,11 @@ namespace silverfish::native_stock_host_guest_prop
             {
                 grip.pending.reset();
                 grip.expires = now;
-                if (now >= grip.next_release && grip.release_attempts < 3)
+                if (now >= grip.next_release)
                 {
-                    ++grip.release_attempts;
-                    grip.next_release = now + 250ms;
+                    if (grip.release_attempts < 3) ++grip.release_attempts;
+                    // A streamed-out body may become available after the initial release attempts.
+                    grip.next_release = now + (grip.release_attempts < 3 ? 250ms : 1000ms);
                     if (disown_or_drop(grip, current_world)) entry.reset();
                 }
                 else if (free_grip(grip)) entry.reset();
