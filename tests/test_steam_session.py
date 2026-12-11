@@ -2105,6 +2105,42 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertFalse(guest.title_join.poll_invite())
 
+    async def test_orderly_steam_guest_exit_keeps_an_invite_to_a_different_lobby(self):
+        host_api, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="invite")
+        original_invite = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
+        guest_api.callbacks.append(original_invite)
+        await self.ready(guest.title_join.poll_invite)
+        original = await guest.title_join.take_invite()
+
+        replacement = LOBBY + 1
+        async with guest.playing(original.host, original.port, role="guest", guest_stop_reason=lambda: "guest_left"):
+            guest_api.callbacks.extend((
+                (_CALLBACK_INVITE, struct.pack("<QQ", replacement, HOST), 0),
+                original_invite,
+            ))
+            await self.ready(lambda: guest.transport.pending_invites.qsize() == 2)
+            self.assertFalse(guest.title_join.poll_invite())
+            self.assertEqual(guest.transport.lobby, LOBBY)
+
+        self.assertIsNone(guest.transport.lobby)
+        self.assertEqual(host.transport.lobby, LOBBY)
+        self.assertTrue(guest.title_join.poll_invite())
+        host.transport.leave()
+
+        def create_replacement(*, access):
+            self.platform.members.add(HOST)
+            host_api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, replacement), 25))
+            return 25
+
+        fingerprint = "f" * 64
+        with patch.object(host_api, "create_lobby", side_effect=create_replacement):
+            await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        route = await guest.title_join.take_invite()
+        self.assertEqual((route.lobby, route.fingerprint, route.peer_id), (replacement, fingerprint, HOST))
+        await guest.title_join.cancel_title_route(route)
+
     async def test_failed_invite_retry_keeps_same_lobby_campaign_until_rejoin(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
