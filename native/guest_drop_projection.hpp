@@ -49,6 +49,7 @@ namespace silverfish::native_guest_drop_projection
         std::string_view local_actor;
         unsigned stock_reference{};
         std::optional<int> stock_ammo;
+        std::uint64_t preview_press{};
     };
 
     struct ResidentProjection

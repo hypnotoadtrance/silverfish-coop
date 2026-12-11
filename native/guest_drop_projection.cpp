@@ -77,6 +77,7 @@ namespace
     constexpr auto pawn_script_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:ExecuteUbergraph_Player_FP");
     constexpr auto maximum_sequence = (std::int64_t{1} << 53) - 1;
     constexpr auto heartbeat = std::chrono::seconds(2);
+    constexpr auto pickup_preview_window = std::chrono::milliseconds(1500);
     constexpr auto hidden_retention = std::chrono::seconds(8);
     constexpr auto pose_blend = std::chrono::milliseconds(80);
     constexpr double range = 250.0;
@@ -332,7 +333,7 @@ namespace
             !boolean(actor, STR("bHidden"), false)) return;
         actor->SetActorHiddenInGame(true);
         lease.preview_press = press;
-        lease.preview_until = Clock::now() + std::chrono::milliseconds(1500);
+        lease.preview_until = Clock::now() + pickup_preview_window;
         if (!lease.resident || lease.host || lease.heard_press == press) return;
         auto* pawn = static_cast<U::AActor*>(lease.pawn.Get());
         auto* type = actor->GetClassPrivate();
@@ -1744,7 +1745,8 @@ namespace silverfish::native_guest_drop_projection
         baseline.host = seat.host;
         if (!same_scene(baseline)) return {bad_scope};
         baseline.epoch = epoch;
-        baseline.expiry = Clock::now() + heartbeat;
+        const auto now = Clock::now();
+        baseline.expiry = now + heartbeat;
         baseline.resident = std::make_shared<ResidentVisit>(ResidentVisit{seat.save, std::string{seat.session},
             std::string{seat.visit}, std::string{seat.map}, std::string{seat.scope}});
 
@@ -1833,6 +1835,9 @@ namespace silverfish::native_guest_drop_projection
             if (failure) result.error = failure;
             else
             {
+                if (!seat.host && item.preview_press && item.preview_press <= maximum_sequence &&
+                    slot->lease.preview_press == static_cast<std::int64_t>(item.preview_press))
+                    slot->lease.preview_until = now + pickup_preview_window;
                 result.actor = RC::to_utf8_string(slot->actor.object.Get()->GetFullName());
                 result.sequence = slot->lease.last_press;
             }

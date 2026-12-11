@@ -1260,7 +1260,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.control = MagicMock()
         client.guest_ui = native_guest_ui.GuestView()
         client.stock_interaction_scope = lambda: scope
-        client.world_loot = SimpleNamespace(present_claim=AsyncMock(), retire_claim=AsyncMock())
+        client.world_loot = SimpleNamespace(present_claim=AsyncMock(), retire_claim=AsyncMock(), pending_previews=set())
         return client, scope
 
     async def test_confirmed_stack_pickups_retry_after_predecessor_arrives(self):
@@ -1336,6 +1336,55 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(client.last_game, projected)
                 else:
                     client.world_loot.retire_claim.assert_not_awaited()
+
+    async def test_pending_projected_pickup_renews_only_its_exact_preview(self):
+        client, scope = self.confirmed_pickup_client()
+        client.world_loot = projection = native_world_loot.Projection()
+        metadata = client.resident_world_loot_metadata(scope)
+        game = client.last_game
+        game["pawns"]["local"]["location"] = [12, 30, 50]
+        session, visit, area, pawn = scope
+        roll = transfer.observed_roll(self.crate, area, client.invite["character_id"], "a" * 32, self.outcome)
+        item = native_world_loot.crate_identity(roll["id"], self.item["guid"])
+        # Establish the scoped projection without waiting on the stock lid.
+        projection.note_local_crate_open(session, metadata, roll)
+        entered, refused = asyncio.Event(), asyncio.Event()
+        commands = []
+
+        async def native(action, *args, **options):
+            commands.append((action, args))
+            if action == native_world_loot.FRAME:
+                return {native_world_loot.FRAME_REPLY: ("connected", area, pawn),
+                        native_world_loot.KEY: {}, native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+            return game
+
+        async def report(*_):
+            entered.set()
+            await refused.wait()
+            raise ValueError("interaction_refused")
+
+        client.bridge.command.side_effect = native
+        client.apply_stock_interaction = report
+        rolls = {self.crate: roll}
+        await projection.sync(client.bridge, game, rolls, session, visit, active=True, resident=metadata)
+        self.assertEqual(commands[-1][1][-1].split("|")[:3], [item, self.item["class_path"], "carry"])
+        epoch = projection.epoch
+        task = asyncio.create_task(client.finish_stock_interaction(
+            scope, "b" * 32, f"world-loot:{epoch}:{item}:23:heard"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            game["pawns"]["local"]["location"] = [6000, 30, 50]
+            with patch.object(native_world_loot.time, "monotonic", return_value=projection.next_sync + 1):
+                await projection.sync(client.bridge, game, rolls, session, visit, active=True, resident=metadata)
+            self.assertEqual(commands[-1][1][-1].split("|")[:3], [item, self.item["class_path"], "carry:23"])
+        finally:
+            refused.set()
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(commands[-1], (native_world_loot.CANCEL_PREVIEW, (epoch, item, area, metadata, "23")))
+        self.assertFalse(projection.pending_previews)
+        game["pawns"]["local"]["location"] = [12, 30, 50]
+        await projection.sync(client.bridge, game, rolls, session, visit, active=True, resident=metadata)
+        self.assertEqual(commands[-1][1][-1].split("|")[:3], [item, self.item["class_path"], "carry"])
 
     async def test_confirmed_pickup_missing_inventory_retires_without_rolling_back_preview(self):
         client, scope = self.confirmed_pickup_client()

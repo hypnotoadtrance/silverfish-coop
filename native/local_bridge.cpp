@@ -7014,13 +7014,21 @@ namespace
             : remote ? std::span<const std::string_view>{*remote} : std::span<const std::string_view>{};
         if (fields.empty()) return {};
         const auto row = fields.first(13);
-        if (row.empty() || (row[2] != "carry" && row[2] != "moving" && row[2] != "held")) return {};
+        constexpr std::string_view preview{"carry:"};
+        const auto mode = row[2];
+        if (mode != "carry" && mode != "moving" && mode != "held" && !mode.starts_with(preview)) return {};
         const auto count = title_number<int>(row.back());
         if (!count || *count < 0) return {};
         world_loot::ResidentItem item{row[0], row[1]};
         item.count = *count;
-        item.moving = row[2] != "carry";
-        item.held = row[2] == "held";
+        item.held = mode == "held";
+        item.moving = item.held || mode == "moving";
+        if (mode.starts_with(preview))
+        {
+            const auto press = title_number<std::uint64_t>(mode.substr(preview.size()));
+            if (!press || !*press || *press >= (std::uint64_t{1} << 53)) return {};
+            item.preview_press = *press;
+        }
         if (fields.size() > 13)
         {
             constexpr std::string_view prefix{"stock-reference="};

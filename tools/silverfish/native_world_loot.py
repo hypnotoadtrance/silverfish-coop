@@ -490,6 +490,7 @@ class Projection:
         self.epoch = None
         self.seat = None
         self.presses = {}
+        self.pending_previews = set()
         self.previous = None
         self.next_sync = 0.0
         self.last_error = None
@@ -662,6 +663,8 @@ class Projection:
                     rolls = {crate: roll for crate, roll in rolls.items() if crate in local_crates
                              or not readbacks.get(crate, {}).get("occurrence")}
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
+        pending_presses = {identity: press for seat, preview_epoch, identity, press in self.pending_previews
+                           if seat == resident and preview_epoch == epoch}
         if epoch != self.epoch:
             self._resident_readbacks = None
             self.retired.clear()
@@ -701,7 +704,8 @@ class Projection:
                             player_drops=player_drops, stock_enemy_drops=stock_enemy_drops,
                             mushroom_frame=mushroom_frame, enemy_motion=enemy_motion, carried=carried,
                             quest_package=quest_package if phase == "connected" else None,
-                            pinned=self.moving_ids(area, zone), owned=owned.keys() | bound.keys(), resident=resident is not None,
+                            pinned=self.moving_ids(area, zone) | pending_presses.keys(),
+                            owned=owned.keys() | bound.keys(), resident=resident is not None,
                             local_crates=local_crates) if active else {}
         for identity in self.retired:
             self.items.pop(identity, None)
@@ -716,7 +720,9 @@ class Projection:
                     item.claim_action == native_guest_drop_record.PICKUP_ACTION
                     and (resident_drop_motion or {}).get(item.claim_target) is True
                 )
-                mode = ("held" if held else "moving" if moving else "carry",)
+                press = pending_presses.get(identity)
+                stationary_mode = f"carry:{press}" if press else "carry"
+                mode = ("held" if held else "moving" if moving else stationary_mode,)
             elif identity in preview_ids:
                 mode = ("preview-fall",)
             elif item.claim_action is None:

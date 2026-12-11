@@ -341,6 +341,7 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
 async def _refused_preview(fixture, worker, actor, drop_id, visit):
     resolved = asyncio.Event()
     pressed = asyncio.Event()
+    pending = asyncio.Event()
     send = worker.gameplay_action
     command = worker.bridge.command
     expected_item = native_world_loot.player_drop_identity(drop_id)
@@ -348,6 +349,7 @@ async def _refused_preview(fixture, worker, actor, drop_id, visit):
 
     async def refuse(action, operation_id, target, **kwargs):
         if action == native_resident_inventory_drop.CLAIM and target == f"{visit}@{drop_id}":
+            pending.set()
             await pressed.wait()
             raise ValueError("interaction_refused")
         return await send(action, operation_id, target, **kwargs)
@@ -368,11 +370,15 @@ async def _refused_preview(fixture, worker, actor, drop_id, visit):
               patch.object(worker.bridge, "command", check_sequence)):
             assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
             # The test mailbox holds one result. Read the input result before the reconciliation probes.
+            await asyncio.wait_for(pending.wait(), 1.2)
+            await asyncio.sleep(1.7)
+            assert await _world(fixture, actor) is None, "The local pickup preview expired while the claim was pending"
+            rejected = clock()
             pressed.set()
             await asyncio.wait_for(resolved.wait(), 1.2)
             assert await _world(fixture, actor) is not None
             elapsed_ms = (clock() - started) * 1000
-            assert elapsed_ms < 1450, "The preview expired instead of being restored by the refusal"
+            assert clock() - rejected < 1.2, "The exact refusal did not restore the pickup promptly"
     finally:
         pressed.set()
     return round(elapsed_ms, 1)

@@ -10584,6 +10584,9 @@ class Client:
         loot = native_world_loot.target_parts(target)
         resident_loot = loot and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         pickup_metadata = self.resident_world_loot_metadata(scope) if resident_loot else None
+        preview = (pickup_metadata, *loot) if pickup_metadata and len(loot) == 3 else None
+        if preview is not None:
+            self.world_loot.pending_previews.add(preview)
         try:
             if power_report is not None:
                 result = await self.apply_stock_power_report(scope, operation, *power_report, resident=True)
@@ -10609,6 +10612,9 @@ class Client:
         else:
             self.control.event("local_interaction", operation_id=operation,
                                elapsed_ms=round((time.monotonic() - started) * 1000, 1), **result)
+        finally:
+            if preview is not None:
+                self.world_loot.pending_previews.discard(preview)
 
     async def reconcile_refused_resident_pickup(self, scope, loot, metadata, reason):
         if reason in (native_loot.CLAIM_ORIGIN_PENDING, resident_drops.PENDING, native_resident_placed_pickup.PENDING):
