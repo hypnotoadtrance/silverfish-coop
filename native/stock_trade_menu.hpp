@@ -51,7 +51,7 @@ namespace silverfish::stock_trade_menu
 
     struct SeatWindow
     {
-        U::FWeakObjectPtr guest, stock;
+        U::FWeakObjectPtr guest, connection, save, stock;
         Kind kind{};
         std::uint64_t sequence{};
         Clock::time_point expires{};
@@ -65,6 +65,24 @@ namespace silverfish::stock_trade_menu
 
     inline thread_local ListenWorld listening;
 
+    inline U::UObject* attached_connection(U::UObject* guest, U::UObject* driver)
+    {
+        if (!guest || !driver) return nullptr;
+        auto* controller = reflect::object_field(guest, STR("Controller"));
+        auto* connection = reflect::object_field(controller, STR("Player"));
+        return connection && reflect::object_field(controller, STR("Pawn")) == guest &&
+            reflect::object_field(connection, STR("Driver")) == driver &&
+            reflect::object_field(connection, STR("PlayerController")) == controller ? connection : nullptr;
+    }
+
+    inline bool same_seat(const SeatWindow& window, U::UObject* guest, U::UObject* driver)
+    {
+        auto* connection = window.connection.Get();
+        auto* save = window.save.Get();
+        return connection && save && connection == attached_connection(guest, driver) &&
+            save == reflect::object_field(guest, STR("Save"));
+    }
+
     inline void refresh(const session_observation::Snapshot& host)
     {
         auto* save = host.pawns.empty() ? nullptr : host.pawns.front().save;
@@ -73,7 +91,7 @@ namespace silverfish::stock_trade_menu
             listening = {host.world, host.driver, host.controller, save, {}};
         std::erase_if(listening.windows, [&](const auto& entry) {
             auto* guest = entry.guest.Get();
-            if (!guest || host.pawns.empty()) return true;
+            if (host.pawns.empty() || !same_seat(entry, guest, host.driver)) return true;
             return std::none_of(host.pawns.begin() + 1, host.pawns.end(),
                 [guest](const auto& seat) { return seat.actor == guest; });
         });
@@ -93,12 +111,9 @@ namespace silverfish::stock_trade_menu
         return std::ranges::any_of(listening.windows, [stock, guest, now](const auto& window) {
             auto* owner = window.guest.Get();
             if (!owner || owner == guest || window.stock.Get() != stock || now >= window.expires) return false;
-            auto* controller = reflect::object_field(owner, STR("Controller"));
-            auto* connection = reflect::object_field(controller, STR("Player"));
             auto* driver = listening.driver.Get();
-            if (!driver || !connection || reflect::object_field(controller, STR("Pawn")) != owner ||
-                reflect::object_field(connection, STR("Driver")) != driver ||
-                reflect::object_field(connection, STR("PlayerController")) != controller) return false;
+            if (!same_seat(window, owner, driver)) return false;
+            auto* connection = window.connection.Get();
 
             // The pawn and its controller can outlive removal from the driver.
             // A host opening the menu may arrive before the next guest refresh.
@@ -129,6 +144,8 @@ namespace silverfish::stock_trade_menu
         refresh(host);
         if (occupied_by_other(host, guest, stock, kind)) return false;
         if (!sequence) return true;
+        if (!attached_connection(guest, host.driver) || !reflect::live(reflect::object_field(guest, STR("Save"))))
+            return false;
         auto* slot = seat_window(guest, kind);
         if (slot && slot->sequence == sequence && slot->stock.Get() == stock)
         {
@@ -144,10 +161,13 @@ namespace silverfish::stock_trade_menu
     inline void reserve(U::UObject* guest, U::UObject* stock, Kind kind, std::uint64_t sequence)
     {
         if (!sequence) return;
-        if (auto* slot = seat_window(guest, kind))
-            *slot = {guest, stock, kind, sequence, Clock::now() + lifetime};
-        else
-            listening.windows.push_back({guest, stock, kind, sequence, Clock::now() + lifetime});
+        auto* connection = attached_connection(guest, listening.driver.Get());
+        auto* save = reflect::object_field(guest, STR("Save"));
+        if (!connection || !reflect::live(save)) return;
+        const SeatWindow window{guest, connection, save, stock, kind, sequence, Clock::now() + lifetime};
+        if (auto* slot = seat_window(guest, kind)) *slot = window;
+        else if (listening.windows.size() < 2 * session_observation::host_roster_limit)
+            listening.windows.push_back(window);
     }
 
     inline void release_seat(const session_observation::Snapshot& host, U::UObject* guest)
@@ -179,10 +199,13 @@ namespace silverfish::stock_trade_menu
         {
             // A close can arrive before its catalogue request. Remember the
             // closed screen so that late request cannot reopen its reservation.
-            if (slot)
-                *slot = {guest, nullptr, kind, sequence, {}};
+            auto* connection = attached_connection(guest, host.driver);
+            auto* save = reflect::object_field(guest, STR("Save"));
+            if (!connection || !reflect::live(save)) return false;
+            const SeatWindow closed{guest, connection, save, nullptr, kind, sequence, {}};
+            if (slot) *slot = closed;
             else if (listening.windows.size() < 2 * session_observation::host_roster_limit)
-                listening.windows.push_back({guest, nullptr, kind, sequence, {}});
+                listening.windows.push_back(closed);
         }
         return closing;
     }
