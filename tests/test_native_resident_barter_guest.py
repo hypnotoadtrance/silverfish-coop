@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_npc_barter as stock, native_resident_barter as host
 from tools.silverfish import native_resident_barter_guest as guest
-from tools.silverfish import runtime
+from tools.silverfish import party, runtime
 
 from test_native_resident_barter import (
     BRIDGE_ID, CATALOG_TARGET, CHARACTER, GIVE, OBSERVATORY, OWNER, PAWN, RECEIVE, SESSION, STOCK, VISIT,
@@ -146,8 +146,10 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.client.gameplay_seen = time.monotonic()
         await self.view.sync(self.client, True)
         await asyncio.wait_for(task, 1)
-        self.assertEqual(self.client.gameplay_action.await_args_list,
-                         [self.client.gameplay_action.await_args] * 2)
+        first, second = self.client.gameplay_action.await_args_list
+        self.assertNotEqual(first.args[1], second.args[1])
+        self.assertEqual(first.args[2:], second.args[2:])
+        self.assertEqual(first.kwargs, second.kwargs)
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
 
     async def test_catalogue_retries_the_same_window_after_a_proof_timeout(self):
@@ -165,8 +167,69 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.view.task, 1)
         requests = self.client.gameplay_action.await_args_list
         self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[0], requests[1])
+        first, second = requests
+        self.assertNotEqual(first.args[1], second.args[1])
+        self.assertEqual(first.args[2:], second.args[2:])
+        self.assertEqual(first.kwargs, second.kwargs)
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
+
+    async def test_disconnected_opening_cannot_paint_a_catalogue_after_the_trader_handoff(self):
+        for lost_reply in (True, False):
+            with self.subTest(lost_reply=lost_reply):
+                view = guest.GuestBarter()
+                self.addAsyncCleanup(view.close)
+                observer = host.HostBarter()
+                read, observed_disconnect = asyncio.Event(), asyncio.Event()
+                other_player_trading = False
+                connected = True
+                authority = SimpleNamespace(
+                    native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": PAWN}},
+                    authenticated_guest=lambda _: ("guest", CHARACTER),
+                    last_game={"map": OBSERVATORY, "state": "hosting"}, last_seen=time.monotonic(),
+                    control=Mock(generation=SESSION), zone_epoch=VISIT, party=party.new_party(),
+                    resident_native_host=True, transitioning=False, stopping=False, native_checkpoint_unsafe=False,
+                )
+                authority.party["players"][CHARACTER] = {"downed": False}
+
+                async def stock_catalogue(*_args, **_options):
+                    if other_player_trading:
+                        return {**self.catalog, "status": "error", "reason": stock.HOST_TRADING}
+                    return self.catalog
+
+                bridge = SimpleNamespace(local_bridge=True, command=AsyncMock(side_effect=stock_catalogue))
+
+                async def request(action, operation, target, *, screen=None):
+                    result = await observer.perform(authority, bridge, "guest", CHARACTER, action, target,
+                                                    operation, screen=screen)
+                    if not read.is_set():
+                        read.set()
+                        if lost_reply:
+                            raise TimeoutError("The first catalogue reply was lost")
+                    return result
+
+                def visit():
+                    if not connected:
+                        observed_disconnect.set()
+                        return None
+                    return SESSION, VISIT, OBSERVATORY, PAWN
+
+                self.client.stock_interaction_scope = visit
+                self.client.gameplay_action = AsyncMock(side_effect=request)
+                self.client.gameplay["shared_wallet"] = 99
+                self.client.gameplay_seen = time.monotonic()
+                self.client.bridge.command.reset_mock()
+                await view.sync(self.client, True)
+                await asyncio.wait_for(read.wait(), 1)
+                connected = False
+                other_player_trading = True
+                await asyncio.wait_for(observed_disconnect.wait(), 1)
+                connected = True
+                self.client.gameplay["shared_wallet"] = 100
+                self.client.gameplay_seen = time.monotonic()
+                await asyncio.wait_for(view.task, 2)
+                self.assertEqual(bridge.command.await_count, 3)
+                self.client.bridge.command.assert_awaited_once()
+                self.assertEqual(self.client.bridge.command.await_args.args[0], guest.BUSY)
 
     async def test_busy_catalog_closes_only_the_current_stock_screen(self):
         self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)

@@ -321,9 +321,9 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
     async def test_delayed_close_retires_when_the_guest_binding_changes(self):
         visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
         save = "c" * 32
-        for next_visit, next_save in ((visit, "d" * 32), ((*visit[:3], "new pawn"), save),
-                                      ((visit[0], "e" * 32, *visit[2:]), save)):
-            with self.subTest(visit=next_visit, save=next_save):
+        for next_visit, next_save, generation in ((visit, "d" * 32, 1), ((*visit[:3], "new pawn"), save, 1),
+                                                   ((visit[0], "e" * 32, *visit[2:]), save, 1), (visit, save, 2)):
+            with self.subTest(visit=next_visit, save=next_save, generation=generation):
                 view = native_trade_screen.GuestPresence()
                 self.addAsyncCleanup(view.close)
                 closing, cancelled = asyncio.Event(), asyncio.Event()
@@ -342,7 +342,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 send = AsyncMock(side_effect=action)
                 client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
                     "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
-                }}, gameplay_action=send, stock_interaction_scope=Mock(return_value=visit))
+                }}, gameplay_action=send, stock_interaction_scope=Mock(return_value=visit), stock_join_generation=1)
                 clock = Mock(return_value=100.0)
                 with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
                     view.poll(client, visit, ())
@@ -356,6 +356,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                         "state": "ready", "stock": True, "sequence": 5, "map": next_visit[2], "pawn": next_visit[3],
                     }}
                     client.stock_interaction_scope.return_value = next_visit
+                    client.stock_join_generation = generation
                     view.poll(client, next_visit, ())
                     clock.return_value += native_trade_screen._RENEW_SECONDS
                     view.poll(client, next_visit, ())
@@ -364,17 +365,17 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([call.args[2] for call in send.await_args_list],
                                      [old.target("close"), new.target("touch")])
 
-    async def test_queued_trade_close_checks_binding_at_send_time(self):
+    async def test_queued_trade_close_checks_the_stock_connection_at_send_time(self):
         visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
         view = native_trade_screen.GuestPresence()
         self.addAsyncCleanup(view.close)
         client = SimpleNamespace(last_game={"native_shop_view": {
             "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
-        }}, gameplay_action=AsyncMock(), stock_interaction_scope=Mock(return_value=visit))
+        }}, gameplay_action=AsyncMock(), stock_interaction_scope=Mock(return_value=visit), stock_join_generation=1)
         view.poll(client, visit, ())
         client.last_game.clear()
         view.poll(client, visit, ())
-        client.stock_interaction_scope.return_value = (*visit[:3], "replacement pawn")
+        client.stock_join_generation = 2
         await view.tasks["shop"]
         client.gameplay_action.assert_not_awaited()
 

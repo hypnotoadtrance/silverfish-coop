@@ -342,22 +342,23 @@ class GuestBarter:
 
     async def _open(self, client, menu):
         screen = menu.screen
-        operation = uuid.uuid4().hex
         catalog = None
         busy_rechecked = False
         while _opening(client, menu):
             if not _same_visit(client, menu):
+                # A local catalogue can outlive the reservation during a link outage.
+                catalog = None
+                busy_rechecked = False
                 await asyncio.sleep(.15)
                 continue
             if catalog is None:
                 try:
-                    report = await _proof(client, host.CATALOG, menu, operation, screen.target)
+                    # Keep an operation's pages together, but recheck the live reservation on each new read.
+                    report = await _proof(client, host.CATALOG, menu, uuid.uuid4().hex, screen.target)
                 except (OSError, RuntimeError, ValueError) as error:
-                    # The catalog is read-only. Retry the same request if its response was lost.
                     if str(error) == stock.HOST_TRADING:
                         if not busy_rechecked:
                             busy_rechecked = True
-                            operation = uuid.uuid4().hex
                             await asyncio.sleep(native_trade_screen.HANDOFF_RECHECK_SECONDS)
                             continue
                         await self._close_busy_menu(client, menu)
@@ -367,8 +368,10 @@ class GuestBarter:
                     await asyncio.sleep(.3)
                     continue
                 catalog = report, _catalog_body(report), time.monotonic()
+                busy_rechecked = False
             report, body, fetched = catalog
             if not _still_current(client, menu, "opening"):
+                catalog = None
                 continue
             now = time.monotonic()
             wallet = client.gameplay.get("shared_wallet")
@@ -387,7 +390,6 @@ class GuestBarter:
             elif fresh and now - fetched >= .75:
                 # Another trade may have changed the shared wallet while this catalog was in flight.
                 catalog = None
-                operation = uuid.uuid4().hex
             await asyncio.sleep(.15)
 
     async def _close_busy_menu(self, client, menu):

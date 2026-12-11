@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from . import party
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from .resident_projection_retry import projection_binding
 
 
 PRESENCE = "native-trade-screen-presence"
@@ -108,8 +109,8 @@ class GuestPresence:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.__init__()
 
-    async def _send(self, client, window, edge, operation):
-        if (client.stock_interaction_scope(), client.last_game.get("save_scope")) != (window.visit, window.save):
+    async def _send(self, client, window, edge, operation, binding):
+        if projection_binding(client, window.visit) != binding:
             return False
         try:
             await client.gameplay_action(PRESENCE, operation, window.target(edge))
@@ -117,9 +118,9 @@ class GuestPresence:
             return False
         return True
 
-    async def _send_close(self, client, pending):
+    async def _send_close(self, client, pending, binding):
         window = pending.window
-        closed = await self._send(client, window, "close", pending.operation)
+        closed = await self._send(client, window, "close", pending.operation, binding)
         if self.pending_close.get(window) is pending:
             if closed:
                 del self.pending_close[window]
@@ -136,15 +137,16 @@ class GuestPresence:
             if task.done():
                 del self.tasks[kind]
                 task.result()
-        if visit is None:
+        binding = projection_binding(client, visit)
+        if binding is None:
             return
         now = time.monotonic()
-        save = client.last_game.get("save_scope")
+        save = binding[1]
         observed = self._window(client.last_game, visit)
-        if self.scope != (visit, save):
+        if self.scope != binding:
             # A temporary unavailable scope is handled above. Once a new
             # binding is confirmed, its requests can use the lane immediately.
-            self.scope = visit, save
+            self.scope = binding
             self.window = None
             self.pending_close.clear()
             for task in self.tasks.values():
@@ -182,12 +184,13 @@ class GuestPresence:
         for pending in self.pending_close.values():
             kind = pending.window.kind
             if kind not in self.tasks and not waiting(pending.window) and now >= pending.retry_at:
-                self.tasks[kind] = asyncio.create_task(self._send_close(client, pending))
+                self.tasks[kind] = asyncio.create_task(self._send_close(client, pending, binding))
         if self.window is not None and self.window.kind not in self.tasks and now >= self.next_touch:
-            self.tasks[self.window.kind] = asyncio.create_task(self._send(client, self.window, "touch", uuid.uuid4().hex))
+            self.tasks[self.window.kind] = asyncio.create_task(
+                self._send(client, self.window, "touch", uuid.uuid4().hex, binding))
             self.next_touch = now + _RENEW_SECONDS
         for pending in self.pending_close.values():
             kind = pending.window.kind
             if kind not in self.tasks and pending.window in settling and now >= pending.next_touch:
-                self.tasks[kind] = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex))
+                self.tasks[kind] = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex, binding))
                 pending.next_touch = now + _RENEW_SECONDS
