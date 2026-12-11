@@ -7439,7 +7439,9 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
             request["appearance"] = appearance
         if profile is not None:
             request["profile"] = profile
-        return await client.request(request)
+        # Creation can wait for a normal campaign checkpoint before it writes.
+        # Give the catalogue link time for the host's result to make the trip back.
+        return await client.request(request, timeout=link.CHARACTER_CREATION_TIMEOUT + 2.0)
     finally:
         await client.close()
 

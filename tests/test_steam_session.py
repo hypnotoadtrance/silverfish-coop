@@ -1327,6 +1327,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         arrivals = set()
         lost_reply = []
         replayed = []
+        creation_calls = []
+        checkpoint_revision = []
 
         def admit(request):
             if request.get("catalog") and request["guest_id"] in created:
@@ -1335,8 +1337,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def handle(guest_id, request):
             if request["action"] == "create-character":
+                creation_calls.append(request["name"])
                 arrivals.add(guest_id)
-                if len(arrivals) == 2:
+                if len(arrivals) == 2 and not all_creating.is_set():
+                    store._checkpoint_idle.clear()
                     all_creating.set()
                 await asyncio.wait_for(all_creating.wait(), 5)
                 before = store.status()["revision"]
@@ -1345,7 +1349,6 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 if reply["ok"] and request["name"] == "Émile":
                     operation = guest_id, request["operation_id"], reply["character"]["character_id"]
                     if not lost_reply:
-                        self.assertEqual(after, before + 1)
                         lost_reply.append(operation)
                         raise TimeoutError("The first creation reply was interrupted after saving the character.")
                     self.assertEqual(after, before)
@@ -1391,15 +1394,33 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async with host.playing(role="host"):
             await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
-            with patch.object(service, "staged_build", return_value=BUILD):
-                first, second = await asyncio.gather(
-                    join_and_create(GUEST, "Mara"), join_and_create(GUEST + 1, "Émile"),
-                )
+            # Hold the checkpoint gate after both capture requests reach the host.
+            # A save lasting longer than one ordinary request should keep both
+            # original catalogues open until the host can write their characters.
+            async def release_checkpoint():
+                try:
+                    await asyncio.wait_for(all_creating.wait(), 5)
+                    await asyncio.sleep(.6)
+                    state = store.status()
+                    self.assertFalse(state["characters"])
+                    checkpoint_revision.append(state["revision"])
+                finally:
+                    store._checkpoint_idle.set()
+
+            with (patch.object(service, "staged_build", return_value=BUILD),
+                  patch.object(link, "_ACTION_TIMEOUT", .4)):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(release_checkpoint())
+                    first = tasks.create_task(join_and_create(GUEST, "Mara"))
+                    second = tasks.create_task(join_and_create(GUEST + 1, "Émile"))
+                first, second = first.result(), second.result()
         self.assertNotEqual(first[1], second[1])
+        self.assertCountEqual(creation_calls, ["Mara", "Émile", "Émile"])
         self.assertEqual(lost_reply, [(second[0], attempt, second[1])])
         self.assertEqual(replayed, lost_reply)
         self.assertEqual(created, {first[0], second[0]})
         persisted = CampaignStore.read_existing(campaign)
+        self.assertEqual(persisted["revision"], checkpoint_revision[0] + 2)
         self.assertEqual(set(persisted["characters"]), {first[1], second[1]})
         for account, name, (guest_id, character) in ((GUEST, "Mara", first), (GUEST + 1, "Émile", second)):
             self.assertEqual(persisted["guests"][guest_id]["steam_account"], str(account))

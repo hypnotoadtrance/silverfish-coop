@@ -109,6 +109,7 @@ _SNAPSHOT_DICTIONARY = (
 )
 _MAX_ACTIONS = 8
 _ACTION_TIMEOUT = 8.0
+CHARACTER_CREATION_TIMEOUT = 18.0
 _CHECKPOINT_ACTION_TIMEOUTS = {
     "native-npc-barter-exchange": 22.0,
     GUEST_LEAVE: 40.0,
@@ -2089,7 +2090,9 @@ class HostLink:
         notice = protocol._latest_gameplay_notice if action.snapshot else None
         token = host_action_current.set(current)
         try:
-            async with asyncio.timeout(checkpoint_action_timeout(payload) or _ACTION_TIMEOUT):
+            timeout = (CHARACTER_CREATION_TIMEOUT if not protocol.game_access and payload.get("action") == "create-character"
+                       else checkpoint_action_timeout(payload) or _ACTION_TIMEOUT)
+            async with asyncio.timeout(timeout):
                 result = self._request_callback(guest_id, payload)
                 if inspect.isawaitable(result):
                     result = await result
