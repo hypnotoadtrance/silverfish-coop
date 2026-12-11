@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -519,22 +520,36 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.command.assert_not_awaited()
 
     def test_native_power_press_waits_for_a_playable_scope_and_discards_an_earlier_save(self):
-        session, visit, save, old_save = (key * 32 for key in "1234")
+        session, visit, save, old_save, stale_visit = (key * 32 for key in "12345")
         scope = session, visit, OBSERVATORY, "pawn"
+        earlier_scope = session, visit, OBSERVATORY, "earlier pawn"
         actor = f"Prop_Radio01_C {OBSERVATORY}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
         target = f"stock-switch-state:2:1:{actor}"
-        memory = Mock(return_value=[
+        memory = Mock(side_effect=[[
             ((session, visit, old_save, *scope[2:]), 1, f"stock-switch-state:1:0:{actor}"),
             ((session, visit, save, *scope[2:]), 2, target),
-        ])
+            ((session, stale_visit, save, *scope[2:]), 3, f"stock-switch-state:3:0:{actor}"),
+        ], [], [], []])
         client = service.Client.__new__(service.Client)
-        client.last_game = {"save_scope": save}
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.last_game = {"save_scope": old_save}
         client.bridge = SimpleNamespace(resident_power_presses=memory, input_namespace=service.uuid.UUID(int=1))
+        deferred = deque()
+        operation = service.uuid.uuid5(client.bridge.input_namespace, f"{session}:{visit}:{save}:power:2").hex
 
-        self.assertEqual(list(client.resident_power_inputs(None)), [])
-        memory.assert_not_called()
-        self.assertEqual([value for _, value in client.resident_power_inputs(scope)], [target])
-        memory.assert_called_once_with()
+        with patch.object(service.time, "monotonic", return_value=10.) as clock:
+            self.assertEqual(list(client.resident_power_inputs(earlier_scope, deferred)), [])
+            self.assertEqual(len(deferred), 2)
+            clock.return_value = 10.2
+            self.assertEqual(list(client.resident_power_inputs(None, deferred)), [])
+            clock.return_value = 10.4
+            client.last_game = {"save_scope": save}
+            self.assertEqual(list(client.resident_power_inputs(scope, deferred)), [(operation, target)])
+            self.assertEqual(len(deferred), 1)
+            clock.return_value = 12.
+            client.last_game = {"save_scope": old_save}
+            self.assertEqual(list(client.resident_power_inputs(scope, deferred)), [])
+            self.assertFalse(deferred)
 
     async def test_resident_power_frames_confirm_the_exact_device_and_visit(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

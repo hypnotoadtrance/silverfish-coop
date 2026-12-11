@@ -9986,15 +9986,11 @@ class Client:
             operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
             yield operation, target, sequence
 
-    def resident_power_inputs(self, visit):
-        if visit is None:
-            return
-        save_scope = self.last_game.get("save_scope")
-        for scoped, sequence, target in self.bridge.resident_power_presses():
-            session, epoch, save, area, pawn = scoped
-            if visit == (session, epoch, area, pawn) and save == save_scope:
-                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{save}:power:{sequence}")
-                yield operation.hex, target
+    def resident_power_inputs(self, visit, deferred):
+        presses = [(*scoped, sequence, target) for scoped, sequence, target in self.bridge.resident_power_presses()]
+        for session, epoch, save, _, _, sequence, target in self.match_resident_stock_presses(visit, deferred, presses):
+            operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{save}:power:{sequence}")
+            yield operation.hex, target
 
     def resident_world_loot_metadata(self, visit):
         scope = self.last_game.get("save_scope")
@@ -10196,7 +10192,7 @@ class Client:
         ladder_worker = None
         ladder_visit = None
         pickups = {}
-        deferred_doors, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque()
+        deferred_doors, deferred_power, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque(), deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
@@ -10263,7 +10259,7 @@ class Client:
                     for operation, target, sequence in self.resident_stock_door_inputs(scope, deferred_doors):
                         inputs.append((operation, target))
                         door_sequences[operation] = sequence
-                    inputs.extend(self.resident_power_inputs(scope))
+                    inputs.extend(self.resident_power_inputs(scope, deferred_power))
                     inputs.extend(native_ladder.resident_inputs(self, scope))
                     inputs.extend(world_loot)
                     for identity, sequence, station in self.bridge.resident_broker_presses():
