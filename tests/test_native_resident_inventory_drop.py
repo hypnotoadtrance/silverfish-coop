@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_guest_drop_record as records, native_inventory_grant, party
+from tools.silverfish import native_guest_drop_record as records, native_inventory_grant, party, service
 from tools.silverfish import native_resident_inventory_drop as drops, native_world_loot
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
@@ -300,6 +300,30 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[1])
         self.assertFalse(self.host.stopping)
         self.assertEqual(list(self.scope.view(self.host, "host")), [OPERATION])
+
+    async def test_buried_claim_receipt_retires_loot_after_the_guest_pawn_leaves(self):
+        await self.scope.perform(self.host, self.bridge, "host", drops.BURIED_REPORT, self.report, OPERATION)
+        self.host.last_game["pawns"]["guest"] = {"name": GUEST, "location": [100, 20, 50], "health": 100}
+        self.host.pending_guest_saves = {}
+        self.host.queue_guest_save = lambda *args, **kwargs: service.Host.queue_guest_save(self.host, *args, **kwargs)
+        target = f"{EPOCH}@{OPERATION}"
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("lost committed claim reply"), {
+            "map": OBSERVATORY, "status": "claimed", native_inventory_grant.PICKUP: {"guid": GUID, "text": TYPED},
+        }]
+        with self.assertRaisesRegex(party.RuleError, drops.PENDING):
+            await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM)
+        self.host.native_recipients = dict
+        self.host.last_game = {**self.host.last_game, "pawns": {"local": {"name": HOST}}}
+        await self.scope.reconcile(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_args_list[-2], self.bridge.command.await_args_list[-1])
+        self.assertEqual(self.scope.view(self.host, "host"), {})
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
+        self.assertEqual(self.host.pending_guest_saves[CHARACTER],
+                         (GUEST, {"map": OBSERVATORY, "location": [100, 20, 50], "health": 100}))
+        self.assertFalse(self.scope.pending)
+        self.assertFalse(self.host.stopping)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_unavailable"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, SECOND_CLAIM)
 
     async def test_reconciliation_does_not_resubmit_a_live_stock_claim(self):
         await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, self.report, OPERATION)

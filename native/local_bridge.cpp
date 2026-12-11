@@ -5825,7 +5825,7 @@ namespace
     struct ResidentDropClaim
     {
         RC::Unreal::FWeakObjectPtr world, stock;
-        std::string scope, slot, drop, operation, character, guid;
+        std::string scope, slot, drop, operation, character, guid, pawn;
         escrow::ClaimResult result;
         std::string pickup_flag;
     };
@@ -6800,10 +6800,11 @@ namespace
             if (cached.world.Get() != roster.world || cached.stock.Get() != stock || cached.scope != scope ||
                 cached.slot != slot) continue;
             if (cached.drop != drop || cached.operation != operation || cached.character != character ||
-                cached.guid != guid || cached.pickup_flag != pickup_flag)
+                cached.guid != guid || cached.pickup_flag != pickup_flag || cached.pawn != fields[4])
                 return {false, "native_drop_already_claimed"};
             return cached.result;
         }
+        if (!pawn || !owner) return {false, "native_drop_owner_unavailable"};
 
         namespace motion = silverfish::native_stock_prop_motion;
         const auto bound = std::ranges::find(resident_drop_bodies, slot, &ResidentDropBodyBinding::slot);
@@ -6841,7 +6842,8 @@ namespace
         if (resident_drop_claims.size() >= 128) resident_drop_claims.pop_front();
         auto& attempt = resident_drop_claims.emplace_back(ResidentDropClaim{roster.world, stock, std::string{scope},
             std::string{slot}, std::string{drop}, std::string{operation}, std::string{character},
-            std::string{guid}, {false, "mutation_unverified_native_drop_claim"}, std::string{pickup_flag}});
+            std::string{guid}, std::string{fields[4]}, {false, "mutation_unverified_native_drop_claim"},
+            std::string{pickup_flag}});
         attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid, pickup_flag);
         auto result = attempt.result;
         if (result.accepted)
@@ -6963,24 +6965,21 @@ namespace
                     if (!retained.accepted) owner = nullptr;
                 }
             }
-            if (owner && pawn)
+            if (claim)
             {
-                if (adopt)
-                {
-                    const auto error = adopt_resident_drop(roster, local.save, pawn, owner, scope, fields);
-                    result = {error.empty(), error.empty() ? "adopted" : error};
-                }
-                else if (bind)
-                {
-                    reference = bind_resident_drop_body(roster, local.save, scope, fields);
-                    result = {reference != 0, reference ? "bound" : "native_drop_body_unavailable"};
-                }
-                else
-                {
-                    result = claim_resident_drop(roster, local.save, pawn, owner, scope, fields);
-                    if (result.accepted && owner == local.save)
-                        silverfish::native_inventory_view::refresh_ordinary_pickup(*game->connection, owner);
-                }
+                result = claim_resident_drop(roster, local.save, pawn, owner, scope, fields);
+                if (result.accepted && owner && owner == local.save)
+                    silverfish::native_inventory_view::refresh_ordinary_pickup(*game->connection, owner);
+            }
+            else if (owner && pawn && adopt)
+            {
+                const auto error = adopt_resident_drop(roster, local.save, pawn, owner, scope, fields);
+                result = {error.empty(), error.empty() ? "adopted" : error};
+            }
+            else if (owner && pawn && bind)
+            {
+                reference = bind_resident_drop_body(roster, local.save, scope, fields);
+                result = {reference != 0, reference ? "bound" : "native_drop_body_unavailable"};
             }
         }
 

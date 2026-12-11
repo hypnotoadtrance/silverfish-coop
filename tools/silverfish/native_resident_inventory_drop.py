@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from hashlib import sha256
 import base64
@@ -317,6 +317,7 @@ class Action:
     epoch: str
     area: str
     pawn: str
+    game: dict = field(compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -528,7 +529,7 @@ class HostDrops:
                 or not pawn or not host.resident_native_host or host.stopping or host.transitioning
                 or host.last_game.get("state") != "hosting" or host.party["wipe"]):
             raise party.RuleError("native_drop_scope_unavailable")
-        action = Action(kind, operation, character, target, epoch, area, pawn)
+        action = Action(kind, operation, character, target, epoch, area, pawn, host.last_game)
         if operation in self.pending and self.pending[operation] != action:
             raise party.RuleError("operation_id_conflict")
         return await self._apply(host, bridge, action)
@@ -539,7 +540,8 @@ class HostDrops:
         kind, operation, character, target, epoch, area, pawn = (
             action.kind, action.operation, action.character, action.target, action.epoch, action.area, action.pawn,
         )
-        if (epoch, area) != (host.zone_epoch, host.last_game.get("map")):
+        scope = action.game.get("save_scope")
+        if (epoch, area, scope) != (host.zone_epoch, host.last_game.get("map"), host.last_game.get("save_scope")):
             raise party.RuleError("native_drop_scope_changed")
         action_key = [kind, sha256(target.encode("utf-8")).hexdigest(), None]
         replay_key = epoch, character, operation
@@ -644,7 +646,8 @@ class HostDrops:
             raise party.RuleError(PENDING) from error
         finally:
             self.applying = False
-        if proof.get("map") != area or (host.zone_epoch, host.last_game.get("map")) != (epoch, area):
+        if (proof.get("map") != area or (host.zone_epoch, host.last_game.get("map"), host.last_game.get("save_scope"))
+                != (epoch, area, scope)):
             raise party.RuleError(PENDING)
 
         candidate = native_loot.copy_pending_loot(host.party, record.STATE, character=character)
@@ -700,6 +703,14 @@ class HostDrops:
         receipts = candidate["receipts"][character]
         receipts.append({"id": operation, "request": action_key, "result": result})
         del receipts[:-party.RECENT_ACTIONS]
+        if character != "host":
+            current_pawn = native_loot._scope(host, character)
+            if current_pawn:
+                host.queue_guest_save(character, current_pawn)
+            elif character not in host.pending_guest_saves:
+                # The game retained the detached inventory before the operation.
+                # Its reply can arrive after the original pawn leaves the census.
+                host.queue_guest_save(character, pawn, game=action.game)
         host.party = candidate
         self.pending.pop(operation)
         self.replays[replay_key] = action_key, reply
@@ -707,8 +718,6 @@ class HostDrops:
             self.replays.popitem(last=False)
         if character == "host":
             host.pending_host_save = True
-        else:
-            host.queue_guest_save(character, pawn)
         body = result[native_guest_drop.RESULT]
         if not reporting:
             native_pickup_audio.committed(host, pawn, operation, item)
