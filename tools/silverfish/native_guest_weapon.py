@@ -5,7 +5,7 @@ import time
 import uuid
 
 from . import guest_weapon_profiles, native_guest_melee, native_inventory, party
-from .content_paths import asset_name
+from .content_paths import actor_package, asset_name
 from .local_bridge import REPLY_RECOVERED, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 
 GUEST_ACTIONS = ("native-guest-weapon-inspect", "native-guest-weapon-equip", "native-guest-weapon-fire",
@@ -32,8 +32,9 @@ SAME_AMMO = "same-ammo"
 GUID = re.compile(r"[0-9A-F]{32}\Z")
 SHOT_DIRECTION = re.compile(r"-?[01]\.[0-9]{6}(?:,-?[01]\.[0-9]{6}){2}")
 SHOT_POSITION = re.compile(r"-?[0-9]{1,7}\.[0-9]{3}(?:,-?[0-9]{1,7}\.[0-9]{3}){2}")
-SHOT_ACTOR_PATH = re.compile(r"/[A-Za-z0-9_-]+/[A-Za-z0-9_/.-]+:PersistentLevel\.[A-Za-z0-9_.]+")
 SHOT_NPC_REFERENCE = re.compile(r"npc:([1-9][0-9]{0,4})")
+# A native actor path (up to 384 characters), direction, and four positions.
+SHOT_VIEW_LIMIT = 576
 SET_FIRE_MODE = "native-guest-weapon-mode-store"
 FIRE_MODES = ("auto", "semi")
 BARREL_MODES = ("loki-primary", "loki-underbarrel")
@@ -154,7 +155,7 @@ def valid_shot_direction(value: str) -> bool:
             and abs(sum(float(axis) ** 2 for axis in value.split(",")) - 1.0) <= .002)
 
 def valid_shot_view(value: str) -> bool:
-    if not isinstance(value, str) or len(value) > 460:
+    if not isinstance(value, str) or len(value) > SHOT_VIEW_LIMIT:
         return False
     geometry, *contact = value.split("|")
     direction, *positions = geometry.split(";")
@@ -163,8 +164,8 @@ def valid_shot_view(value: str) -> bool:
     if contact:
         actor = contact[0]
         dynamic = SHOT_NPC_REFERENCE.fullmatch(actor)
-        if (len(contact) != 2 or len(positions) != 3 or len(actor) > 256
-                or not (SHOT_ACTOR_PATH.fullmatch(actor) or dynamic and int(dynamic[1]) <= 65535)):
+        if (len(contact) != 2 or len(positions) != 3
+                or not (actor_package(actor) or dynamic and int(dynamic[1]) <= 65535)):
             return False
         positions.append(contact[1])
     return (valid_shot_direction(direction) and all(SHOT_POSITION.fullmatch(point)

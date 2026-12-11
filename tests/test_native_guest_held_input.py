@@ -91,6 +91,21 @@ class GuestHeldInputBridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.take_guest_held_aim(), (MAP, PAWN, GUID, 1, contact_view))
         self.assertIsNone(self.bridge.take_guest_held_aim())
 
+    def test_memory_keeps_mounted_actor_contact_in_primary_and_held_fire(self):
+        package = f"/Frontier-Pack/{'Long-Folder-Name/' * 6}Power-Depot"
+        actor = f"{package}.Depot-World:PersistentLevel.{('Hazard-Plate-' * 17).rstrip('-')}"
+        self.assertGreater(len(actor), 256)
+        self.assertLessEqual(len(actor), 384)
+        point = "-1999999.000,1000000.000,-1000000.000"
+        view = f"{VIEW};{point};{point};{point}|{actor}|{point}"
+        self.assertGreater(len(view), 460)
+        rows = [self.tap(8) + "\t" + view, self.row(1, "press", 1) + "\t" + view,
+                self.tap(9) + "\t" + view.replace("/Power-Depot.", "//Power-Depot.")]
+        self.bridge.local_bridge = Mock(read_input=Mock(return_value=[row.encode() for row in rows]))
+
+        self.assertEqual(self.bridge.native_primary_input_requests(), [(8, MAP, PAWN, GUID, "rusty-pistol", view)])
+        self.assertEqual(self.bridge.guest_held_fire_requests(), [(1, MAP, PAWN, GUID, "press", 1, view)])
+
     def test_snapshot_accepts_only_active_exact_standard_smg_scope(self):
         status = self.directory / "status.tsv"
         base = f"schema\t1\nsession\tclient\tconnected\t{MAP}\t0\t1\n"
