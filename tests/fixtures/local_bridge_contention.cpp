@@ -341,10 +341,12 @@ int main()
     ResidentContactReceipt streamed{"streamed", "payload", {}, "pellets:", 4};
     std::vector<std::size_t> traced;
     bool room_visible = false;
+    bool next_room_visible = false;
     const auto apply_streamed_pellet = [&](std::size_t ordinal) -> std::string_view {
         traced.push_back(ordinal);
         if (ordinal == 0) return "damaged";
         if (ordinal == 1 && room_visible) return "defeated";
+        if (ordinal == 2 && next_room_visible) return "impacted";
         return "native_weapon_contact_room_pending";
     };
     constexpr std::string_view pending_room = "native_weapon_contact_room_pending";
@@ -354,9 +356,21 @@ int main()
     assert(settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet).status == pending_room);
     assert(streamed.room_wait->expires == deadline && streamed.settled_contacts == 1);
     room_visible = true;
+    assert(settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet).status == pending_room);
+    assert(streamed.room_wait->expires == deadline && streamed.room_wait->index == 2);
+    assert(streamed.settled_contacts == 2 && streamed.effect == "pellets:dk");
+    next_room_visible = true;
     const auto room_recovered = settle_resident_contact_batch(streamed, 3, true, apply_streamed_pellet);
-    assert(room_recovered.status == "applied" && room_recovered.effect == "pellets:dkx");
-    assert((traced == std::vector<std::size_t>{0, 1, 1, 1, 2}));
+    assert(room_recovered.status == "applied" && room_recovered.effect == "pellets:dki");
+    assert((traced == std::vector<std::size_t>{0, 1, 1, 1, 2, 2}));
+
+    ResidentContactReceipt partly_visible{"partly-visible", "payload", {}, "pellets:", 5};
+    partly_visible.room_wait = ResidentContactReceipt::RoomWait{0, BridgeClock::now()};
+    const auto partly_recovered = settle_resident_contact_batch(partly_visible, 3, true, [](std::size_t ordinal) {
+        assert(ordinal != 0);
+        return ordinal == 1 ? std::string_view{"native_weapon_contact_room_pending"} : std::string_view{"damaged"};
+    });
+    assert(partly_recovered.status == "applied" && partly_recovered.effect == "pellets:xxd");
 
     ResidentContactReceipt expired;
     expired.room_wait = ResidentContactReceipt::RoomWait{0, BridgeClock::now()};
@@ -371,6 +385,17 @@ int main()
     constexpr std::string_view visit = "test-visit";
     constexpr std::string_view operation = "op:0123456789abcdef0123456789abcdef";
     constexpr std::string_view body = "0123456789ABCDEF0123456789ABCDEF|contact:1,2,3,0,0,1:/Game/Physics/Dirt.Dirt";
+    ResidentShotReceipt waiting_shot{};
+    auto& waiting_contact = waiting_shot.contacts.emplace_back(ResidentContactReceipt{
+        std::string{operation}, "shot-contact", {}, "pellets:d", 6, 1,
+        ResidentContactReceipt::RoomWait{1, BridgeClock::now()}});
+    assert(settle_resident_contacts(guest, waiting_shot, 6, operation, "shot-contact", {}, true).status == pending_room);
+    assert(waiting_contact.settled_contacts == 1 && waiting_contact.effect == "pellets:d");
+    assert(settle_resident_contacts(guest, waiting_shot, 6, operation, "changed", {}, true).status ==
+           "native_weapon_contact_operation_conflict");
+    assert(settle_resident_contacts(guest, waiting_shot, 7, "other", "shot-contact", {}, true).status ==
+           combat_receipt_unavailable);
+
     clear_resident_combat_receipts();
     assert(settle_resident_dig(guest, visit, 2, operation, body, true) == combat_receipt_unavailable);
     assert(resident_dig_receipts.empty());

@@ -4229,6 +4229,8 @@ namespace
 
     struct ResidentContactReceipt
     {
+        static constexpr std::string_view pending_room = "native_weapon_contact_room_pending";
+
         struct RoomWait
         {
             std::size_t index;
@@ -7852,21 +7854,23 @@ namespace
         while (batch.settled_contacts < count)
         {
             constexpr std::string_view missing = "native_weapon_contact_target";
-            constexpr std::string_view room_pending = "native_weapon_contact_room_pending";
             const bool expired = batch.room_wait && batch.room_wait->index == batch.settled_contacts &&
                 batch.room_wait->expires <= BridgeClock::now();
             auto result = expired ? missing : apply(batch.settled_contacts);
             if (result == "native_weapon_contact_owner_unavailable")
                 return {"native_weapon_contact_owner_unavailable"};
-            if (result == room_pending)
+            if (result == ResidentContactReceipt::pending_room)
             {
-                // Give each batch one short room wait, keeping its settled pellet ordinals.
+                // All contacts in this batch share the original deadline.
                 const auto now = BridgeClock::now();
                 if (!batch.room_wait)
                     batch.room_wait = ResidentContactReceipt::RoomWait{
                         batch.settled_contacts, now + std::chrono::milliseconds{500}};
-                if (batch.room_wait->index == batch.settled_contacts && now < batch.room_wait->expires)
-                    return {std::string{room_pending}};
+                if (now < batch.room_wait->expires)
+                {
+                    batch.room_wait->index = batch.settled_contacts;
+                    return {std::string{ResidentContactReceipt::pending_room}};
+                }
                 result = missing;
             }
             const bool applied = result == "damaged" || result == "defeated" || result == "impacted";
@@ -7898,7 +7902,12 @@ namespace
                 return {"native_weapon_contact_operation_conflict"};
             if (!prior->status.empty()) return {prior->status, prior->effect};
         }
-        if (recovering) return {std::string{combat_receipt_unavailable}};
+        if (recovering)
+        {
+            if (unfinished && unfinished->room_wait && unfinished->room_wait->index == unfinished->settled_contacts)
+                return {std::string{ResidentContactReceipt::pending_room}};
+            return {std::string{combat_receipt_unavailable}};
+        }
 
         if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit)
             return {"native_weapon_contact_projectile_count"};

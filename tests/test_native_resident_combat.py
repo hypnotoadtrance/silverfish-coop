@@ -805,3 +805,35 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         for action, arguments, options in calls:
             if action == read:
                 self.assertEqual((arguments, options["command_id"]), (calls[0][1], calls[0][2]["command_id"]))
+
+    async def test_recovered_room_wait_retries_the_same_contact_at_the_network_tick(self):
+        save = OWNER.replace("-", "")
+        scope = SESSION, EPOCH, save, AREA, PAWN
+        impact = combat.ContactInput(scope, 3, PELLETS)
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        state = combat.HostCombat()
+        receipt = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dk"}
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+            LocalCommandReplyUnavailable("the pending room reply was lost"),
+            {"status": "native_weapon_contact_room_pending"}, receipt,
+        ]))
+
+        async def deliver(action, operation, target):
+            return await state.apply(host, bridge, "peer", OWNER, operation, target, action)
+
+        client = SimpleNamespace(last_game={"native_resident_guest_status": True, "save_scope": save},
+                                 stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, PAWN),
+                                 invite={"character_id": OWNER}, control=Mock(), gameplay_action=deliver,
+                                 bridge=SimpleNamespace(input_namespace=UUID(OWNER)))
+        relay = layout.GuestPersonalActions()
+        with (patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+              patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True))):
+            self.assertEqual(await relay._send(client, impact), layout._ROOM_CONTACT_RETRY_DELAY)
+            self.assertFalse(await relay._send(client, impact))
+            self.assertFalse(await relay._send(client, impact))
+        apply, read, resumed = bridge.command.await_args_list
+        self.assertEqual(read.args, recovery(apply.args))
+        self.assertEqual((read.kwargs["command_id"], resumed.args), (apply.kwargs["command_id"], apply.args))
