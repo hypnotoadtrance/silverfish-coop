@@ -11051,7 +11051,8 @@ class Client:
                          self.guest_ui, self.sewer_view, self.resident_barter_view, self.shop_view, self.trade_presence,
                          self.wire_board,
                          self.cooked_meals,
-                         self.resident_bags, self.guest_inventory_bootstrap, self.guest_personal_actions):
+                         self.resident_bags, self.guest_inventory_bootstrap, self.projectile_prop_acks,
+                         self.guest_personal_actions):
                 if view is not None:
                     cleanup.push_async_callback(view.close)
             cleanup.push_async_callback(self.cancel_stock_inventory)

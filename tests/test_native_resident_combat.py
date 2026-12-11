@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import time
 import unittest
@@ -480,21 +481,28 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             gameplay_action=AsyncMock(side_effect=[
                 {record.result_key: proof}, {shot.result_key: shot_proof}, {second_prop.result_key: second_proof},
             ]),
-            bridge=SimpleNamespace(input_namespace=namespace, local_bridge=object(), command=AsyncMock(side_effect=[
-                LocalCommandDeferred("local bridge busy"), {"status": "accepted"}, {"status": "accepted"},
-            ])),
+            bridge=SimpleNamespace(input_namespace=namespace, local_bridge=object(), wake_guest_update=Mock(),
+                                   command=AsyncMock(side_effect=[
+                                       LocalCommandDeferred("local bridge busy"),
+                                       {"status": "accepted"}, {"status": "accepted"},
+                                   ])),
         )
         worker = layout.GuestPersonalActions()
         acknowledgments = client.projectile_prop_acks
-        with patch.object(combat.time, "monotonic", return_value=10.) as clock:
+        self.addAsyncCleanup(acknowledgments.close)
+        clock = Mock(return_value=10.)
+        with patch.object(combat, "time", SimpleNamespace(monotonic=clock)):
             self.assertFalse(await worker._send(client, record))
             await acknowledgments.sync(client, True)
+            await acknowledgments.task
             self.assertFalse(await worker._send(client, shot))
             self.assertFalse(await worker._send(client, second_prop))
             await acknowledgments.sync(client, True)
+            await acknowledgments.task
             self.assertEqual(tuple(acknowledgments.pending), (2,))
             clock.return_value = 10.3
             await acknowledgments.sync(client, True)
+            await acknowledgments.task
         self.assertEqual(len(acknowledgments.pending), 0)
         self.assertEqual(client.gameplay_action.await_args_list, [
             call(combat.CONTACT, operation, record.target),
@@ -515,6 +523,48 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         await acknowledgments.sync(client, True)
         self.assertFalse(acknowledgments.pending)
         self.assertEqual(client.bridge.command.await_count, 3)
+
+    async def test_projectile_prop_ack_does_not_wait_in_guest_gameplay_poll(self):
+        save = OWNER.replace("-", "")
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_receipt(*args, **options):
+            started.set()
+            await release.wait()
+            return {"status": "accepted"}
+
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=slow_receipt),
+                                 wake_guest_update=Mock())
+        visit = SESSION, EPOCH, AREA, PAWN
+        client = SimpleNamespace(bridge=bridge, last_game={"native_resident_guest_status": True, "save_scope": save},
+                                 stock_interaction_scope=lambda: visit)
+        acknowledgments = combat.GuestProjectilePropAcks()
+        self.addAsyncCleanup(acknowledgments.close)
+        scope = SESSION, EPOCH, save, AREA, PAWN
+        acknowledgments.queue(scope, 2, "19")
+        try:
+            await asyncio.wait_for(acknowledgments.sync(client, True), .05)
+            await asyncio.wait_for(started.wait(), 1)
+            acknowledgments.queue(scope, 3, "20")
+            await asyncio.wait_for(acknowledgments.sync(client, True), .05)
+            bridge.command.assert_awaited_once()
+            self.assertEqual(tuple(acknowledgments.pending), (2, 3))
+        finally:
+            release.set()
+        await asyncio.wait_for(acknowledgments.task, 1)
+        self.assertEqual(tuple(acknowledgments.pending), (3,))
+        bridge.wake_guest_update.assert_called_once()
+
+        started.clear()
+        release.clear()
+        await acknowledgments.sync(client, True)
+        old_task = acknowledgments.task
+        await asyncio.wait_for(started.wait(), 1)
+        visit = SESSION, "4" * 32, AREA, PAWN
+        await acknowledgments.sync(client, True)
+        self.assertTrue(old_task.cancelled())
+        self.assertFalse(acknowledgments.pending)
+        self.assertIsNone(acknowledgments.task)
 
     async def test_projectile_detonation_uses_existing_shot_sequence_and_exact_replay(self):
         record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),

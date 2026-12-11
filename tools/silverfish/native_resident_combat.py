@@ -1,6 +1,8 @@
 """Settle stock weapon outcomes already observed on a resident guest."""
 
+import asyncio
 from collections import OrderedDict
+from contextlib import suppress
 import re
 import time
 import uuid
@@ -77,6 +79,16 @@ class GuestProjectilePropAcks:
     def __init__(self):
         self.scope = None
         self.pending = OrderedDict()
+        self.task = None
+
+    async def close(self):
+        task, self.task = self.task, None
+        self.scope = None
+        self.pending.clear()
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     def queue(self, scope, sequence, reference):
         if scope != self.scope:
@@ -87,30 +99,40 @@ class GuestProjectilePropAcks:
             self.pending.popitem(last=False)
 
     async def sync(self, client, active):
+        if self.task is not None and self.task.done():
+            await self.task
+            self.task = None
         if not active or not self.pending or client.bridge.local_bridge is None:
             return
         scope = native_inventory_layout.GuestPersonalActions.current_scope(client)
         if scope is None:
             return
         if scope != self.scope:
-            self.scope = scope
-            self.pending.clear()
+            await self.close()
+            return
+        if self.task is not None:
             return
         now = time.monotonic()
         due = next((sequence for sequence, (_, retry_at) in self.pending.items() if retry_at <= now), None)
         if due is None:
             return
-        reference, retry_at = self.pending[due]
+        self.task = asyncio.create_task(self._acknowledge(client, scope, due, self.pending[due]))
+        self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())
+
+    async def _acknowledge(self, client, scope, sequence, attempt):
+        if self.scope != scope or native_inventory_layout.GuestPersonalActions.current_scope(client) != scope:
+            return
+        reference, _ = attempt
         try:
-            await client.bridge.command(PROP_ACK, *scope[:2], str(due), reference,
+            await client.bridge.command(PROP_ACK, *scope[:2], str(sequence), reference,
                                         timeout=.18, update_status=False, skip_if_busy=True)
         except (OSError, RuntimeError, ValueError):
-            if self.scope == scope and self.pending.get(due) == (reference, retry_at):
-                self.pending[due] = reference, time.monotonic() + .25
-                self.pending.move_to_end(due)
+            if self.scope == scope and self.pending.get(sequence) is attempt:
+                self.pending[sequence] = reference, time.monotonic() + .25
+                self.pending.move_to_end(sequence)
         else:
-            if self.scope == scope and self.pending.get(due) == (reference, retry_at):
-                del self.pending[due]
+            if self.scope == scope and self.pending.get(sequence) is attempt:
+                del self.pending[sequence]
 
 
 class MeleeContactInput(native_inventory_layout.PersonalInput):
