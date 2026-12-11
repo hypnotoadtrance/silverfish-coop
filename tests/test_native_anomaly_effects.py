@@ -2,6 +2,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.native_anomaly_effects import (
     ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosiveHostView, FixedExplosivePlayback, fixed_resident_reply,
@@ -25,6 +26,33 @@ from tools.silverfish.native_weather_view import (
 
 
 class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_bridge_preserves_pending_props_and_cues_without_failure_backoff(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area = "/CommunityMaps/Shelter"
+        visit = session, epoch, area, "Guest"
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        projections = (
+            (FixedExplosivePlayback().project_resident,
+             {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}},
+             {"props": {area + ".Shelter:PersistentLevel.Prop_Standing_FuelTank_C_3": True}, "burning": {}}),
+            (ResidentStockExplosionPlayback().project,
+             {STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}},
+             {"cues": [[7, "fueldrum", [100, -200, 31.5], 1, 1]]}),
+        )
+        for project, receipt, payload in projections:
+            with self.subTest(section=next(iter(payload))):
+                command = AsyncMock(side_effect=[LocalCommandDeferred("busy"), receipt])
+                client.bridge.command = command
+                frame = {"map": area, "epoch": epoch, **payload}
+                with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31) as now:
+                    await project(client, frame, visit)
+                    now.return_value = 31.05
+                    current = None if "cues" in payload else frame
+                    await project(client, current, visit)
+                    await project(client, frame, visit)
+                self.assertEqual(command.await_count, 2)
+                self.assertEqual(command.await_args_list[0], command.await_args_list[1])
+
     async def test_authored_grenade_handles_cooked_media_and_rejects_malformed_paths(self):
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32

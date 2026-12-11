@@ -2,13 +2,34 @@ import unittest
 from pathlib import Path
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tools.silverfish import native_drum_fire as fire
+from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.runtime import Bridge
 
 
 class GroundFireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_bridge_can_clear_a_ground_fire_on_the_next_pass(self):
+        area, epoch, session, save = "/Game/Classes/Maps/CrossRoads", "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, area, "Player_FP_C_2"
+        receipt = {fire.VIEW: {"map": area, "epoch": epoch}}
+        command = AsyncMock(side_effect=[receipt, LocalCommandDeferred("busy"), receipt])
+        client = SimpleNamespace(last_game={"save_scope": save}, gameplay_seen=30,
+                                 bridge=SimpleNamespace(command=command), stock_interaction_scope=lambda: visit)
+        playback = fire.ResidentPlayback()
+        lit = {"map": area, "epoch": epoch, "revision": 3, "fields": ["1|0,2|4,10,20,30,0,90,0,1,1,1"]}
+        clear = {**lit, "revision": 4, "fields": []}
+        with patch.object(fire.time, "monotonic", return_value=31) as now:
+            await playback.project(client, lit, visit)
+            await playback.project(client, clear, visit)
+            now.return_value = 31.05
+            await playback.project(client, clear, visit)
+            await playback.project(client, clear, visit)
+        self.assertEqual(command.await_count, 3)
+        self.assertEqual(playback.applied, ((visit, save), 4))
+        self.assertEqual(command.await_args.args[-1], "4:-")
+
     async def test_resident_playback_uses_the_current_lease_and_applies_removal_once(self):
         area, epoch, session, scope = "/Game/Classes/Maps/CrossRoads", "a" * 32, "b" * 32, "c" * 32
         visit = session, epoch, area, "Player_FP_C_2"

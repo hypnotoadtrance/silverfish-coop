@@ -3,6 +3,7 @@
 import re
 import time
 
+from .local_bridge import LocalCommandDeferred
 from .native_guest_drop_record import valid_id
 
 
@@ -103,6 +104,8 @@ class ResidentPlayback:
         try:
             result = await client.bridge.command(RESIDENT, area, session, epoch, scope, pawn, payload,
                                                  timeout=.35, update_status=False, skip_if_busy=True)
+        except LocalCommandDeferred:
+            return
         except (OSError, ValueError, RuntimeError):
             result = {}
         if visit != client.stock_interaction_scope() or scope != client.last_game.get("save_scope"):

@@ -7,7 +7,7 @@ import re
 import time
 
 from .content_paths import actor_package, asset_name
-from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
+from .local_bridge import LocalCommandDeferred, SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
 
@@ -203,6 +203,9 @@ async def _project_resident_roster(playback, client, visit, action, view, states
     try:
         updated = await client.bridge.command(action, area, session, epoch, save_scope,
             pawn, "|".join(states) or "-", timeout=.35, update_status=False, skip_if_busy=True)
+    except LocalCommandDeferred:
+        # Nothing reached the game. Leave the next projection pass eligible.
+        return
     except (OSError, ValueError, RuntimeError):
         updated = {}
     if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
@@ -403,6 +406,8 @@ class ResidentStockExplosionPlayback:
         try:
             result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                 timeout=.35, update_status=False, skip_if_busy=True)
+        except LocalCommandDeferred:
+            return
         except (OSError, RuntimeError, ValueError):
             result = {}
         if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
