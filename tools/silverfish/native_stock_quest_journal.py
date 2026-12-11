@@ -455,7 +455,9 @@ def parse_reply(raw, fields, body=None):
             missing_image = notes != displayed
             notes_match = len(notes) == len(displayed) and all(
                 current == note or current == note.partition("^")[0] for note, current in zip(notes, displayed))
-            if ((not omitted and not (missing_image or rows.get("fallbacks") or rows.get("displays")))
+            # Native can read back every row while it is still using a cached
+            # definition for a mounted table that has unloaded.
+            if ((not omitted and not (missing_image or rows.get("templates") or rows.get("displays")))
                     or not notes_match or not got <= expected
                     or any(fields[0].startswith("!") or len(fields) < 4
                            or not (_mounted_source(fields[3]) or runtime_source(fields[3])) for fields in omitted)):

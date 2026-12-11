@@ -122,6 +122,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             (projected(*QUESTS, nonce="d" * 32), "identify the request"),
             (projected(*QUESTS, visit=NEXT_VISIT), "match its visit"),
             (projected(*QUESTS, area=CROSSROADS), "match its visit"),
+            (projected(*QUESTS, status="partial"), "partial readback"),
             (projected(QUESTS[0], (journal.ROW, "Clt_StolenBag", "1", "2")), "did not match the host rows"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
@@ -244,6 +245,38 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "12", timeout=1),
             call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, timeout=1),
         ])
+
+    async def test_cached_mounted_quest_progress_settles_before_the_table_reloads(self):
+        table = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        mounted = (journal.ROW, "CustomContact", "2", "4", table)
+        records = (*QUESTS, mounted)
+        frame = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        frame.update(epoch=VISIT, activation_revision=1)
+        payload = journal._encode(frame["rows"], frame["templates"])
+
+        async def command(action, visit, area, sent, *extra, timeout):
+            status = "partial" if journal.time.monotonic() < 11.0 else "applied"
+            return journal.parse_reply(projected(*records, status=status), (NONCE, action, visit, area, sent, *extra))
+
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}},
+                                 bridge=Mock(command=AsyncMock(side_effect=command)), control=Mock())
+        view = journal.GuestView()
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            view.settle_activation(client, 7, 1)
+            await view.refresh(client)
+            self.assertFalse(view.activation_receipts)
+            self.assertIsNone(view.applied)
+            client.control.event.assert_not_called()
+            await view.refresh(client)
+            client.bridge.command.assert_awaited_once_with(
+                journal.PROJECT, VISIT, OBSERVATORY, payload, NONCE, PHOTO_PAWN, "7", timeout=1)
+        with patch.object(journal.time, "monotonic", return_value=11.2):
+            await view.refresh(client)
+        self.assertEqual(view.applied, payload)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
 
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
