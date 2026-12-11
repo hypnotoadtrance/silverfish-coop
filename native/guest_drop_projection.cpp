@@ -1799,6 +1799,11 @@ namespace silverfish::native_guest_drop_projection
             next.stock_ammo = item.stock_ammo;
             next.follows_motion = item.moving;
             next.claimable = !item.held || !item.local_actor.empty();
+            const auto prior_actor = slot->actor.object;
+            const auto prior_press = !seat.host && slot->lease.stock_type.Get() == type &&
+                now < slot->lease.preview_until ? slot->lease.preview_press : 0;
+            const auto prior_preview_until = slot->lease.preview_until;
+            const auto prior_heard_press = slot->lease.heard_press;
             const char* failure{};
             if (item.stock_reference)
             {
@@ -1835,11 +1840,24 @@ namespace silverfish::native_guest_drop_projection
             if (failure) result.error = failure;
             else
             {
+                auto* actor = static_cast<U::AActor*>(slot->actor.object.Get());
+                auto& lease = slot->lease;
+                // The stock body can arrive after a guest has picked up the temporary projection.
+                // Keep the exact press hidden across that handoff without replaying its pickup sound.
+                if (prior_press && !lease.preview_press && prior_actor.Get() != actor &&
+                    lease.visible && lease.claimable && !lease.simulating && mutable_actor(actor))
+                {
+                    actor->SetActorHiddenInGame(true);
+                    lease.last_press = prior_press;
+                    lease.preview_press = prior_press;
+                    lease.preview_until = prior_preview_until;
+                    lease.heard_press = prior_heard_press;
+                }
                 if (!seat.host && item.preview_press && item.preview_press <= maximum_sequence &&
-                    slot->lease.preview_press == static_cast<std::int64_t>(item.preview_press))
-                    slot->lease.preview_until = now + pickup_preview_window;
-                result.actor = RC::to_utf8_string(slot->actor.object.Get()->GetFullName());
-                result.sequence = slot->lease.last_press;
+                    lease.preview_press == static_cast<std::int64_t>(item.preview_press))
+                    lease.preview_until = now + pickup_preview_window;
+                result.actor = RC::to_utf8_string(actor->GetFullName());
+                result.sequence = lease.last_press;
             }
         }
         return frame;

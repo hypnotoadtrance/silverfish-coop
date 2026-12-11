@@ -338,7 +338,7 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     await _retired(fixture, actor)
 
 
-async def _refused_preview(fixture, worker, actor, drop_id, visit):
+async def _refused_preview(fixture, worker, actor, drop_id, visit, current_actor):
     resolved = asyncio.Event()
     pressed = asyncio.Event()
     pending = asyncio.Event()
@@ -357,9 +357,10 @@ async def _refused_preview(fixture, worker, actor, drop_id, visit):
     async def check_sequence(action, *args, **kwargs):
         if action != native_world_loot.CANCEL_PREVIEW or args[1] != expected_item:
             return await command(action, *args, **kwargs)
-        assert await _world(fixture, actor) is None
+        projected = await current_actor()
+        assert await _world(fixture, projected) is None
         await command(action, *args[:-1], str(int(args[-1]) + 1), **kwargs)
-        assert await _world(fixture, actor) is None, "A different press restored the active pickup preview"
+        assert await _world(fixture, projected) is None, "A different press restored the active pickup preview"
         receipt = await command(action, *args, **kwargs)
         resolved.set()
         return receipt
@@ -372,16 +373,17 @@ async def _refused_preview(fixture, worker, actor, drop_id, visit):
             # The test mailbox holds one result. Read the input result before the reconciliation probes.
             await asyncio.wait_for(pending.wait(), 1.2)
             await asyncio.sleep(1.7)
-            assert await _world(fixture, actor) is None, "The local pickup preview expired while the claim was pending"
+            projected = await current_actor()
+            assert await _world(fixture, projected) is None, "The local pickup preview expired while the claim was pending"
             rejected = clock()
             pressed.set()
             await asyncio.wait_for(resolved.wait(), 1.2)
-            assert await _world(fixture, actor) is not None
+            assert await _world(fixture, projected) is not None
             elapsed_ms = (clock() - started) * 1000
             assert clock() - rejected < 1.2, "The exact refusal did not restore the pickup promptly"
     finally:
         pressed.set()
-    return round(elapsed_ms, 1)
+    return round(elapsed_ms, 1), projected
 
 
 async def _claim(shared, identity, fixture, worker, case, before):
@@ -450,11 +452,23 @@ async def _claim(shared, identity, fixture, worker, case, before):
         if _typed_body_probe(shared, case):
             assert int(shown) == case.rounds, (case.kind, actor, shown, case.rounds)
         preview_before_host = False
+        rebound_before_receipt = False
         refusal_preview_ms = None
         heard_before_host = None
         if case.kind == "rifle" and not _typed_body_probe(shared, case):
-            refusal_preview_ms = await _refused_preview(fixture, worker, actor, drop_id, identity["visit"])
+            async def current_actor():
+                return (await _projected(worker, identity, case, drop_id))["actor"]
+
+            refusal_preview_ms, restored_actor = await _refused_preview(
+                fixture, worker, actor, drop_id, identity["visit"], current_actor)
             assert await _inventory(fixture, case) == before
+            if restored_actor != actor:
+                rebound_before_receipt = True
+                actor = restored_actor
+                await _menu(fixture, "close")
+                await _menu(fixture, "open")
+                guid, shown = await _action(fixture, 118, f"nearby|{actor}", "stock-drop-nearby")
+                assert valid_guid(guid)
             # Keep the exact claim off the wire until the guest has observed the local preview.
             reached_wire = asyncio.Event()
             release_claim = asyncio.Event()
@@ -483,7 +497,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
                nearby_rounds=int(shown), world_position=local_position, approaches=approaches,
                preview_before_host=preview_before_host, refusal_preview_ms=refusal_preview_ms,
-               heard_before_host=heard_before_host)
+               rebound_before_receipt=rebound_before_receipt, heard_before_host=heard_before_host)
         claim = await _read(shared, identity, case, "claim")
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8
