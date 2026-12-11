@@ -2296,6 +2296,47 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 guest_game.sendto(b"after silent roster loss", wire.address)
                 self.assertEqual(await host_packets.receive(), (b"after silent roster loss", original_game_endpoint))
 
+                # The guest SDK can omit only the owner while reporting the same
+                # lobby owner and still seeing the local player.
+                members, join = guest_api.lobby_members, guest_api.join_lobby
+                roster = None
+
+                def read_roster(lobby):
+                    return members(lobby) if roster is None else roster
+
+                def restore_roster(lobby):
+                    nonlocal roster
+                    roster = None
+                    return join(lobby)
+
+                with (patch.object(guest_api, "lobby_members", side_effect=read_roster),
+                      patch.object(guest_api, "join_lobby", side_effect=restore_roster) as rejoin):
+                    roster = {GUEST}
+                    guest.transport._refresh_roster()
+                    self.assertFalse(guest.transport._allowed(HOST))
+                    self.assertIs(guest.transport._guest, original_relay)
+                    roster = set()
+                    guest.transport._refresh_roster()
+                    await asyncio.sleep(.8)
+                    rejoin.assert_not_called()
+                    self.assertFalse(guest.guest_relay_closed(route))
+
+                    roster = {GUEST}
+                    guest.transport._refresh_roster()
+                    await self.ready(lambda: rejoin.called and guest.transport._allowed(HOST)
+                                     and host.transport._allowed(GUEST))
+                    rejoin.assert_called_once_with(LOBBY)
+                self.assertIs(guest.transport._guest, original_relay)
+                self.assertIs(wire._protocol, original_protocol)
+                self.assertFalse(guest.guest_relay_closed(route))
+                admit.assert_called_once()
+                action = {"action": "after-owner-roster-omission"}
+                self.assertEqual(await wire.request(action), {"member": request["guest_id"]})
+                self.assertEqual(handle_request.call_count, 3)
+                handle_request.assert_called_with(request["guest_id"], action)
+                host_game.sendto(b"same game endpoint", original_game_endpoint)
+                self.assertEqual((await guest_packets.receive())[0], b"same game endpoint")
+
                 newer = LOBBY + 1
                 guest.transport.queue_invite(newer)
                 self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"

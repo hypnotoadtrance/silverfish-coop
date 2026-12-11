@@ -190,6 +190,7 @@ class SteamTransport:
         self._local_lobby_exit: tuple[int, float] | None = None
         self._local_absent_since: float | None = None
         self._owner_lobby_exit: float | None = None
+        self._owner_absent_since: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -602,6 +603,7 @@ class SteamTransport:
         self._local_lobby_exit = None
         self._local_absent_since = None
         self._owner_lobby_exit = None
+        self._owner_absent_since = None
         self._joining_guest = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
@@ -723,6 +725,19 @@ class SteamTransport:
                 return
         else:
             self._local_absent_since = None
+        route = self._running_guest_route
+        if (roster_valid and not owner_present and local in members and self._guest is not None
+                and route is not None and route.lobby == self.lobby):
+            # Steam can keep reporting the host as owner while a running guest's
+            # populated roster omits that host. Reopen the same authenticated
+            # lobby if the omission persists, keeping the game's endpoint.
+            if self._owner_absent_since is None:
+                self._owner_absent_since = now
+            elif now - self._owner_absent_since >= _RELAY_ABSENCE_GRACE:
+                self._depart_local(allow_retry=True)
+                return
+        else:
+            self._owner_absent_since = None
         if not owner_present or local not in members:
             # Suspend forwarding until Steam returns a complete roster. Keep the
             # UDP endpoints so QUIC can resume on the same route.
@@ -984,6 +999,7 @@ class SteamTransport:
                         self._local_absent_since = None
                     if peer == self._owner:
                         self._owner_lobby_exit = None
+                        self._owner_absent_since = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
                                      change=change)
         elif callback == _CALLBACK_SESSION_REQUEST:
