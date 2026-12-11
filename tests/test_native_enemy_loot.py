@@ -66,6 +66,30 @@ class StockEnemyDropSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(publication.frame(claimed, game, pinned=pins), {})
         self.assertIsNot(publication.frame(party_state, game, pinned=pins), first)
 
+    def test_moving_peer_reuses_stationary_ranges_and_refreshes_after_departure(self):
+        drops = native_stock_enemy_drops
+        publication = drops.Publication()
+        host_drop, guest_drop, distant_drop = (f"{index:032x}" for index in range(1, 4))
+        state = {drops.STATE: {
+            guid: {"map": CROSSROADS, "class_path": "ammo", "ammo": 6, "claimed_by": None,
+                   "transform": {"position": [coordinate, 0., 0.]}}
+            for guid, coordinate in zip((host_drop, guest_drop, distant_drop), (2000., 6500., 11000.), strict=True)
+        }}
+        moving = [6500., 0., 0.]
+        game = {"map": CROSSROADS, "pawns": {"local": {"location": [0., 0., 0.]},
+                                             "guest": {"location": moving}}}
+        self.assertEqual(list(publication.frame(state, game)), [host_drop, guest_drop])
+        moving[0] = 6501.
+        self.assertEqual(list(publication.frame(state, game)), [host_drop, guest_drop])
+
+        moving[0] = 11000.
+        with patch.object(drops.math, "dist", wraps=drops.math.dist) as distance:
+            self.assertEqual(list(publication.frame(state, game)), [host_drop, distant_drop])
+            self.assertEqual([call.args[0] for call in distance.call_args_list], [tuple(moving)] * 2)
+
+        del game["pawns"]["local"]
+        self.assertEqual(list(publication.frame(state, game)), [distant_drop])
+
     async def test_refused_stock_capture_keeps_host_and_other_drops_live(self):
         drops = native_stock_enemy_drops
         rows = {number: {"sequence": number, "map": CROSSROADS, "actor": f"item-{number}",

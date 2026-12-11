@@ -218,6 +218,9 @@ class Publication:
 
     def __init__(self):
         self.ledger = self.scope = None
+        self.rows = {}
+        self.stationary_points = ()
+        self.stationary_visible = set()
         self.visible = {}
 
     def frame(self, data, game, *, pinned=()):
@@ -226,8 +229,7 @@ class Publication:
         ledger = data.get(STATE)
         if not ledger:
             if self.ledger is not None:
-                self.ledger = self.scope = None
-                self.visible = {}
+                self.__init__()
             return self.visible
 
         points = tuple(tuple(position) for pawn in game.get("pawns", {}).values()
@@ -237,32 +239,52 @@ class Publication:
         scope = area, points, pinned
         # Stock captures and claims replace the ledger before publishing them.
         # Position and pin membership can change without a ledger update.
-        if ledger is not self.ledger or scope != self.scope:
-            self.visible = _visible_drops(ledger, area, points, pinned)
-            self.ledger, self.scope = ledger, scope
+        if ledger is not self.ledger or self.scope is None or self.scope[0] != area:
+            self.rows = _publication_rows(ledger, area)
+            self.ledger, self.scope = ledger, None
+            self.stationary_points = ()
+            self.stationary_visible.clear()
+        elif scope == self.scope:
+            return self.visible
+
+        # Cache the union for players who stayed at the same positions. The
+        # remaining positions still use the exact distance on each sample.
+        previous_points = self.scope[1] if self.scope else ()
+        stationary = tuple(point for point in points if point in previous_points)
+        if stationary != self.stationary_points:
+            self.stationary_visible.clear()
+            if stationary:
+                self.stationary_visible.update(guid for guid, row in self.rows.items()
+                                               if _within_pickup_range(row["transform"]["position"], stationary))
+            self.stationary_points = stationary
+
+        from .native_world_loot import stock_enemy_identity
+
+        moving = tuple(point for point in points if point not in stationary)
+        self.visible = {guid: row for guid, row in self.rows.items()
+                        if (guid in self.stationary_visible or _within_pickup_range(row["transform"]["position"], moving)
+                            or pinned and stock_enemy_identity(guid, row.get("visual_id")) in pinned)}
+        self.scope = scope
         return self.visible
 
 
-def _visible_drops(ledger, area, points, pinned):
-    from .native_world_loot import stock_enemy_identity
-
-    visible = {}
+def _publication_rows(ledger, area):
+    rows = {}
     for guid, row in ledger.items():
         if row["map"] != area or row["claimed_by"] is not None:
             continue
-        transform = row["transform"]
-        identity = row.get("visual_id")
-        for point in points:
-            if math.dist(point, transform["position"]) <= 2000:
-                break
-        else:
-            if not pinned or stock_enemy_identity(guid, identity) not in pinned:
-                continue
-        visible[guid] = {"map": area, "class_path": row["class_path"], "transform": transform,
-                         "ammo": row["ammo"], "settled": row.get("settled", False)}
-        if identity:
-            visible[guid]["visual_id"] = identity
-    return visible
+        rows[guid] = {"map": area, "class_path": row["class_path"], "transform": row["transform"],
+                      "ammo": row["ammo"], "settled": row.get("settled", False)}
+        if identity := row.get("visual_id"):
+            rows[guid]["visual_id"] = identity
+    return rows
+
+
+def _within_pickup_range(position, points):
+    for point in points:
+        if math.dist(point, position) <= 2000:
+            return True
+    return False
 
 
 def motion_identity(zone, actor):
