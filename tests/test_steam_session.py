@@ -110,12 +110,18 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             peer = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
+        def transport(queued, congested, replaced, expired):
+            return {**frame, "transport": {"keepalive_probes_queued": queued, "keepalive_ticks_congested": congested,
+                                           "heartbeat_frames_replaced": replaced, "relay_queue_expired_frames": expired}}
+
+        # The first boundary has no transport reading. Later deltas measure
+        # scheduling independently of the confirmed heartbeat replies.
         peer.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_bytes": 0},
                     adapter_counters={48192: (0, 0)})
-        peer.sample(11, frame, (1, 10, 9, 9_000, 4), {"sdk_receive_bytes": 12_000},
+        peer.sample(11, transport(10, 0, 0, 2), (1, 10, 9, 9_000, 4), {"sdk_receive_bytes": 12_000},
                     adapter_counters={48192: (10, 16_000)},
                     frame_timing={"frames": 70, "longest": {"interval_us": 48_000}})
-        peer.sample(12, frame, (2, 32, 12, 10_000, 4), {"sdk_receive_bytes": 14_000},
+        peer.sample(12, transport(30, 0, 1, 5), (2, 32, 12, 10_000, 4), {"sdk_receive_bytes": 14_000},
                     adapter_counters={48192: (32, 19_500)},
                     frame_timing={"frames": 71, "longest": {"interval_us": 17_000}},
                     heartbeat_window={"replies": 20, "max_rtt_us": 86_000, "replies_over_100_ms": 0},
@@ -135,6 +141,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[1]["adapter_peak_received_bytes"], 3_500)
         self.assertEqual(rows[1]["longest_frame_us"], 17_000)
         self.assertEqual(rows[1]["gameplay_heartbeat_max_rtt_us"], 86_000)
+        self.assertEqual(rows[1]["gameplay_heartbeat_replies_over_100_ms"], 0)
+        self.assertEqual(rows[1]["keepalive_probes_queued"], 20)
+        self.assertEqual(rows[1]["keepalive_ticks_congested"], 0)
+        self.assertEqual(rows[1]["heartbeat_frames_replaced"], 1)
+        self.assertEqual(rows[1]["relay_queue_expired_frames"], 3)
+        self.assertIsNone(rows[0]["keepalive_probes_queued"])
+        self.assertIsNone(rows[0]["gameplay_heartbeat_replies_over_100_ms"])
         self.assertEqual(rows[1]["guest_interaction_replies"], 2)
         self.assertEqual(rows[1]["guest_interactions_over_100_ms"], 1)
         self.assertEqual(rows[1]["guest_interaction_round_trip_max_us"], 127_000)

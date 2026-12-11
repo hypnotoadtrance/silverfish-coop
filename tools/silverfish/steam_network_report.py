@@ -31,6 +31,10 @@ _PACKET_TIMELINE_BYTES = (
     "sent_stream_frame_bytes", "received_stream_frame_bytes",
     "sent_snapshot_stream_retransmit_bytes", "sent_interaction_stream_retransmit_bytes",
 )
+_HEARTBEAT_TIMELINE_COUNTERS = (
+    "keepalive_probes_queued", "keepalive_ticks_congested", "heartbeat_frames_replaced",
+    "relay_queue_expired_frames",
+)
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
@@ -46,6 +50,8 @@ TIMELINE_COLUMNS = (
     *_SNAPSHOT_TIMELINE_BYTES,
     "sent_unreal_frame_bytes", "received_unreal_frame_bytes",
     *_PACKET_TIMELINE_BYTES,
+    "gameplay_heartbeat_replies_over_100_ms",
+    *_HEARTBEAT_TIMELINE_COUNTERS,
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -428,6 +434,8 @@ class _Report:
             *(activity.get(field) for field in _SNAPSHOT_TIMELINE_BYTES),
             *unreal_bytes,
             *(mix_activity.get(field, 0) if mix_available else None for field in _PACKET_TIMELINE_BYTES),
+            (heartbeat_window or {}).get("replies_over_100_ms"),
+            *(activity.get(field) for field in _HEARTBEAT_TIMELINE_COUNTERS),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
