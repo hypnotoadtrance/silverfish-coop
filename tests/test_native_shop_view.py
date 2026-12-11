@@ -836,9 +836,16 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                native_recipients=lambda: {"guest": {"pawn": pawn, "connected": True}},
                                pending_guest_saves={"guest": (pawn,)}, party=party.load_party(None))
         host.party["players"]["guest"] = {"downed": False}
+        host.party["players"]["observer"] = {"downed": False}
         host.party["economy"]["wallet"] = 100
+        observer_pawn, next_guid = "other guest pawn", "F" * 32
+        next_listing = dict(listing, pawn=observer_pawn, wallet_before=125, wallet_after=125,
+                            merchant_cash_before=45, merchant_cash_after=45,
+                            offers=[dict(item, guid=next_guid, source="limited")])
+        next_stock = dict(game, native_finite_shop=next_listing, **{native_finite_shop.REPLY: True,
+                          native_finite_shop.STOCK_REVISION: {actor: 9}})
         bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
-            dict(game, native_finite_shop=listing), incomplete, incomplete, recovered,
+            dict(game, native_finite_shop=listing), incomplete, incomplete, recovered, next_stock,
         ]))
         args = host, bridge, "guest", "native-finite-shop-buy", f"{guid}@20"
         for operation in ("e" * 32, "f" * 32):
@@ -864,9 +871,16 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         await native_finite_shop.reconcile(host, bridge)
         self.assertIs(host.pending_shop_trade, pending)
         self.assertFalse(host.stopping)
+        recipients = host.native_recipients
+        host.native_recipients = lambda: {"observer": {"pawn": observer_pawn, "connected": True}}
         pending.retry_at = 0
         await native_finite_shop.reconcile(host, bridge)
         self.assertIsNone(host.pending_shop_trade)
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+        observer = await native_finite_shop.perform(host, bridge, "observer", "native-finite-shop-list", None,
+                                                    "b" * 32, merchant=actor, screen=1)
+        self.assertEqual(observer["native_finite_shop"], dict(next_listing, stock_revision=9))
+        host.native_recipients = recipients
         result = await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
         self.assertEqual(result["native_finite_purchase"]["inventory_row"]["guid"], minted)
         self.assertEqual(host.party["economy"]["wallet"], 125)
@@ -882,7 +896,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                         {"native_recipients": lambda: {"guest": {"pawn": "replacement", "connected": True}}}):
             with patch.multiple(host, **changed), self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
                 await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
-        _, apply, first_read, second_read = bridge.command.await_args_list
+        _, apply, first_read, second_read, observer_listing = bridge.command.await_args_list
+        self.assertEqual(observer_listing.args, ("native-finite-shop-list", observer_pawn, actor, "1"))
         self.assertEqual(first_read.args, second_read.args)
         self.assertEqual(first_read.args, (native_finite_shop.RECOVER, *apply.args))
         self.assertEqual(first_read.kwargs["command_id"], apply.kwargs["command_id"])
