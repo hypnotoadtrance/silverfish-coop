@@ -1,6 +1,8 @@
 """Project stock anomaly cues and passive sensor state to guests."""
 
+import asyncio
 from collections import deque
+from contextlib import suppress
 from itertools import chain
 import math
 import re
@@ -368,6 +370,14 @@ class ResidentStockExplosionPlayback:
         self.expired = deque(maxlen=4 * MAX_CUES)
         self.pending = {}
         self.retry_at = {}
+        self.task = None
+
+    async def close(self):
+        task, self.task = self.task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     def _expire(self, serial):
         self.pending.pop(serial)
@@ -376,11 +386,18 @@ class ResidentStockExplosionPlayback:
 
     async def project(self, client, frame, visit):
         save = client.last_game.get("save_scope")
-        if visit is None or client.stock_interaction_scope() != visit or not valid_id(save):
+        lease = (visit, save) if visit is not None and client.stock_interaction_scope() == visit and valid_id(save) else None
+        if self.task is not None:
+            if self.lease != lease:
+                await self.close()
+            elif self.task.done():
+                task, self.task = self.task, None
+                task.result()
+        if lease is None:
             return
-        session, epoch, area, pawn = visit
-        if self.lease != (visit, save):
-            self.lease = visit, save
+        _, epoch, area, _ = visit
+        if self.lease != lease:
+            self.lease = lease
             self.played.clear()
             self.expired.clear()
             self.pending.clear()
@@ -406,12 +423,21 @@ class ResidentStockExplosionPlayback:
                         # when a newer host snapshot has already retired its row.
                         self.pending[serial] = payload, now + 1.25
 
+        if self.task is not None:
+            return
         eligible = (serial for serial in self.pending if self.retry_at.get(serial, 0.) <= now)
         # Prefer a new cue to eligible retries, then serve the oldest retry.
         serial = min(eligible, key=lambda serial: self.retry_at.get(serial, 0.), default=None)
-        if serial is None:
+        if serial is not None:
+            self.task = asyncio.create_task(self._play(client, lease, serial, self.pending[serial]))
+
+    async def _play(self, client, lease, serial, attempt):
+        visit, save = lease
+        session, epoch, area, pawn = visit
+        payload, expires = attempt
+        if (self.pending.get(serial) is not attempt or expires <= time.monotonic()
+                or client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save):
             return
-        payload, _ = self.pending[serial]
         try:
             result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                 timeout=.35, update_status=False, skip_if_busy=True)
@@ -419,7 +445,8 @@ class ResidentStockExplosionPlayback:
             return
         except (OSError, RuntimeError, ValueError):
             result = {}
-        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
+        if (self.lease != lease or self.pending.get(serial) is not attempt
+                or client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save):
             return
         if result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}:
             self.pending.pop(serial)
@@ -427,6 +454,7 @@ class ResidentStockExplosionPlayback:
             self.played.append(serial)
         else:
             self.retry_at[serial] = time.monotonic() + .25
+        client.bridge.wake_guest_update()
 
 
 def valid_angler_colors(row):

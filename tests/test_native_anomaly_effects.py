@@ -1,4 +1,7 @@
+import asyncio
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -27,7 +30,59 @@ from tools.silverfish.native_weather_view import (
 )
 
 
+async def complete_explosion_projection(playback, client, frame, visit):
+    await playback.project(client, frame, visit)
+    if playback.task is not None:
+        await playback.task
+
+
 class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_launcher_cue_leaves_the_guest_update_available_while_playback_waits(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area = "/CommunityMaps/Shelter"
+        visit = session, epoch, area, "Player_FP_C_2"
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def play(action, *args, **options):
+            if args[-1].startswith(("7|", "9|")):
+                started.set()
+                await release.wait()
+            return {STOCK_EXPLOSION_VIEW: {"map": args[0], "epoch": args[2]}}
+
+        client.bridge.command = AsyncMock(side_effect=play)
+        first = {"map": area, "epoch": epoch, "cues": [[7, "projectilefrag", [100, 0, 10], 1, 1]]}
+        newer = {**first, "cues": [[8, "bottle", [90, 0, 10], 1, 1]]}
+        playback = ResidentStockExplosionPlayback()
+        self.addAsyncCleanup(playback.close)
+        with patch("tools.silverfish.native_anomaly_effects.time", SimpleNamespace(monotonic=lambda: 31)):
+            try:
+                await asyncio.wait_for(playback.project(client, first, visit), .2)
+                await asyncio.wait_for(started.wait(), 1)
+                await asyncio.wait_for(playback.project(client, newer, visit), .2)
+                self.assertEqual(tuple(playback.pending), (7, 8))
+                client.bridge.command.assert_awaited_once()
+            finally:
+                release.set()
+            await asyncio.wait_for(playback.task, 1)
+            await playback.project(client, None, visit)
+            await asyncio.wait_for(playback.task, 1)
+            self.assertEqual(list(playback.played), [7, 8])
+            self.assertFalse(playback.pending)
+
+            release.clear()
+            started.clear()
+            third = {**first, "cues": [[9, "projectilefrag", [101, 0, 10], 1, 1]]}
+            await playback.project(client, third, visit)
+            await asyncio.wait_for(started.wait(), 1)
+            previous = playback.task
+            visit = session, "d" * 32, area, "Player_FP_C_3"
+            await playback.project(client, {**newer, "epoch": visit[1]}, visit)
+            self.assertTrue(previous.cancelled())
+            await asyncio.wait_for(playback.task, 1)
+            self.assertEqual(list(playback.played), [8])
+            self.assertFalse(playback.pending)
+
     async def test_busy_bridge_preserves_pending_props_and_cues_without_failure_backoff(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         area = "/CommunityMaps/Shelter"
@@ -37,7 +92,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             (FixedExplosivePlayback().project_resident,
              {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}},
              {"props": {area + ".Shelter:PersistentLevel.Prop_Standing_FuelTank_C_3": True}, "burning": {}}),
-            (ResidentStockExplosionPlayback().project,
+            (partial(complete_explosion_projection, ResidentStockExplosionPlayback()),
              {STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}},
              {"cues": [[7, "fueldrum", [100, -200, 31.5], 1, 1]]}),
         )
@@ -46,9 +101,10 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
                 command = AsyncMock(side_effect=[LocalCommandDeferred("busy"), receipt])
                 client.bridge.command = command
                 frame = {"map": area, "epoch": epoch, **payload}
-                with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31) as now:
+                with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31))) as now:
                     await project(client, frame, visit)
-                    now.return_value = 31.05
+                    now.monotonic.return_value = 31.05
                     current = None if "cues" in payload else frame
                     await project(client, current, visit)
                     await project(client, frame, visit)
@@ -72,9 +128,10 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             [2, "grenadeauthored", [10, 20, 30], 1, .8, malformed], *status[KEY],
         ]}
         playback = ResidentStockExplosionPlayback()
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31))):
+            await complete_explosion_projection(playback, client, frame, visit)
+            await complete_explosion_projection(playback, client, frame, visit)
         client.bridge.command.assert_awaited_once_with(
             RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn,
             "1|grenadeauthored|10.000|20.000|30.000|1.00000|0.80000|" + "|".join(media),
@@ -94,8 +151,9 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         ]}
         playback = ResidentStockExplosionPlayback()
         for now in (31, 31.05, 31.1, 31.15, 31.25, 31.31, 31.4):
-            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
-                await playback.project(client, frame, visit)
+            with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=now))):
+                await complete_explosion_projection(playback, client, frame, visit)
         attempted = [int(row.args[-1].partition("|")[0]) for row in client.bridge.command.await_args_list]
         self.assertEqual(attempted, [7, 8, 9, 7, 8])
         self.assertEqual(list(playback.played), [9, 7, 8])
@@ -114,8 +172,9 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         ]}
         playback = ResidentStockExplosionPlayback()
         for tick in range(12):
-            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31 + tick / 20):
-                await playback.project(client, frame, visit)
+            with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31 + tick / 20))):
+                await complete_explosion_projection(playback, client, frame, visit)
         attempted = [int(row.args[-1].partition("|")[0]) for row in client.bridge.command.await_args_list]
         self.assertEqual(attempted[:8], list(range(1, 9)))
         self.assertEqual(attempted[8:], [1, 2, 3, 4])
@@ -132,11 +191,13 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         playback = ResidentStockExplosionPlayback()
 
         for now, snapshot in ((31, frame), (31.1, None), (31.25, None)):
-            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
-                await playback.project(client, snapshot, visit)
+            with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=now))):
+                await complete_explosion_projection(playback, client, snapshot, visit)
         self.assertEqual(client.bridge.command.await_count, 2)
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31.4):
-            await playback.project(client, frame, visit)
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31.4))):
+            await complete_explosion_projection(playback, client, frame, visit)
         self.assertEqual(client.bridge.command.await_count, 2)
         self.assertEqual(client.bridge.command.await_args_list[0], client.bridge.command.await_args_list[1])
         self.assertEqual(list(playback.played), [7])
@@ -151,18 +212,20 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         frame = {"map": area, "epoch": epoch, "cues": [cue]}
         playback = ResidentStockExplosionPlayback()
         for now in (31, 32.25, 32.4):
-            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
-                await playback.project(client, frame, visit)
+            with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=now))):
+                await complete_explosion_projection(playback, client, frame, visit)
         self.assertEqual(client.bridge.command.await_count, 1)
         self.assertFalse(playback.played)
 
         next_visit = session, "d" * 32, area, pawn
         client.stock_interaction_scope = lambda: next_visit
         client.gameplay_seen = 33
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=33.1):
-            await playback.project(client, None, next_visit)
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=33.1))):
+            await complete_explosion_projection(playback, client, None, next_visit)
             self.assertEqual(client.bridge.command.await_count, 1)
-            await playback.project(client, {**frame, "epoch": next_visit[1]}, next_visit)
+            await complete_explosion_projection(playback, client, {**frame, "epoch": next_visit[1]}, next_visit)
         self.assertEqual(client.bridge.command.await_count, 2)
         self.assertEqual(client.bridge.command.await_args.args[3], next_visit[1])
 
@@ -186,10 +249,11 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             vortex, malformed, blast, grenade, fixed, electrode, invalid_bottle, bottle, bottle, rocket, unknown,
         ]}
         playback = ResidentStockExplosionPlayback()
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
-            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31))):
+            await complete_explosion_projection(playback, client, {**frame, "epoch": "d" * 32}, visit)
             for _ in range(8):
-                await playback.project(client, frame, visit)
+                await complete_explosion_projection(playback, client, frame, visit)
         self.assertEqual(client.bridge.command.await_args_list, [
             call(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                  timeout=.35, update_status=False, skip_if_busy=True)
@@ -220,9 +284,10 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             [6, "wandering", end, 1, .6],
         ]}
         playback = ResidentStockExplosionPlayback()
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31))):
             for _ in range(5):
-                await playback.project(client, frame, visit)
+                await complete_explosion_projection(playback, client, frame, visit)
         self.assertEqual(client.bridge.command.await_args_list, [
             call(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                  timeout=.35, update_status=False, skip_if_busy=True)
@@ -250,10 +315,11 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             [6, "glassthread", point, 1, 1, shape],
         ]}
         playback = ResidentStockExplosionPlayback()
-        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
-            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
+        with patch("tools.silverfish.native_anomaly_effects.time",
+                           SimpleNamespace(monotonic=Mock(return_value=31))):
+            await complete_explosion_projection(playback, client, {**frame, "epoch": "d" * 32}, visit)
+            await complete_explosion_projection(playback, client, frame, visit)
+            await complete_explosion_projection(playback, client, frame, visit)
         client.bridge.command.assert_awaited_once_with(
             RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn,
             "6|glassthread|100.000|25.000|4.000|1.00000|1.00000|30.000|-60.000|0.000|430.000|108.000|25.000|4.000",

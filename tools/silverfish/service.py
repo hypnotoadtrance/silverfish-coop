@@ -9528,7 +9528,7 @@ class Client:
             if mobile := self.gameplay.get(native_anomaly_effects.MOBILE_CANISTERS):
                 await self.mobile_canister_playback.project_resident(self, mobile, visit)
             anomaly_cues = self.gameplay.get(native_anomaly_effects.KEY)
-            if anomaly_cues or self.stock_explosion_playback.pending:
+            if anomaly_cues or self.stock_explosion_playback.pending or self.stock_explosion_playback.task is not None:
                 await self.stock_explosion_playback.project(self, anomaly_cues, visit)
             if electrodes := self.gameplay.get(native_anomaly_effects.ELECTRODE_ROSTER):
                 await self.electrode_playback.project(self, electrodes, visit)
@@ -11226,6 +11226,7 @@ class Client:
                          self.wire_board,
                          self.cooked_meals,
                          self.resident_bags, self.guest_inventory_bootstrap, self.projectile_prop_acks, self.hurt_playback,
+                         self.stock_explosion_playback,
                          self.guest_personal_actions):
                 if view is not None:
                     cleanup.push_async_callback(view.close)
@@ -11294,6 +11295,7 @@ class Client:
             else:
                 self.update_map_package_check(None)
                 await self.cancel_gameplay_snapshot()
+                await self.stock_explosion_playback.close()
                 if pause_exit is not None:
                     await pause_exit.poll(self.reconnect_pause_scope(), self.leave_reconnecting)
             if self.stopping:
