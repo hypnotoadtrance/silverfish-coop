@@ -543,8 +543,14 @@ class HostSnapshots:
         current = reply["gameplay"]
         scope = _scope(reply)
         key = guest, character
-        previous = next((snapshot for snapshot in self._peers.get(key, ())
+        history = self._peers.get(key, ())
+        previous = next((snapshot for snapshot in history
                          if snapshot.revision == base and snapshot.scope == scope), None)
+        offered = history[0] if history else None
+        # If a retry produces the same view, keep the revision that may already
+        # be on its way to the guest. The acknowledged base still determines the wire patch.
+        latest = (offered if offered is not None and offered is not previous
+                  and offered.scope == scope and _same_value(offered.gameplay, current) else None)
         cached = None
         if previous:
             old = previous.gameplay
@@ -589,13 +595,14 @@ class HostSnapshots:
                                          journal_updates=journal_updates, pickup_updates=pickup_updates)
             rosters = _extract_rosters(old, changed, scope) if roster_updates else {}
             if rows or fields or rosters or len(changed) + len(removed) < len(current):
-                cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
-                if rows:
-                    _apply_rows(cached, _copy_frame(rows))
-                if fields:
-                    _apply_fields(cached, _copy_frame(fields))
-                if rosters:
-                    cached.update(_copy_frame({section: current[section] for section in rosters}))
+                if latest is None:
+                    cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
+                    if rows:
+                        _apply_rows(cached, _copy_frame(rows))
+                    if fields:
+                        _apply_fields(cached, _copy_frame(fields))
+                    if rosters:
+                        cached.update(_copy_frame({section: current[section] for section in rosters}))
                 reply[BASE] = previous.revision
                 reply[DELTA] = {"changed": changed, "removed": removed}
                 if health_sequence is not None:
@@ -622,12 +629,14 @@ class HostSnapshots:
             reply[DEVICE_STATE_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
-        if self._revision_serial == 0xFFFFFFFF:
-            self._revision_prefix = uuid.uuid4().hex[:24]
-            self._revision_serial = 0
-        self._revision_serial += 1
-        revision = reply[REVISION] = f"{self._revision_prefix}{self._revision_serial:08x}"
-        latest = _Snapshot(revision, scope, _copy_frame(current) if cached is None else cached)
+        if latest is None:
+            if self._revision_serial == 0xFFFFFFFF:
+                self._revision_prefix = uuid.uuid4().hex[:24]
+                self._revision_serial = 0
+            self._revision_serial += 1
+            revision = f"{self._revision_prefix}{self._revision_serial:08x}"
+            latest = _Snapshot(revision, scope, _copy_frame(current) if cached is None else cached)
+        reply[REVISION] = latest.revision
         # Interactions can cancel an in-flight reply. Keep the acknowledged
         # base available until the guest confirms a newer one.
         self._peers[key] = (latest, previous) if previous else (latest,)

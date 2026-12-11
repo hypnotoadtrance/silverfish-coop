@@ -1307,6 +1307,41 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         changed_shape = send("guest", guest.base, fire)
         self.assertEqual(guest.read(changed_shape), {section: fire})
 
+    def test_repeated_snapshot_retains_the_revision_of_the_first_identical_reply(self):
+        snapshot = gameplay_snapshot
+        host, guest = snapshot.HostSnapshots(), snapshot.ClientSnapshots()
+        epoch = "a" * 32
+        gameplay = {"shared_wallet": 5, "static": {"actors": [uuid.uuid5(uuid.NAMESPACE_DNS, str(i)).hex
+                                                            for i in range(128)]}}
+
+        def encode(base, wallet, *, visit=epoch):
+            reply = host.encode("guest", "scout", base, {
+                "ok": True, "zone_epoch": visit, "zone": OBSERVATORY, "viewer_role": "guest",
+                "travel_in_progress": False, "gameplay": {**gameplay, "shared_wallet": wallet},
+            }, field_updates=snapshot.DEVICE_STATE_LEVEL)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], len(wire)
+
+        full, full_size = encode("", 5)
+        duplicated_full, _ = encode("", 5)
+        self.assertEqual(full[snapshot.REVISION], duplicated_full[snapshot.REVISION])
+        self.assertEqual(guest.read(full), gameplay)
+
+        first, _ = encode(guest.base, 6)
+        retry, _ = encode(guest.base, 6)
+        self.assertEqual(first[snapshot.REVISION], retry[snapshot.REVISION])
+        self.assertEqual(first[snapshot.DELTA], retry[snapshot.DELTA])
+        # The first reply can still be the one that reached the guest.
+        self.assertEqual(guest.read(first), {**gameplay, "shared_wallet": 6})
+        followup, followup_size = encode(guest.base, 7)
+        self.assertIn(snapshot.DELTA, followup)
+        self.assertLess(followup_size, full_size)
+        self.assertEqual(guest.read(followup), {**gameplay, "shared_wallet": 7})
+
+        other, _ = encode(guest.base, 7, visit="b" * 32)
+        self.assertNotIn(snapshot.DELTA, other)
+        self.assertNotEqual(other[snapshot.REVISION], followup[snapshot.REVISION])
+
     def test_crate_item_delta_preserves_exact_order_and_acknowledged_baseline(self):
         snapshot = gameplay_snapshot
         host = snapshot.HostSnapshots()
