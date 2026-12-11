@@ -96,7 +96,7 @@ def parse_item_reply(raw, fields):
     row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
     identity = (ITEM_REPLY, "1", fields[0], *fields[2:9])
     if len(row) != 12 or tuple(row[:10]) != identity:
-        raise RuntimeError("The stock merchant item receipt did not match the visit and item")
+        raise LocalCommandReplyUnavailable("The stock merchant item receipt did not match the visit and item")
     if row[10:] != ["accepted", "-"]:
         raise RuntimeError(row[11] or "The native stock merchant item update failed")
     return {"guid": fields[8]}
@@ -432,16 +432,17 @@ class ShopView:
 
         # The host already settled the trade. The native item operations accept the
         # exact resulting row (or confirmed absence), so replay only the local update.
-        for attempt in range(2):
-            await native_menu_transaction.wait_for_visit(client, expected, private_save)
+        delay = .05
+        while True:
+            await native_menu_transaction.wait_for_visit(client, expected, private_save, timeout=None)
             try:
                 await client.bridge.command(PROJECT_ITEM, session, visit, area, private_save, pawn,
-                                            kind, guid, item_class, str(quantity), *details, timeout=3)
+                                            kind, guid, item_class, str(quantity), *details, timeout=3, skip_if_busy=True)
             except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
-                if attempt:
-                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, .4)
             else:
-                await native_menu_transaction.wait_for_visit(client, expected, private_save)
+                await native_menu_transaction.wait_for_visit(client, expected, private_save, timeout=None)
                 return
 
     async def _settle_unload(self, client, scope, operation, event, guid, rounds):

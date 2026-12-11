@@ -498,6 +498,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         host.store = Mock()
         host.guest = {"guest_id": "peer", "character_id": GUEST, "lease_id": "lease", "disconnected": None}
         host.members = Mock(grace_seconds=90)
+        host.released_trade_seats = {"peer": "released", "other-peer": "other-seat"}
         member = SimpleNamespace(character_id=GUEST, entered=True, binding=None)
         host.members.get.return_value = member
         host.members.disconnect.return_value = member
@@ -511,6 +512,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         host.store.disconnect.assert_called_once_with("lease")
         MultiHost.disconnected(host, "peer")
         host.members.disconnect.assert_called_once_with("peer", intentional=False)
+        self.assertEqual(host.released_trade_seats, {"other-peer": "other-seat"})
         self.assertEqual([call.args for call in host.interrupt_departure_reports.call_args_list], [(GUEST,), (GUEST,)])
         host.checkpoint.assert_not_called()
 

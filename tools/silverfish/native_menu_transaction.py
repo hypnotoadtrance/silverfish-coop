@@ -11,7 +11,8 @@ _BUSY_DELAYS = (.05, .1, .2)
 async def wait_for_visit(client, visit, save, *, screen=None, timeout=8):
     session, epoch, area, pawn = visit
     async with asyncio.timeout(timeout):
-        while client.last_game.get("save_scope") == save and (screen is None or screen()):
+        while (not getattr(client, "stopping", False) and client.last_game.get("save_scope") == save
+               and (screen is None or screen())):
             authenticated = client.stock_interaction_scope()
             if authenticated == visit:
                 return

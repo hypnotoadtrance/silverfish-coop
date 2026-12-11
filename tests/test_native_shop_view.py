@@ -433,7 +433,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         view = ShopView()
         await view._project_transfer(client, scope, "sell", guid, {"native_finite_sale": proof})
         command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
-                                         "remove", guid, BALL_AMMO, "4", "4", timeout=3)
+                                         "remove", guid, BALL_AMMO, "4", "4", timeout=3, skip_if_busy=True)
         with self.assertRaisesRegex(ValueError, "did not match the item"):
             await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
         self.assertEqual(command.await_count, 1)
@@ -555,7 +555,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(view.task, 2)
         self.assertEqual(request.await_args_list, [request.await_args] * 4)
         command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save,
-                                         pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)", timeout=3)
+                                         pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)", timeout=3,
+                                         skip_if_busy=True)
         self.assertFalse(view.mutation_pending(client, visit))
 
     async def test_committed_trade_retries_only_the_same_local_inventory_update(self):
@@ -575,7 +576,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                              "inventory_row": dict(item, text="(Exact=Four)")}}
         for error in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
             with self.subTest(error=error):
-                command = AsyncMock(side_effect=[error("local update reply failed"), {"guid": guid}])
+                command = AsyncMock(side_effect=[error("local update reply failed") for _ in range(3)] +
+                                                [{"guid": guid}])
                 client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
                                          bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID),
                                          stock_interaction_scope=Mock(return_value=visit), control=Mock(),
@@ -587,8 +589,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 client.gameplay_action.assert_awaited_once()
                 self.assertEqual(client.gameplay_action.await_args.args[0], "native-finite-shop-buy")
                 render.assert_awaited_once()
-                self.assertEqual(command.await_count, 2)
-                self.assertEqual(command.await_args_list[0], command.await_args_list[1])
+                self.assertEqual(command.await_args_list, [command.await_args] * 4)
                 self.assertEqual(command.await_args.args, (native_shop_view.PROJECT_ITEM, session, epoch, area, save,
                                                          pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)"))
 
@@ -667,7 +668,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         view = ShopView()
         await view._project_transfer(client, scope, "sell", guid, result)
         command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
-                                         "reduce", guid, BALL_AMMO, "4", "10", remainder["text"], timeout=3)
+                                         "reduce", guid, BALL_AMMO, "4", "10", remainder["text"], timeout=3,
+                                         skip_if_busy=True)
 
     def test_resident_item_reply_is_bound_to_visit_and_guid(self):
         fields = ("a" * 32, native_shop_view.PROJECT_ITEM, "b" * 32, "c" * 32, GUNSMITH,
