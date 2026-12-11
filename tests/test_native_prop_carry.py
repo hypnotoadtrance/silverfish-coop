@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import uuid
 from pathlib import Path
@@ -366,7 +367,7 @@ class ReleaseHandoffTests(unittest.IsolatedAsyncioTestCase):
                 carry.parse_local_reply(wrong, request)
 
     async def test_a_refused_dynamic_prop_grab_clears_the_predicted_local_grip(self):
-        bridge = SimpleNamespace(command=AsyncMock(), input_namespace=uuid.NAMESPACE_URL)
+        bridge = SimpleNamespace(command=AsyncMock(), input_namespace=uuid.NAMESPACE_URL, local_bridge=None)
         gameplay_action = AsyncMock(side_effect=RuntimeError("native_prop_carry_stock_target_unavailable"))
         guest = carry.Guest(SimpleNamespace(bridge=bridge, gameplay_action=gameplay_action, control=Mock()))
         guest.epoch = "a" * 32
@@ -476,6 +477,72 @@ class ReleaseHandoffTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestPoseTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_grip_keeps_the_host_lease_alive_while_the_grab_reply_is_delayed(self):
+        epoch = "a" * 32
+        area, pawn, character = "/Game/Test", "local pawn", "guest"
+        save = "b" * 32
+        scope = ("session", epoch, area, pawn)
+        placement = f"{area}.Test:PersistentLevel.Prop_ScrapWood_C_7"
+        actor = f"Prop_ScrapWood_C {placement}"
+        clock = Mock(return_value=2.0)
+        authority = SimpleNamespace(zone_epoch=epoch, last_game={"map": area}, control=Mock())
+        host = carry.Host(authority)
+        claimed, release = asyncio.Event(), asyncio.Event()
+        poses = Mock(return_value=True)
+
+        async def execute(_action, lease, reported_pawn, edge, number, *_target, timeout):
+            proof = dict(lease=lease, sequence=int(number), edge=edge, actor=actor, pawn=reported_pawn)
+            return {"map": area, "sequence": 20, carry.PROOF: proof, carry.HELD: {}}
+
+        authority_bridge = SimpleNamespace(command=AsyncMock(side_effect=execute),
+                                           local_bridge=SimpleNamespace(publish_prop_poses=poses))
+
+        async def action(name, operation, target):
+            self.assertEqual(name, carry.ACTION)
+            result = await host.operate(authority_bridge, character, target)
+            claimed.set()
+            await release.wait()
+            return result
+
+        def send(frame):
+            host.apply_pose(authority_bridge, character, *carry.unpack_pose(frame))
+            return True
+
+        bridge = SimpleNamespace(command=AsyncMock(), input_namespace=uuid.NAMESPACE_URL,
+                                 local_bridge=SimpleNamespace(local_prop_pose_available=True))
+        game = {"state": "connected", "map": area, "save_scope": save, "pawns": {"local": {"name": pawn}}}
+        service = SimpleNamespace(
+            bridge=bridge, last_game=game, gameplay_action=action, gameplay={carry.POSE_DATAGRAM: True},
+            transport=SimpleNamespace(game_access=True, send_prop_pose=Mock(side_effect=send)),
+            zone_epoch=epoch, expected_zone=area, needs_travel=False, server_transitioning=False,
+            stock_interaction_scope=lambda: scope,
+        )
+        guest = carry.Guest(service)
+        guest.epoch = epoch
+        grab = dict(edge="grab", sequence=4, pawn=pawn, pose=(400, 0, 100, 20, 0), placement=placement,
+                    class_path="/Game/Assets/Prop_ScrapWood.Prop_ScrapWood_C")
+        frame = b"local pawn\t4\t400\t100\t80\t0\t45\t0"
+        with (patch.object(carry, "time", SimpleNamespace(monotonic=clock)),
+              patch.object(host, "_pawn", return_value=pawn)):
+            task = asyncio.create_task(guest._operate(grab))
+            try:
+                await asyncio.wait_for(claimed.wait(), .5)
+                self.assertIsNone(guest.lease)
+                for now in (2.6, 3.2, 3.8):
+                    clock.return_value = now
+                    guest._forward_local_pose(frame, now)
+                self.assertGreater(host.holders[character]["deadline"], 3.8)
+                self.assertEqual(poses.call_count, 3)
+                game["save_scope"] = "c" * 32
+                guest._forward_local_pose(frame, 3.9)
+                self.assertEqual(poses.call_count, 3)
+                game["save_scope"] = save
+            finally:
+                release.set()
+                await task
+        self.assertEqual(guest.lease, host.holders[character]["lease"])
+        self.assertEqual(guest.grab, 4)
+
     async def test_memory_carry_edges_dispatch_before_snapshots_and_reject_stale_scope(self):
         area, epoch, pawn = "/Game/Classes/Maps/Test", "a" * 32, "local pawn"
         scope = ("host", epoch, area, pawn)

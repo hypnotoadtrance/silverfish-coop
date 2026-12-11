@@ -449,6 +449,7 @@ class Guest:
         self.service = service
         self.epoch = None
         self.lease = self.grab = None
+        self.pending_grab = None
         self.seen = self.sample = 0
         self.next_pose = 0
         self.last_pose = None
@@ -486,11 +487,22 @@ class Guest:
         elif edge != "grab" and service.gameplay.get(RELEASE_POSE) is True and "release_pose" in row:
             suffix = tuple(str(value) for value in row["release_pose"])
         target = "@".join((self.epoch, lease, edge, str(number), str(pitch), str(yaw), *suffix))
+        pending = None
+        if edge == "grab" and self.has_local_pose_stream and service.gameplay.get(POSE_DATAGRAM) is True:
+            scope = service.stock_interaction_scope()
+            save = service.last_game.get("save_scope")
+            if scope and scope[1] == self.epoch and scope[3] == row.get("pawn") and _token(save):
+                pending = self.pending_grab = (scope, save, lease, number)
+                # The host will accept poses only after it acquires this exact lease.
+                self.local_pose_ready.set()
         try:
             requested = time.monotonic()
             returned = await service.gameplay_action(ACTION, operation, target)
+            if pending is not None and not self._current_pending_grab(pending):
+                return
             proof = returned.get(PROOF, {})
-            if proof.get("sequence") != number or edge == "grab" and proof.get("runtime") != row.get("runtime"):
+            if (proof.get("sequence") != number or edge == "grab" and proof.get("runtime") != row.get("runtime")
+                    or pending is not None and (proof.get("lease"), proof.get("edge")) != (lease, "grab")):
                 raise ValueError("The host action did not match the stock carry")
             self.lease, self.grab = (lease, number) if edge == "grab" else (None, None)
             if self.lease:
@@ -528,11 +540,16 @@ class Guest:
             self.filter_actor = None
             self.filter_placed = False
             service.control.event("native_prop_carry_refused", edge=edge, reason=str(error))
-            if edge == "grab":
+            if edge == "grab" and (pending is None or self._current_pending_grab(pending)):
                 try:
                     await service.bridge.command(REFUSE, str(number), timeout=2)
                 except (OSError, ValueError, RuntimeError) as failure:
                     service.control.event("native_prop_carry_local_release_failed", reason=str(failure))
+        finally:
+            if pending is not None and self.pending_grab is pending:
+                self.pending_grab = None
+                if self.lease is None:
+                    self.local_pose_ready.clear()
 
     async def _pose(self, target):
         request = dict(action=AIM, operation_id=uuid.uuid4().hex, target=target, zone_epoch=self.service.zone_epoch)
@@ -585,17 +602,18 @@ class Guest:
         self.filter_version = version
         self.filter_job = asyncio.create_task(self._arm_filter(confirmation, local_actor, seen))
 
-    def _send_pose(self, position, now, interval, solved=()):
+    def _send_pose(self, position, now, interval, solved=(), *, lease=None):
         service = self.service
+        lease = self.lease if lease is None else lease
         if (now < self.next_pose or self.pose is not None and not self.pose.done()
                 or not solved and position == self.last_pose and now < self.pose_heartbeat):
             return
         self.next_pose, self.sample = now + interval, self.sample + 1
         if service.gameplay.get(POSE_DATAGRAM) is True:
-            if not service.transport.send_prop_pose(pack_pose(self.epoch, self.lease, self.sample, position, solved)):
+            if not service.transport.send_prop_pose(pack_pose(self.epoch, lease, self.sample, position, solved)):
                 return
         else:
-            target = "@".join((self.epoch, self.lease, str(self.sample), *(f"{axis:.1f}" for axis in position)))
+            target = "@".join((self.epoch, lease, str(self.sample), *(f"{axis:.1f}" for axis in position)))
             self.pose = asyncio.create_task(self._pose(target))
         self.last_pose, self.pose_heartbeat = position, now + .45
 
@@ -603,31 +621,40 @@ class Guest:
     def has_local_pose_stream(self):
         return getattr(self.service.bridge.local_bridge, "local_prop_pose_available", False)
 
+    def _current_pending_grab(self, pending):
+        scope, save, _, _ = pending
+        return (self.pending_grab is pending and self.service.stock_interaction_scope() == scope
+                and self.service.last_game.get("save_scope") == save)
+
     def _forward_local_pose(self, frame, now):
         service, game = self.service, self.service.last_game
-        if (not frame or self.epoch is None or self.epoch != service.zone_epoch or not self.lease
+        if (not frame or self.epoch is None or self.epoch != service.zone_epoch
                 or not service.transport.game_access or service.gameplay.get(POSE_DATAGRAM) is not True
                 or game.get("state") != "connected" or game.get("map") != service.expected_zone
                 or service.needs_travel or service.server_transitioning):
             return
+        lease, serial = self.lease, self.grab
+        if (pending := self.pending_grab) is not None and self._current_pending_grab(pending):
+            _, _, lease, serial = pending
+        if lease is None:
+            return
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         try:
             fields = frame.decode("ascii").split("\t")
-            if len(fields) not in (8, 20) or fields[0] != pawn or _serial(fields[1]) != self.grab:
+            if len(fields) not in (8, 20) or fields[0] != pawn or _serial(fields[1]) != serial:
                 return
             position = _numbers(fields[2:8], _POSE_LIMITS)
             solved = _numbers(fields[8:], _RELEASE_LIMITS) if len(fields) == 20 else ()
         except ValueError:
             return
         self.last_local_sample = now
-        self._send_pose(position, now, _LOCAL_POSE_INTERVAL, solved)
+        self._send_pose(position, now, _LOCAL_POSE_INTERVAL, solved, lease=lease)
 
     async def stream_local_poses(self):
         mailbox = self.service.bridge.local_bridge
         while not self.service.stopping:
             await self.local_pose_ready.wait()
-            if self.lease:
-                self._forward_local_pose(mailbox.take_local_prop_pose(), time.monotonic())
+            self._forward_local_pose(mailbox.take_local_prop_pose(), time.monotonic())
             await asyncio.sleep(_LOCAL_POSE_INTERVAL)
 
     def _dispatch(self, records, pawn):
@@ -679,6 +706,7 @@ class Guest:
                 task.cancel()
         self.action = self.pose = None
         self.lease = self.grab = None
+        self.pending_grab = None
         self.local_pose_ready.clear()
         self.filter_actor = self.filter_job = None
         self.filter_placed = False
