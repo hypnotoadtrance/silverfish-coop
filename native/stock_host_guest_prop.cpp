@@ -243,10 +243,13 @@ namespace
         auto* handle = grip.handle.Get();
         auto* body = grip.body.Get();
         auto* current_holder = object_field(actor, STR("Holding Actor"));
+        // A retiring pawn can remain in the prop's stock property after a normal weak lookup drops it.
+        // Compare the original weak identity without invoking anything on that pawn.
+        const bool another_holder = live(current_holder) && current_holder != grip.pawn.GetEvenIfUnreachable();
         return (!actor || !live(pawn) || object_field(pawn, STR("HeldObject")) != actor) &&
             (!body || !live(handle) || object_field(handle, STR("GrabbedComponent")) != body) &&
             (grip.corpse || grip.flare || grip.stock_item || !live(actor) ||
-             (live(current_holder) ? current_holder != pawn : flag(actor, STR("BeingHeld")) == false));
+             another_holder || (!current_holder && flag(actor, STR("BeingHeld")) == false));
     }
 
     int remaining(const Grip& grip, Clock::time_point now)
@@ -573,7 +576,7 @@ namespace
         }
         catch (const std::exception&) { return false; }
         return lifetime.Get() == actor && flag(actor, STR("BeingHeld")) == false &&
-            !live(object_field(actor, STR("Holding Actor")));
+            !object_field(actor, STR("Holding Actor"));
     }
 
     bool disown_or_drop(Grip& grip, U::UWorld* world)
@@ -587,7 +590,8 @@ namespace
         auto* handle = grip.handle.Get();
         auto* pawn = grip.pawn.Get();
         auto* current_holder = object_field(actor, STR("Holding Actor"));
-        if (!same_body(grip, world) || (live(current_holder) && current_holder != pawn)) return false;
+        if (!same_body(grip, world) || (live(current_holder) && current_holder != grip.pawn.GetEvenIfUnreachable()))
+            return false;
         if (live(pawn) && object_field(pawn, STR("HeldObject")) == actor)
         {
             // A native disconnect can clear one side of the constraint first.
@@ -602,7 +606,7 @@ namespace
         if (live(handle) && object_field(handle, STR("GrabbedComponent")) == body &&
             !engine::invoke_empty(handle, STR("/Script/Engine.PhysicsHandleComponent:ReleaseComponent"))) return false;
         if (!grip.corpse && !grip.flare && !grip.stock_item &&
-            flag(actor, STR("BeingHeld")) != false && !release_orphan_prop(actor))
+            (current_holder || flag(actor, STR("BeingHeld")) != false) && !release_orphan_prop(actor))
             return false;
         engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
         return free_grip(grip);
