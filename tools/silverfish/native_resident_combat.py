@@ -127,6 +127,11 @@ class DigInput(native_inventory_layout.PersonalInput):
     action = DIG
     result_key = "native_resident_dig_contact"
     body_key = "contact"
+    first_retry_delay = _FIRST_IMPACT_RETRY
+
+    @property
+    def required_equipment(self) -> str:
+        return self.body.partition("|")[0]
 
 
 class ReloadInput(native_inventory_layout.PersonalInput):

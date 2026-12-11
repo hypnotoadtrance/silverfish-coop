@@ -33,6 +33,7 @@ _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScra
 _RESIDENT_GUEST = "native_resident_guest_status"
 _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
 _PERSONAL_RETRY_DELAY = .75
+_EQUIPMENT_WAIT_SECONDS = 2.0
 _ROOM_CONTACT_RETRY_DELAY = .05
 _DIALOGUE_TEMPLATE_ATTEMPTS = 3
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
@@ -185,6 +186,10 @@ class PersonalInput:
         session, visit, save_scope, _, pawn = self.scope
         kind = self.action.removeprefix("native-resident-")
         return uuid.uuid5(namespace, f"{session}:{visit}:{save_scope}:{pawn}:{kind}:{self.sequence}").hex
+
+    @property
+    def required_equipment(self) -> str | None:
+        return None
 
     @property
     def target(self) -> str:
@@ -347,6 +352,7 @@ class GuestPersonalActions:
         self._waiting_for_template = False
         self._bypass = None
         self._bypass_retry_at = 0.0
+        self._equipment_wait = None
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -373,6 +379,7 @@ class GuestPersonalActions:
         self._waiting_for_template = False
         self._bypass = None
         self._bypass_retry_at = 0.0
+        self._equipment_wait = None
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -381,6 +388,24 @@ class GuestPersonalActions:
         if self._waiting_for_template:
             return any(not record.affects_quest_journal for record in self.pending)
         return bool(self.pending)
+
+    def permits_equipment_selection(self, client, guid: str) -> bool:
+        if not self.inventory_pending:
+            return True
+        record = self._bypass or self.pending[0]
+        return record.required_equipment == guid and self.current_scope(client) == record.scope
+
+    def _waiting_for_equipment(self, client, record: PersonalInput) -> bool:
+        if not record.required_equipment or self.current_scope(client) != record.scope:
+            return False
+        selection = client.last_game.get("native_guest_equipment_selection", {})
+        if (selection.get("map"), selection.get("pawn"), selection.get("guid")) != (
+                *record.scope[3:], record.required_equipment):
+            return False
+        now = time.monotonic()
+        if self._equipment_wait is None or self._equipment_wait[0] is not record:
+            self._equipment_wait = record, now + _EQUIPMENT_WAIT_SECONDS
+        return now < self._equipment_wait[1]
 
     def _next_report(self, now):
         # Finish an independent report before resuming the original queue.
@@ -485,7 +510,8 @@ class GuestPersonalActions:
             if reason == "native_weapon_contact_room_pending":
                 # Retry at the network tick interval while the host's room wait is active.
                 return _ROOM_CONTACT_RETRY_DELAY
-            if reason in _RETRYABLE:
+            if reason in _RETRYABLE or (reason == "stock_guest_dig_equipment_changed"
+                                        and self._waiting_for_equipment(client, record)):
                 return True
             if record.quest_activation and reason == "stock_dialogue_template_pending":
                 self.dialogue_template_attempts += 1

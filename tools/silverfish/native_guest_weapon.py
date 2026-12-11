@@ -245,7 +245,7 @@ async def select_equipment(host, bridge, character: str, target: str | None, ope
             host.stopping = True
 
 
-async def service_equipment_selection(client, active: bool) -> None:
+async def service_equipment_selection(client, active: bool, *, pending_actions=None) -> None:
     from . import native_gold
 
     proof = client.last_game.get("native_guest_equipment_selection", {})
@@ -259,6 +259,10 @@ async def service_equipment_selection(client, active: bool) -> None:
         return
     selection = visit, sequence
     if client.last_equipment_selection == selection:
+        return
+    # A shovel report can arrive before the matching held-item update.
+    # Inventory mutations ahead of the dig still keep their stock ordering.
+    if pending_actions is not None and not pending_actions.permits_equipment_selection(client, guid):
         return
     retry, available = client.equipment_selection_retry
     if retry == selection and time.monotonic() < available:

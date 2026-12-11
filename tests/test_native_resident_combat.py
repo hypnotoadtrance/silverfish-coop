@@ -176,6 +176,93 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dispatch.await_args.args[1][-2:], (record.body, f"op:{operation}"))
                 self.assertEqual(retain.await_count, 5)
 
+    async def test_dig_waits_briefly_for_its_matching_equipment_report(self):
+        scope = SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN
+        record = combat.DigInput(scope, 1, DIG_CONTACT)
+        selection = {"sequence": 7, "map": AREA, "pawn": PAWN, "guid": GUID}
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": scope[2],
+                       "native_guest_equipment_selection": selection},
+            stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, PAWN),
+            invite={"character_id": OWNER}, control=Mock(),
+            bridge=SimpleNamespace(input_namespace=UUID(OWNER)),
+            gameplay_action=AsyncMock(side_effect=combat.party.RuleError("stock_guest_dig_equipment_changed")),
+        )
+        relay = layout.GuestPersonalActions()
+        clock = Mock(return_value=10.)
+        with patch.object(layout, "time", SimpleNamespace(monotonic=clock)):
+            self.assertTrue(await relay._send(client, record))
+            clock.return_value = 11.
+            self.assertTrue(await relay._send(client, record))
+            client.last_game["native_guest_equipment_selection"] = {**selection, "guid": "C" * 32}
+            self.assertFalse(await relay._send(client, record))
+            client.last_game["native_guest_equipment_selection"] = selection
+            clock.return_value = 12.
+            self.assertFalse(await relay._send(client, record))
+        self.assertEqual([request.args for request in client.gameplay_action.await_args_list],
+                         [(combat.DIG, record.operation(UUID(OWNER)), record.target)] * 4)
+
+    async def test_pending_dig_allows_its_equipment_report_to_reach_host(self):
+        scope = SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        record = combat.DigInput(scope, 1, DIG_CONTACT)
+        selection = {"sequence": 7, "map": AREA, "pawn": PAWN, "guid": GUID}
+        current_tool = None
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        state = combat.HostCombat()
+        weapon = combat.native_guest_weapon
+
+        async def deliver(action, operation, target):
+            nonlocal current_tool
+            if action == weapon.SELECT_EQUIPMENT:
+                current_tool = target.partition("@")[2]
+                return {"native_guest_weapon": {"guid": current_tool, "status": "equipped"}}
+            return await state.apply(host, bridge, "peer", OWNER, operation, target, action)
+
+        async def stock_command(_bridge, command, _recovery, **_kwargs):
+            self.assertEqual(command[-2], DIG_CONTACT)
+            if current_tool != GUID:
+                return {"status": "stock_guest_dig_equipment_changed"}
+            return {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "-"}
+
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": scope[2], "map": AREA,
+                       "pawns": {"local": {"name": PAWN}}, "native_guest_equipment_selection": selection},
+            stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, PAWN),
+            host_session=SESSION, zone_epoch=EPOCH, expected_zone=AREA, stopping=False,
+            last_equipment_selection=None, equipment_selection_retry=(None, 0.),
+            invite={"character_id": OWNER}, control=Mock(),
+            bridge=SimpleNamespace(input_namespace=UUID(OWNER)),
+            gameplay_action=AsyncMock(side_effect=deliver),
+        )
+        relay = layout.GuestPersonalActions()
+        relay.pending.extend((layout.LayoutInput(scope, 1, f"0:-:{GUID}"), record))
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=stock_command)) as dispatch,
+        ):
+            await weapon.service_equipment_selection(client, True, pending_actions=relay)
+            client.gameplay_action.assert_not_awaited()
+            relay.pending.popleft()
+            self.assertTrue(await relay._send(client, record))
+            client.last_game["native_guest_equipment_selection"] = {**selection, "guid": "C" * 32}
+            await weapon.service_equipment_selection(client, True, pending_actions=relay)
+            self.assertIsNone(current_tool)
+            client.last_game["native_guest_equipment_selection"] = selection
+            await weapon.service_equipment_selection(client, True, pending_actions=relay)
+            self.assertEqual(current_tool, GUID)
+            self.assertFalse(await relay._send(client, record))
+            self.assertFalse(await relay._send(client, record))
+        first, selected, retry, replay = (call.args for call in client.gameplay_action.await_args_list)
+        self.assertEqual(first, retry)
+        self.assertEqual(first, replay)
+        self.assertEqual(selected[0], weapon.SELECT_EQUIPMENT)
+        self.assertEqual(dispatch.await_count, 2)
+
     async def test_reload_report_preserves_large_typed_stack_transfers(self):
         ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
         stacks = ";".join(f"{index:032X},2,1" for index in range(1, 65))
