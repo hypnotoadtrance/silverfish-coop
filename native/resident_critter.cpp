@@ -135,11 +135,18 @@ namespace
         return nullptr;
     }
 
-    bool collectible(U::UObject* actor, U::UWorld* expected, int local_role)
+    bool body_in_level(U::AActor* actor, U::UWorld* expected, bool require_visible)
     {
-        if (!engine::live_actor(actor, expected) || role(actor) != local_role ||
-            !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), expected))
-            return false;
+        // Streamed actors can report the sublevel asset world through GetWorld.
+        // The active world still owns their loaded level.
+        return engine::live(actor) && engine::flag(actor, STR("bActorIsBeingDestroyed")) == false &&
+            (require_visible ? silverfish::native_zone::visible_actor_level(actor, expected)
+                             : silverfish::native_zone::loaded_actor_level(actor, expected));
+    }
+
+    bool collectible(U::AActor* actor, U::UWorld* expected, int local_role)
+    {
+        if (!body_in_level(actor, expected, true) || role(actor) != local_role) return false;
         auto* health = engine::member<U::FDoubleProperty>(actor, STR("Health"));
         const auto value = health ? health->GetPropertyValueInContainer(actor) : 0.;
         return std::isfinite(value) && value > 0.;
@@ -205,7 +212,7 @@ namespace
             visit.references.contains(actor) || visit.pending.size() >= capacity) return;
         if (is_host() ? !visit.base.Get() || !actor->IsA(static_cast<U::UClass*>(visit.base.Get())) : !marker(actor))
             return;
-        if (actor->GetWorld() != world()) return;
+        if (is_host() ? !body_in_level(actor, world(), false) : actor->GetWorld() != world()) return;
         if (std::ranges::any_of(visit.pending, [actor](const auto& row) { return row.actor.Get() == actor; })) return;
         const auto now = Clock::now();
         visit.pending.push_back({actor, now, now + registration_lifetime});
@@ -342,7 +349,7 @@ namespace
 
     bool live_binding(const Binding& binding, U::UWorld* expected)
     {
-        auto* body = binding.actor.Get();
+        auto* body = U::Cast<U::AActor>(binding.actor.Get());
         auto* identity = binding.marker.Get();
         return marker(identity) && engine::live_actor(identity, expected) &&
             engine::object_field(identity, STR("Owner")) == body &&
@@ -425,7 +432,8 @@ void critter::observe(const observation::Snapshot& snapshot, observation::Seat s
         auto pending = visit.pending.front();
         visit.pending.pop_front();
         auto* actor = U::Cast<U::AActor>(pending.actor.Get());
-        if (!engine::live_actor(actor, snapshot.world) || now >= pending.expires) continue;
+        if (now >= pending.expires ||
+            (is_host() ? !body_in_level(actor, snapshot.world, false) : !engine::live_actor(actor, snapshot.world))) continue;
         if (now >= pending.retry)
         {
             if (enroll(actor, snapshot.world)) continue;
@@ -505,7 +513,7 @@ silverfish::loot_escrow::ClaimResult critter::claim(U::UWorld* expected, U::UObj
     const auto found = visit.entries.find(*id);
     if (found == visit.entries.end() || found->second.claimed)
         return {false, "native_placed_pickup_already_claimed"};
-    auto* actor = found->second.actor.Get();
+    auto* actor = U::Cast<U::AActor>(found->second.actor.Get());
     if (!live_binding(found->second, expected) || !visible(actor, false, true) || found->second.recipe->wire_item != item)
         return {false, "native_critter_source_unavailable"};
     auto* type = engine::find<U::UClass>(found->second.recipe->cargo);
@@ -533,8 +541,8 @@ silverfish::loot_escrow::ClaimResult critter::claim(U::UWorld* expected, U::UObj
     {
         if (auto committed = visit.entries.find(*id); committed != visit.entries.end() && committed->second.actor.Get() == actor)
             committed->second.claimed = true;
-        if (original.Get() == actor && current(expected) && engine::live_actor(actor, expected))
-            static_cast<U::AActor*>(actor)->K2_DestroyActor();
+        if (original.Get() == actor && current(expected) && body_in_level(actor, expected, false))
+            actor->K2_DestroyActor();
     }
     return result;
 }
@@ -547,7 +555,8 @@ bool critter::retire(U::UWorld* expected, std::string_view occurrence, std::stri
     const auto found = visit.entries.find(*id);
     if (found == visit.entries.end()) return true; // The host's actor removal may already have arrived.
     if (found->second.recipe->wire_item != item) return false;
-    if (auto* actor = found->second.actor.Get(); engine::live_actor(actor, expected) && role(actor) == 1)
+    if (auto* actor = U::Cast<U::AActor>(found->second.actor.Get());
+        body_in_level(actor, expected, false) && role(actor) == 1)
     {
         if (!set_visible(actor, true, false)) return false;
         found->second.claimed = true;
