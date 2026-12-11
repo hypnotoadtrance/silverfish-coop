@@ -60,6 +60,7 @@ _MAX_DRAIN_BATCHES = 4
 _ROSTER_INTERVAL = .25
 _JOIN_PRESENCE_RETRY_INTERVAL = 1.
 _RELAY_ABSENCE_GRACE = .75
+_GUEST_ROSTER_READ_GRACE = 3.
 _CALLBACK_INVITE = 333
 _CALLBACK_FRIEND_JOIN = 337
 _CALLBACK_ENTER = 504
@@ -191,6 +192,7 @@ class SteamTransport:
         self._local_absent_since: float | None = None
         self._peer_lobby_exits: dict[int, float] = {}
         self._owner_absent_since: float | None = None
+        self._guest_roster_unreadable_since: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -608,6 +610,7 @@ class SteamTransport:
         self._local_absent_since = None
         self._peer_lobby_exits.clear()
         self._owner_absent_since = None
+        self._guest_roster_unreadable_since = None
         self._joining_guest = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
@@ -722,8 +725,18 @@ class SteamTransport:
             return
         # Confirm silent membership loss using consecutive populated, valid
         # rosters. A host can still be reported as owner after it disappears
-        # from the roster. An empty read only suspends the existing relay.
+        # from the roster.
         roster_valid = 0 < len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
+        if self._guest is not None and not roster_valid:
+            # A short SDK interruption pauses forwarding. During a longer one,
+            # rejoin the verified lobby through the usual guest recovery.
+            if self._guest_roster_unreadable_since is None:
+                self._guest_roster_unreadable_since = now
+            elif now - self._guest_roster_unreadable_since >= _GUEST_ROSTER_READ_GRACE:
+                self._depart_local(allow_retry=True)
+                return
+        else:
+            self._guest_roster_unreadable_since = None
         owner_present = roster_valid and owner in members
         guest_departure = owner_present and self._guest is not None
         host_departure = roster_valid and self._host is not None
