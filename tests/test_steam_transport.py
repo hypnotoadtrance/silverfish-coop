@@ -1342,6 +1342,61 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                         tunnel._refresh_roster()
                         self.assertTrue(tunnel._allowed(HOST))
 
+    async def test_pending_join_confirms_host_exit_while_waiting_for_lobby_details(self):
+        for outcome in ("departed", "reentered"):
+            with self.subTest(outcome=outcome):
+                platform = Platform()
+                api = platform.client(GUEST)
+                guest = await self.start(api)
+                platform.members.add(HOST)
+                platform.metadata[relay._PUBLIC_KEY] = relay._METADATA_VERSION
+                platform.metadata[_METADATA_KEY] = f"1:{HOST}:{FINGERPRINT}"
+                listing = relay.PublicLobby(LOBBY, "Fixture Host", VERSION, True, HOST, FINGERPRINT)
+                sampled = asyncio.Event()
+                lobby_data = api.lobby_data
+
+                def observe_data(lobby, key):
+                    if key == _BUILD_KEY:
+                        sampled.set()
+                    return lobby_data(lobby, key)
+
+                with (patch.object(api, "lobby_data", side_effect=observe_data),
+                      patch.object(relay, "_ROSTER_INTERVAL", .02)):
+                    pending = asyncio.create_task(guest.join(LOBBY, public_listing=listing))
+                    try:
+                        await asyncio.wait_for(sampled.wait(), 1)
+                        self.assertIsNone(guest._owner)
+                        self.assertIsNone(guest._guest)
+                        platform.owner = 0
+                        with patch.object(api, "lobby_members", return_value=()):
+                            exit_event = struct.pack("<QQQI4x", LOBBY, HOST, HOST, relay._ROSTER_LEFT)
+                            guest._callback(steamworks.LOBBY_CHAT_UPDATE, exit_event, 0)
+                        self.assertEqual(guest.lobby, LOBBY)
+                        if outcome == "departed":
+                            platform.members.remove(HOST)
+                            with self.assertRaisesRegex(relay.SteamLobbyChanged, "closed"):
+                                await asyncio.wait_for(pending, .6)
+                            self.assertIsNone(guest.lobby)
+                            self.assertEqual(api.left, [LOBBY])
+                        else:
+                            entry = struct.pack("<QQQI4x", LOBBY, HOST, HOST, relay._ROSTER_ENTERED)
+                            guest._callback(steamworks.LOBBY_CHAT_UPDATE, entry, 0)
+                            platform.members.remove(HOST)
+                            sampled.clear()
+                            await asyncio.wait_for(sampled.wait(), 1)
+                            self.assertFalse(pending.done())
+                            platform.owner = HOST
+                            platform.members.add(HOST)
+                            platform.metadata[_BUILD_KEY] = f"{VERSION}:{BUILD}"
+                            route = await asyncio.wait_for(pending, 1)
+                            self.assertEqual((route.lobby, route.peer_id), (LOBBY, HOST))
+                            self.assertTrue(guest._allowed(HOST))
+                            self.assertEqual(api.left, [])
+                    finally:
+                        if not pending.done():
+                            pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+
     async def test_cancel_after_steam_success_releases_unclaimed_membership(self):
         platform = Platform()
         host_api = platform.client(HOST)
