@@ -207,15 +207,18 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                  "generation": "session", "zone_epoch": "visit"}
         filters = {"sdk_receive_filtered_bytes": 0, "receive_filtered_lobby_bytes": 0,
                    "receive_filtered_peer_bytes": 0}
+        phase_fields = ("relay_lobby_work_ns", "relay_receive_work_ns", "relay_forward_work_ns", "relay_turns_over_5ms")
+        initial_phases = dict.fromkeys(phase_fields, 0)
+        peak_phases = dict(zip(phase_fields, (7_000_000, 12_000_000, 3_000_000, 1), strict=True))
         report.sample(10, frame, (0, 0, 0, 0, 4),
-                      {**filters, "sdk_receive_messages": 0, "sdk_receive_bytes": 0, "sdk_receive_polls": 0,
+                      {**filters, **initial_phases, "sdk_receive_messages": 0, "sdk_receive_bytes": 0, "sdk_receive_polls": 0,
                        "sdk_receive_empty_polls": 0, "sdk_receive_poll_elapsed_ns": 0})
         report.sample(11, frame, (0, 0, 80, 85_000, 4),
-                      {**filters, "sdk_receive_messages": 85, "sdk_receive_bytes": 90_000, "sdk_receive_polls": 500,
+                      {**filters, **initial_phases, "sdk_receive_messages": 85, "sdk_receive_bytes": 90_000, "sdk_receive_polls": 500,
                        "sdk_receive_filtered_bytes": 5_000,
                        "sdk_receive_empty_polls": 450, "sdk_receive_poll_elapsed_ns": 5_000_000})
         report.sample(12, frame, (0, 0, 140, 125_000, 4),
-                      {"sdk_receive_messages": 1_085, "sdk_receive_bytes": 1_090_000, "sdk_receive_polls": 960,
+                      {**peak_phases, "sdk_receive_messages": 1_085, "sdk_receive_bytes": 1_090_000, "sdk_receive_polls": 960,
                        "sdk_receive_filtered_bytes": 25_000, "receive_filtered_lobby_bytes": 900_000,
                        "receive_filtered_peer_bytes": 40_000,
                        "sdk_receive_empty_polls": 750, "sdk_receive_poll_elapsed_ns": 15_000_000})
@@ -229,11 +232,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                   "receive_filtered_lobby_bytes", "receive_filtered_peer_bytes", "receive_unforwarded_bytes")
         self.assertEqual(tuple(first[field] for field in fields), (90_000, 85_000, 5_000, 0, 0, None))
         self.assertEqual(tuple(second[field] for field in fields), (1_000_000, 40_000, 20_000, 900_000, 40_000, None))
+        self.assertEqual(tuple(first[field] for field in phase_fields), (0, 0, 0, 0))
+        self.assertEqual({field: second[field] for field in phase_fields}, peak_phases)
         sdk_peak = totals["peak_sdk_receive_interval"]
         self.assertEqual((sdk_peak["map"], sdk_peak["lobby_members"], sdk_peak["received_bytes"]),
                          (OBSERVATORY, 4, 40_000))
         self.assertEqual(sdk_peak["steam_activity"],
-                         {"sdk_receive_messages": 1_000, "sdk_receive_bytes": 1_000_000,
+                         {**peak_phases, "sdk_receive_messages": 1_000, "sdk_receive_bytes": 1_000_000,
                           "sdk_receive_filtered_bytes": 20_000, "receive_filtered_lobby_bytes": 900_000,
                           "receive_filtered_peer_bytes": 40_000,
                           "sdk_receive_polls": 460, "sdk_receive_empty_polls": 300,
@@ -822,6 +827,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 for key in ("sent_bytes", "received_bytes"):
                     column = timeline["columns"].index(f"steam_{key}")
                     self.assertEqual(sum(row[column] for row in timeline["intervals"]), captured["overall"][key])
+                for key in ("relay_lobby_work_ns", "relay_receive_work_ns", "relay_forward_work_ns"):
+                    column = timeline["columns"].index(key)
+                    observed = sum(row[column] for row in timeline["intervals"])
+                    self.assertGreater(observed, 0)
+                    self.assertEqual(observed, captured["overall"]["steam_activity"][key])
         self.assertEqual(report["overall"]["by_peer"], {
             "1": {"sent_messages": 0, "sent_bytes": 0, "received_messages": 1,
                   "received_bytes": len(payload) + _HEADER.size},
@@ -834,7 +844,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         }})
         self.assertEqual(session.transport.peer_traffic_counters(), {})
         self.assertEqual(client.transport.peer_traffic_counters(), {})
-        self.assertEqual(guest_report["overall"]["steam_activity"], {
+        activity = guest_report["overall"]["steam_activity"]
+        self.assertEqual({key: value for key, value in activity.items() if not key.startswith("relay_")}, {
             "send_rejected_messages": 1, "send_rejected_bytes": len(payload) + struct.calcsize("!4sQQ"),
             "receive_unforwarded_messages": 1, "receive_unforwarded_bytes": len(stale),
         })

@@ -261,6 +261,56 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tunnel.pending_invites.get_nowait().lobby, LOBBY + 1)
         roster.assert_called_once()
 
+    async def test_relay_capture_attributes_burst_work_without_counting_idle_wait(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+        tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+        platform.members.update((HOST, GUEST))
+        packet = _HEADER.pack(_MAGIC, LOBBY, 1)
+        clock_ns = 0
+        frames, delivered = [], []
+
+        def poll():
+            nonlocal clock_ns
+            clock_ns += 2_000_000
+            return []
+
+        def read():
+            nonlocal clock_ns
+            clock_ns += 1_000_000
+            if not frames:
+                return [(GUEST, packet + b"queued")], True
+            return [], False
+
+        def forward(payload):
+            nonlocal clock_ns
+            clock_ns += 3_000_000
+            delivered.append(payload)
+
+        async def sleep(interval):
+            nonlocal clock_ns
+            frames.append(interval)
+            clock_ns += 50_000_000
+            if len(frames) == 2:
+                tunnel.close()
+
+        tunnel._host_flows[GUEST, 1] = relay._HostFlow(
+            Mock(sendto=forward), relay.time.monotonic())
+        with (tunnel.measure_peer_traffic(),
+              patch.object(api, "poll_callbacks", side_effect=poll),
+              patch.object(api, "receive_datagrams", side_effect=read),
+              patch.object(relay.time, "perf_counter_ns", side_effect=lambda: clock_ns),
+              patch.object(relay.asyncio, "sleep", side_effect=sleep)):
+            await tunnel.run()
+            pressure = tunnel.pressure_counters()
+            self.assertEqual(pressure["relay_lobby_work_ns"], 4_000_000)
+            self.assertEqual(pressure["relay_receive_work_ns"], 2_000_000)
+            self.assertEqual(pressure["relay_forward_work_ns"], 3_000_000)
+            self.assertEqual(pressure["relay_turns_over_5ms"], 1)
+        self.assertEqual(delivered, [b"queued"])
+        self.assertNotIn("relay_lobby_work_ns", tunnel.pressure_counters())
+
     async def test_sdk_filtered_batch_drains_and_refreshes_roster_before_reading_again(self):
         platform = Platform()
         api = platform.client(HOST)

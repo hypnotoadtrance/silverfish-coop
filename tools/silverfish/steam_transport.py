@@ -219,6 +219,7 @@ class SteamTransport:
         self.received_messages = self.received_bytes = 0
         self._peer_traffic: dict[int, _PeerTraffic] | None = None
         self._sdk_receive_queue: dict[str, int] = {}
+        self._relay_timing: dict[str, int] | None = None
         self._receive_filters: dict[str, int] | None = None
         self._pressure = {
             "send_rejected_messages": 0, "send_rejected_bytes": 0,
@@ -233,7 +234,7 @@ class SteamTransport:
 
     def pressure_counters(self) -> dict[str, int]:
         """Cumulative SDK rejections, poll pressure, and local delivery losses."""
-        return self._pressure | self._sdk_receive_queue | (self._receive_filters or {})
+        return self._pressure | self._sdk_receive_queue | (self._receive_filters or {}) | (self._relay_timing or {})
 
     @contextmanager
     def measure_peer_traffic(self):
@@ -243,12 +244,17 @@ class SteamTransport:
             self._peer_traffic = {}
             self._receive_filters = {f"receive_filtered_{reason}_{unit}": 0
                                      for reason in _RECEIVE_FILTER_REASONS for unit in ("messages", "bytes")}
+            self._relay_timing = {
+                "relay_lobby_work_ns": 0, "relay_receive_work_ns": 0, "relay_forward_work_ns": 0,
+                "relay_turns_over_5ms": 0,
+            }
             try:
                 yield
             finally:
                 self._sdk_receive_queue = {}
                 self._peer_traffic = None
                 self._receive_filters = None
+                self._relay_timing = None
 
     def _peer_totals(self, peer: int) -> _PeerTraffic:
         peers = self._peer_traffic
@@ -1054,6 +1060,8 @@ class SteamTransport:
         callbacks_at = 0.0
         try:
             while not self._closed:
+                timing = self._relay_timing
+                turn_started = time.perf_counter_ns() if timing is not None else 0
                 now = time.monotonic()
                 maintenance_due = now >= self._roster_at
                 if maintenance_due:
@@ -1073,9 +1081,17 @@ class SteamTransport:
                     for handle in handles:
                         if (result := self.api.take_lobby_result(handle)) is not None:
                             self._callback(*result)
+                receive_started = time.perf_counter_ns() if timing is not None else 0
                 packets, full = self.api.receive_datagrams()
+                forward_started = time.perf_counter_ns() if timing is not None else 0
                 for peer, packet in packets:
                     self._receive(peer, packet)
+                if timing is not None:
+                    finished = time.perf_counter_ns()
+                    timing["relay_lobby_work_ns"] += receive_started - turn_started
+                    timing["relay_receive_work_ns"] += forward_started - receive_started
+                    timing["relay_forward_work_ns"] += finished - forward_started
+                    timing["relay_turns_over_5ms"] += finished - turn_started > 5_000_000
                 if self.lobby is not None and full:
                     self._pressure["full_receive_batches"] += 1
                     if drained_batches < _MAX_DRAIN_BATCHES - 1:

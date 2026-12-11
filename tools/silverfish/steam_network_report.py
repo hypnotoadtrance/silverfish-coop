@@ -42,6 +42,7 @@ _STEAM_RECEIVE_TIMELINE_COUNTERS = (
     "receive_unforwarded_bytes",
     "sdk_receive_queue_samples", "sdk_receive_queue_over_20ms",
     "receive_drain_budget_hits",
+    "relay_lobby_work_ns", "relay_receive_work_ns", "relay_forward_work_ns", "relay_turns_over_5ms",
 )
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
