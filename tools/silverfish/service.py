@@ -152,6 +152,7 @@ _STOCK_REVIVE_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
 }
 # Cap early refreshes during bursts without changing the ordinary snapshot fallback.
 _GAMEPLAY_CHANGE_INTERVAL = link.STATE_INTERVAL
+_TRAVEL_REPORT_RETRY = .25
 GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start", "native-quest-turnin", "native-quest-list",
                         native_dialogue.OPEN, native_dialogue.CHOOSE, native_borough_barter.ACTION, native_borough_barter.CRAFT_ACTION,
                         native_borough_barter.CRAFT_PREFLIGHT,
@@ -7568,6 +7569,7 @@ class Client:
         self.loot_motion_playback = native_stock_enemy_drops.MotionPlayback()
         self.snapshot_request: asyncio.Task[tuple[dict, float]] | None = None
         self.gameplay_change_wakeup: asyncio.TimerHandle | None = None
+        self.travel_report_attempts: dict[str, tuple[tuple, float]] = {}
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
         self.avatar_motion_coverage = resident_avatar_motion.SnapshotCoverage()
@@ -7733,6 +7735,7 @@ class Client:
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
         self.avatar_motion_coverage.clear()
+        self.travel_report_attempts.clear()
         self.last_sprint_sent = self.last_aim_sent = None
         self.last_voice_attempt = self.last_voice_ack = None
         self.last_avatar_sent = None
@@ -9245,6 +9248,12 @@ class Client:
         if edge is not None and edge[0] == self.zone_epoch:
             return edge
 
+    def _due_travel_report(self, field, report, now):
+        prior = self.travel_report_attempts.get(field)
+        if (report is not None and report[0] == self.zone_epoch
+                and (prior is None or report != prior[0] or now >= prior[1])):
+            return report
+
     def _schedule_gameplay_snapshot(self, *, edges_only: bool = False) -> None:
         if self.snapshot_request is not None or self.stopping:
             return
@@ -9271,8 +9280,11 @@ class Client:
                          if edge != self._last_utility_edge(field)}
         sprint_changed = sprint_update is not None and sprint_update != self.last_sprint_sent
         aim_changed = aim_update is not None and aim_update != self.last_aim_sent
-        voting = self.map_package_vote()
-        departure = self.departure_ready if active and self.departure_ready == self.departure_offer else None
+        # A busy reply can leave the same offer pending. Pace its retry without
+        # delaying a new vote, a new departure, or other immediate input edges.
+        voting = self._due_travel_report(native_map_preflight.VOTE, self.map_package_vote(), now)
+        departure = self._due_travel_report(_DEPARTURE_READY, self.departure_ready, now) if (
+            active and self.departure_ready == self.departure_offer) else None
         events = native_voice.client_events(self.last_game) if active else []
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         voice_report = None
@@ -9303,10 +9315,12 @@ class Client:
         self.next_snapshot = now + 0.5
         base = self.gameplay_snapshots.base
         request = {"action": "snapshot", gameplay_snapshot.BASE: base or ""}
-        if voting and voting[0] == self.zone_epoch:
+        if voting:
             request.update({"zone_epoch": voting[0], native_map_preflight.VOTE: [voting[1], voting[2]]})
-        if departure and departure[0] == self.zone_epoch:
+            self.travel_report_attempts[native_map_preflight.VOTE] = voting, now + _TRAVEL_REPORT_RETRY
+        if departure:
             request.update({"zone_epoch": departure[0], _DEPARTURE_READY: departure[1]})
+            self.travel_report_attempts[_DEPARTURE_READY] = departure, now + _TRAVEL_REPORT_RETRY
         if not base:
             # Let the first full reply supply an acknowledged base and advertise
             # the delta formats the host can actually send.

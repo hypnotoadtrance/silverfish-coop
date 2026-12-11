@@ -1086,6 +1086,68 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(client.map_package_check)
         self.assertEqual(attempts, 3)
 
+    async def test_busy_host_paces_travel_report_retries_without_delaying_new_offers(self):
+        preflight = service.native_map_preflight
+        session, epoch, nonce = "a" * 32, "b" * 32, "c" * 32
+        package = "/ShelterPack/Maps/ServiceRoom"
+        for field in (preflight.VOTE, "native_departure_ready"):
+            with self.subTest(report=field):
+                now = 100.
+                sent = []
+                response = {"ok": False, "error": "native_actions_busy"}
+
+                async def request(payload, *, timeout):
+                    sent.append((now, payload))
+                    return response
+
+                client = self.guest(AsyncMock(side_effect=request))
+                client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
+                client.last_game = {"state": "connected", "map": OBSERVATORY}
+                client.dynamic_maps = True
+                client.next_snapshot = now + .5
+                installed = asyncio.get_running_loop().create_future()
+                installed.set_result(True)
+
+                def offer(token):
+                    if field == preflight.VOTE:
+                        client.map_package_check = (session, epoch, OBSERVATORY), token, package, installed
+                        return [token, True]
+                    client.departure_offer = client.departure_ready = epoch, token
+                    return token
+
+                initial = offer(nonce)
+                with patch.object(service, "time", SimpleNamespace(monotonic=lambda: now)):
+                    for tick in range(200):
+                        now = 100. + tick / 200
+                        await client.refresh_gameplay(project=False)
+                    self.assertEqual(len(sent), 4, "a busy reply must not trigger a request on every update")
+                    self.assertEqual([stamp for stamp, _ in sent], [100., 100.25, 100.5, 100.75])
+                    self.assertTrue(all(payload[field] == initial and payload["zone_epoch"] == epoch for _, payload in sent))
+
+                    now = 100.78
+                    client.last_game[native_player_avatar.LOCAL_AIM] = True
+                    await client.refresh_gameplay(project=False)
+                    self.assertEqual(len(sent), 5)
+                    self.assertEqual((sent[-1][0], sent[-1][1]["avatar_aim"]), (now, True))
+                    self.assertNotIn(field, sent[-1][1])
+
+                    now = 100.8
+                    next_report = offer("d" * 32)
+                    response = {"ok": True, "gameplay": {}, "zone": OBSERVATORY, "zone_epoch": epoch}
+                    await client.refresh_gameplay(project=False)
+                    self.assertEqual((sent[-1][0], sent[-1][1][field]), (now, next_report))
+                    self.assertEqual(len(sent), 6)
+                    now = 100.9
+                    await client.refresh_gameplay(project=False)
+                    self.assertEqual(len(sent), 6)
+
+                    now = 100.95
+                    del client.last_game[native_player_avatar.LOCAL_AIM]
+                    client.zone_epoch = "e" * 32
+                    offer("f" * 32)
+                    await client.refresh_gameplay(project=False)
+                    self.assertEqual(len(sent), 6)
+
     async def test_guest_map_verdict_cannot_follow_a_replaced_visit(self):
         client = self.guest(AsyncMock())
         self.addCleanup(client.update_map_package_check, None)
