@@ -321,6 +321,8 @@ class JoinForms:
 
     def _lobby_page(self, note="", *, focus=""):
         def build_label(row):
+            if row.build_pending:
+                return "Build details pending"
             version = f"Build {row.version}" if row.version else "Build unknown"
             return version if row.compatible else f"{version} · Incompatible"
 
@@ -370,7 +372,7 @@ class JoinForms:
             if (current.owner, current.fingerprint) != (row.owner, row.fingerprint):
                 return self._lobby_page("This lobby changed. Select it again to join.", focus=key)
             row = current
-        if not row.compatible:
+        if not row.can_attempt_join:
             return self._lobby_page(self._incompatible_lobby(row.version), focus=key)
         try:
             self._route = await self._steam.open_lobby(row.lobby)

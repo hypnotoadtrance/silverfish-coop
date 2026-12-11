@@ -1184,15 +1184,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 read_metadata = guest_api.lobby_data
                 public_reads_after_entry = 0
 
-                def delayed_public_flag(lobby, field):
+                def delayed_public_flag_and_build(lobby, field):
                     nonlocal public_reads_after_entry
+                    if field == _BUILD_KEY and GUEST not in self.platform.members:
+                        return ""
                     if field == _PUBLIC_KEY and GUEST in self.platform.members:
                         public_reads_after_entry += 1
                         if public_reads_after_entry == 1:
                             return ""
                     return read_metadata(lobby, field)
 
-                with patch.object(guest_api, "lobby_data", side_effect=delayed_public_flag):
+                with patch.object(guest_api, "lobby_data", side_effect=delayed_public_flag_and_build):
+                    browse = await forms.handle("refresh", {})
+                    self.assertEqual(browse.choices[0].detail, "Build details pending")
+                    self.assertIsNone(guest.transport.lobby)
+                    # Refresh once more on selection to cover stale pending rows.
+                    forms._lobbies_expires = guest.title_join._public_expires = 0
                     catalogue = await forms.handle(lobby_key, {})
                 self.assertEqual((catalogue.name, catalogue.fields, catalogue.note),
                                  ("join-catalogue", (), "Created by Fixture Guest"))
@@ -1302,6 +1309,35 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, fingerprint))
         await guest.title_join.cancel_title_route(route)
         self.assertIsNone(guest.transport.lobby)
+
+    async def test_native_public_lobby_with_pending_build_still_refuses_mismatch_after_entry(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        read_metadata = guest_api.lobby_data
+        settings = Mock(spec=TitleJoinSettings)
+        settings.connect_native = AsyncMock()
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        key = f"lobby-{LOBBY}"
+
+        def build_after_entry(lobby, field):
+            if field == _BUILD_KEY:
+                return f"{VERSION}:{'f' * 64}" if GUEST in self.platform.members else ""
+            return read_metadata(lobby, field)
+
+        with (patch.object(guest_api, "lobby_data", side_effect=build_after_entry),
+              patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as enter):
+            page = await forms.open("steam-public")
+            result = await forms.handle(key, {})
+            self.assertEqual(page.choices[0].detail, "Build details pending")
+            enter.assert_called_once_with(LOBBY)
+        self.assertEqual((result.name, result.focus), ("join-steam-public", key))
+        self.assertIn("their builds differ", result.note)
+        settings.connect_native.assert_not_awaited()
+        self.assertIsNone(guest.transport.lobby)
+        self.assertIsNone(guest.transport._guest)
+        self.assertIsNone(guest._route)
 
     async def test_native_title_preserves_a_new_invite_while_the_previous_lobby_opens(self):
         host_api, host, _ = await self.start(HOST, native_title=True)

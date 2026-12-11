@@ -127,6 +127,11 @@ class PublicLobby:
     compatible: bool
     owner: int
     fingerprint: str
+    build_pending: bool = False
+
+    @property
+    def can_attempt_join(self) -> bool:
+        return self.compatible or self.build_pending
 
 
 @dataclass(slots=True)
@@ -447,9 +452,12 @@ class SteamTransport:
             # Steam only exposes GetLobbyOwner to members. join() verifies the owner after entry.
             marker = _DISCOVERY_MARKER.fullmatch(self.api.lobby_data(lobby, _METADATA_KEY))
             if marker and _steam_id(host_id := int(marker[1])) and host_id != self.api.local_id:
-                version, compatible = self._lobby_build(self.api.lobby_data(lobby, _BUILD_KEY))
+                build = self.api.lobby_data(lobby, _BUILD_KEY)
+                version, compatible = self._lobby_build(build)
+                # A search can identify a lobby before its build data arrives.
+                # Joining still checks the full build before opening a relay.
                 results.append(PublicLobby(lobby, self._display_name(self.api.lobby_data(lobby, _HOST_NAME)),
-                                           version, compatible, host_id, marker[2]))
+                                           version, compatible, host_id, marker[2], build_pending=not build))
         return tuple(results)
 
     async def _wait_for_guest_membership(self, lobby: int, generation: int, *,

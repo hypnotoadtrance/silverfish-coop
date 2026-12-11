@@ -187,7 +187,7 @@ class _TitleSteamJoin:
             row = self._public.get(lobby) if type(lobby) is int else None
             if row is None or time.monotonic() >= self._public_expires:
                 raise SteamTransportError("The public lobby selection expired.")
-            if not row.compatible:
+            if not row.can_attempt_join:
                 raise SteamBuildMismatch(row.version)
             return await self._join(lobby, public_listing=row)
 
