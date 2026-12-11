@@ -9,11 +9,59 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.authored_routes import MAPS as EXPANDED_MAPS
 from tools.silverfish.link import ActionTimeout
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 
 from tools.silverfish import native_board_contract, native_rewards, native_turret_photo as photo, native_wire_board as wire, party, runtime
 
 
 class WireBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_displayed_stock_board_accepts_only_its_scoped_offer_after_the_render_reply_is_lost(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
+        scope = ("a" * 32, "b" * 32, area, pawn)
+        save = "c" * 32
+        bridge = SimpleNamespace(
+            input_namespace=uuid.uuid4(), native_wire_board_requests=Mock(),
+            command=AsyncMock(side_effect=[LocalCommandReplyUnavailable("render receipt lost"),
+                                          {native_board_contract.MENU_REPLY: True}]),
+        )
+        view = wire.WireBoardView(bridge, Mock())
+        self.addAsyncCleanup(view.close)
+        catalog = {native_board_contract.CATALOG_KEY: {
+            "map": area, "pawn": "HostReplica", "board": board, "offers": [quest], "turnins": [],
+        }}
+        client = SimpleNamespace(
+            host_session=scope[0], zone_epoch=scope[1], stock_interaction_scope=lambda: scope,
+            gameplay_action=AsyncMock(side_effect=[catalog, {"quest_id": quest, "step": 1}]),
+        )
+
+        async def press(sequence, kind, selection, *, private_save=save, opened=1, target=board):
+            client.last_game = {
+                "map": area, "pawns": {"local": {"name": pawn}}, "save_scope": private_save,
+                "native_resident_guest_status": True,
+                native_board_contract.MENU_KEY: {
+                    "map": area, "pawn": pawn, "board": target, "quest": selection,
+                    "state": wire.WAITING[kind], "sequence": sequence, "open": opened,
+                },
+            }
+            bridge.native_wire_board_requests.return_value = [(sequence, opened, kind, area, pawn, target, selection)]
+            await view.poll_guest(client, True)
+            await asyncio.wait_for(view.guest_job[2], 1)
+
+        await press(1, "stock-view", "-")
+        await press(2, "stock-start", quest, private_save="d" * 32)
+        await press(3, "stock-start", wire.LAKE_JAMMER.quest)
+        await press(4, "stock-start", quest, opened=2)
+        client.gameplay_action.assert_awaited_once()
+        bridge.command.assert_awaited_once()
+
+        await press(5, "stock-start", quest)
+        self.assertEqual(client.gameplay_action.await_count, 2)
+        self.assertEqual(client.gameplay_action.await_args.args[0::2],
+                         ("native-quest-start", native_board_contract.menu_target(scope[1], board, quest)))
+        bridge.command.assert_awaited_with(native_board_contract.MENU_RESULT, "5", area, pawn, quest,
+                                          "accepted", timeout=2)
+
     async def test_stock_board_refusal_leaves_a_replaced_save_screen_alone(self):
         area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
         board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
@@ -28,7 +76,7 @@ class WireBoardTests(unittest.IsolatedAsyncioTestCase):
                 view = wire.WireBoardView(bridge, Mock())
                 self.addAsyncCleanup(view.close)
                 view.stock_open = wire.StockMenu((f"{session}:{epoch}", area, pawn, board, 1),
-                                                 frozenset(), frozenset({quest}))
+                                                 frozenset(), frozenset({quest}), save)
                 frame = {"map": area, "save_scope": save, "native_resident_guest_status": True,
                          "pawns": {"local": {"name": pawn}}, native_board_contract.MENU_KEY: {
                              "map": area, "pawn": pawn, "board": board, "quest": quest,
@@ -159,7 +207,8 @@ class WireBoardTests(unittest.IsolatedAsyncioTestCase):
                                  command=AsyncMock(return_value={native_board_contract.MENU_REPLY: True}))
         view = wire.WireBoardView(bridge, Mock())
         self.addAsyncCleanup(view.close)
-        view.stock_open = wire.StockMenu((f"{scope[0]}:{scope[1]}", area, pawn, board, 1), frozenset(), frozenset({quest}))
+        view.stock_open = wire.StockMenu((f"{scope[0]}:{scope[1]}", area, pawn, board, 1),
+                                         frozenset(), frozenset({quest}), save)
         dropped = asyncio.Event()
         client = SimpleNamespace(host_session=scope[0], zone_epoch=scope[1],
                                  stock_interaction_scope=Mock(return_value=scope),

@@ -7,6 +7,7 @@ import uuid
 
 from . import native_board_contract, native_computer_board, native_flood_jammer, native_mosby_tape, native_subway_valve, native_turret_photo, native_wire_quest, party
 from . import native_menu_transaction, native_prototype_drill
+from .local_bridge import LocalCommandReplyUnavailable
 from .native_gold import valid_guid
 from .runtime import write_text
 from .travel import BLACK_MARKET, BOROUGH, OBSERVATORY, SCAV_BAR, SCIENTIST_SHOP, SHOPKEEP
@@ -119,6 +120,7 @@ class StockMenu:
     identity: tuple
     offers: frozenset
     turnins: frozenset
+    save: str | None = None
 
 
 class WireBoardView:
@@ -283,17 +285,27 @@ class WireBoardView:
             offered, ready = native_board_contract.catalog_wire(offers, turnins, catalog.get("templates", {}),
                                                                 catalog.get("displays", {}),
                                                                 fallbacks=catalog.get("fallbacks", {}))
+            menu = StockMenu((epoch, area, pawn, board, sequence), frozenset(offers), frozenset(turnins),
+                             snapshot.get("save_scope"))
             header = (native_board_contract.MENU_OPEN, str(sequence), area, pawn)
-            if catalog.get("templates") or catalog.get("displays") or len(offered) + len(ready) > 8192:
-                rendered = await self.bridge.command(*header, "@", "@", timeout=3,
-                    catalog_body=f"{offered}\t{ready}\n".encode("ascii"))
-            else:
-                rendered = await self.bridge.command(*header, offered, ready, timeout=3)
+            try:
+                if catalog.get("templates") or catalog.get("displays") or len(offered) + len(ready) > 8192:
+                    rendered = await self.bridge.command(*header, "@", "@", timeout=3,
+                        catalog_body=f"{offered}\t{ready}\n".encode("ascii"))
+                else:
+                    rendered = await self.bridge.command(*header, offered, ready, timeout=3)
+            except (LocalCommandReplyUnavailable, TimeoutError) as error:
+                # The native board can emit a selection only after displaying the menu.
+                # Keep its catalogue so an exact stock selection can still settle.
+                self.stock_open = menu
+                self.control.event("native_wire_board_stock_reply_unavailable", operation_id=operation, board=board,
+                                   sequence=sequence, reason=str(error))
+                return snapshot
             report = rendered.get(native_board_contract.MENU_KEY, {})
             if tuple(report.get(name) for name in ("map", "pawn", "board", "quest", "state", "sequence", "open")) != (
                     area, pawn, board, "-", "visible", sequence, sequence):
                 raise RuntimeError("The game did not verify the native bounty board menu")
-            self.stock_open = StockMenu((epoch, area, pawn, board, sequence), frozenset(offers), frozenset(turnins))
+            self.stock_open = menu
             compact = rendered.get(native_board_contract.MENU_REPLY, False)
             self.control.event("native_wire_board_stock_opened", operation_id=operation, board=board, sequence=sequence,
                                offers=len(offers), turnins=len(turnins), compact=compact)
@@ -306,7 +318,8 @@ class WireBoardView:
                           operation, action, *, visit, current):
         starting = kind == "stock-start"
         menu = self.stock_open
-        projected = opened < sequence and menu and menu.identity == (epoch, area, pawn, board, opened)
+        projected = (opened < sequence and menu and menu.identity == (epoch, area, pawn, board, opened)
+                     and menu.save == snapshot.get("save_scope"))
         if projected:
             authorized = menu.offers if starting else menu.turnins
             if quest not in authorized:
