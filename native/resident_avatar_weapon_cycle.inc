@@ -12,7 +12,7 @@
 
     struct WeaponCycle
     {
-        U::FWeakObjectPtr listener, asset, attenuation, mesh, instance;
+        U::FWeakObjectPtr listener, asset, attenuation, mesh, instance, rig, pawn;
         Clock::time_point started{};
         float length{};
         std::vector<CycleSound> sounds;
@@ -54,15 +54,22 @@
             node->GetOuterPrivate() == rig ? node : nullptr;
     }
 
+    bool owns_cycle_rig(const WeaponCycle& cycle, U::UObject* rig, U::UObject* pawn)
+    {
+        return U::IsInGameThreadRaw() && rig && pawn && cycle.rig.Get() == rig && cycle.pawn.Get() == pawn &&
+            reflect::live(rig) && reflect::live(pawn) && reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+            rig->GetOuterPrivate() == pawn && reflect::object_field(pawn, STR("Mesh")) != rig;
+    }
+
     void stop_weapon_cycle(U::UObject* rig, WeaponCycle& cycle)
     {
-        if (cycle.length && reflect::live(rig))
-        {
-            if (auto* option = cycle_tick_option(rig))
-                *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = cycle.previous_tick;
-            cycle_tick(rig, false);
-        }
-        cycle = {};
+        auto old = std::exchange(cycle, {});
+        auto* pawn = old.pawn.Get();
+        if (!old.length || !owns_cycle_rig(old, rig, pawn) || reflect::owner(rig) != pawn ||
+            !owns_cycle_rig(old, rig, pawn)) return;
+        if (auto* option = cycle_tick_option(rig))
+            *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = old.previous_tick;
+        cycle_tick(rig, false);
     }
 
     std::vector<CycleSound> reload_sounds(U::UObject* sequence, float length)
@@ -143,19 +150,32 @@
         auto* mesh = cycle.mesh.Get();
         auto* instance = cycle.instance.Get();
         const auto elapsed = std::clamp(std::chrono::duration<float>(now - cycle.started).count(), 0.f, cycle.length);
-        if (!clip || !reflect::live_actor(listener, world) || reflect::flag(pawn, STR("Dead")) != false ||
-            reflect::owner(rig) != pawn || !mesh || object(rig, STR("SkinnedAsset")) != mesh ||
-            !instance || cycle_instance(rig) != instance || object(instance, STR("CurrentAsset")) != clip ||
-            !cycle_seek(rig, pawn, elapsed))
+        // Seeking calls the stock animation setter. Recheck ownership before
+        // presenting any remaining cues from the previous instance.
+        const auto current = [&] {
+            return owns_cycle_rig(cycle, rig, pawn) && clip && cycle.asset.Get() == clip &&
+                listener && cycle.listener.Get() == listener && reflect::live_actor(listener, world) &&
+                reflect::flag(pawn, STR("Dead")) == false && mesh && cycle.mesh.Get() == mesh &&
+                object(rig, STR("SkinnedAsset")) == mesh && instance && cycle.instance.Get() == instance &&
+                cycle_instance(rig) == instance && object(instance, STR("CurrentAsset")) == clip;
+        };
+        if (!current() || !cycle_seek(rig, pawn, elapsed) || !current())
         {
             stop_weapon_cycle(rig, cycle);
             return;
         }
-        auto* attenuation = cycle.attenuation.Get();
         while (cycle.next_sound < cycle.sounds.size() && cycle.sounds[cycle.next_sound].time <= elapsed)
         {
-            const auto& media = cycle.sounds[cycle.next_sound++];
-            if (elapsed - media.time <= .25f) play_reload_sound(rig, pawn, listener, attenuation, media);
+            const auto media = cycle.sounds[cycle.next_sound++];
+            if (elapsed - media.time <= .25f)
+            {
+                play_reload_sound(rig, pawn, listener, cycle.attenuation.Get(), media);
+                if (!current())
+                {
+                    stop_weapon_cycle(rig, cycle);
+                    return;
+                }
+            }
         }
         // Give the component one additional engine tick to present the final pose.
         if (now - cycle.started > std::chrono::duration<float>{cycle.length + .04f}) stop_weapon_cycle(rig, cycle);
@@ -224,7 +244,7 @@
         auto* option = cycle_tick_option(rig);
         if (!option) return false;
         cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr,
-            skin, instance, Clock::now(),
+            skin, instance, rig, pawn, Clock::now(),
             length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig)};
         *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = 0;
         if (cycle_tick(rig, true)) return true;
