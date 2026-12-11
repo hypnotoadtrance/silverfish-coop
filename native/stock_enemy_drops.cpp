@@ -734,7 +734,20 @@ namespace silverfish::stock_enemy_drops
         const auto now = Clock::now();
         const bool protected_birth = farmhouse.candidate && !farmhouse.report && !farmhouse.adopted &&
             now >= farmhouse.retry_after;
-        auto found = std::ranges::find_if(recent, [](const auto& row) { return row.ordinary.has_value(); });
+        // A stream can hide between stock spawn and publication. Keep the
+        // observation while that same level remains loaded, and let ready drops
+        // in other rooms publish without waiting for this room to become visible.
+        auto found = recent.end();
+        if (!protected_birth)
+        {
+            found = std::find_if(recent.begin(), recent.end(), [world](Drop& row) {
+                if (!row.ordinary) return false;
+                auto* actor = static_cast<U::AActor*>(row.actor.Get());
+                if (item_in_world(actor, world)) return true;
+                if (!silverfish::native_zone::loaded_actor_level(actor, world)) row.ordinary.reset();
+                return false;
+            });
+        }
         if (!protected_birth && found == recent.end()) return {};
         auto& drop = protected_birth ? *farmhouse.candidate : *found;
         const auto origin = *drop.ordinary;
