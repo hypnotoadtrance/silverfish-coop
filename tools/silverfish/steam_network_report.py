@@ -61,6 +61,7 @@ TIMELINE_COLUMNS = (
     "gameplay_heartbeat_replies_over_100_ms",
     *_HEARTBEAT_TIMELINE_COUNTERS,
     *_STEAM_RECEIVE_TIMELINE_COUNTERS,
+    *interaction_timing.LOCAL_BRIDGE_WINDOW_FIELDS,
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -450,6 +451,7 @@ class _Report:
             (heartbeat_window or {}).get("replies_over_100_ms"),
             *(activity.get(field) for field in _HEARTBEAT_TIMELINE_COUNTERS),
             *(_counter_delta(last_pressure, pressure, field) for field in _STEAM_RECEIVE_TIMELINE_COUNTERS),
+            *((interaction_window or {}).get(field) for field in interaction_timing.LOCAL_BRIDGE_WINDOW_FIELDS),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,

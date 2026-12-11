@@ -840,6 +840,42 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(GUEST), output.read_text())
         self.assertNotIn(str(GUEST + 20), output.read_text())
 
+    async def test_local_bridge_report_counts_queue_reply_and_deferrals_separately(self):
+        bridge = local_bridge.LocalBridge.__new__(local_bridge.LocalBridge)
+        bridge._lock = asyncio.Lock()
+        bridge._command_count = 0
+        bridge._submit = Mock(return_value=1)
+        bridge._wait = Mock(return_value=-2)
+        bridge._cancel = Mock()
+        known = b"a" * 32 + b"\tnative-stock-door-project\tprivate-target\n"
+        unknown = b"a" * 32 + b"\tprivate-action\n"
+
+        with interaction_timing.capture() as timing:
+            async with bridge._lock:
+                waiting = asyncio.create_task(bridge.command(known, 1))
+                await asyncio.sleep(0)
+                with self.assertRaises(local_bridge.LocalCommandDeferred):
+                    await bridge.command(known, 1, skip_if_busy=True)
+                bridge._submit.assert_not_called()
+            with self.assertRaises(local_bridge.LocalCommandNotSubmitted):
+                await waiting
+            with self.assertRaises(local_bridge.LocalCommandNotSubmitted):
+                await bridge.command(unknown, 1)
+            with interaction_timing.capture() as other:
+                self.assertEqual(other.result(), {})
+
+        result = timing.result()
+        self.assertEqual(list(result["local_bridge_queue_wait"]), ["door_projection"])
+        self.assertEqual(result["local_bridge_queue_wait"]["door_projection"]["completed"], 1)
+        self.assertEqual(result["local_bridge_reply_wait"]["door_projection"]["completed"], 0)
+        self.assertEqual(result["local_bridge_reply_wait"]["door_projection"]["incomplete"], 1)
+        self.assertEqual(result["local_bridge_busy"], {"door_projection": 1})
+        window = timing.take_interaction_window()
+        self.assertEqual(window["local_bridge_busy"], 1)
+        self.assertIn("local_bridge_queue_max_us", window)
+        self.assertNotIn("local_bridge_reply_max_us", window)
+        self.assertEqual(bridge._command_count, 0)
+
     async def test_steam_timing_measures_stock_request_on_both_sides_of_the_tunnel(self):
         _, host, _ = await self.start(HOST)
         _, guest, _ = await self.start(GUEST)
@@ -901,6 +937,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     loose.claim.assert_not_called()
                     self.assertEqual(await client.gameplay_action(loose.CLAIM, "b" * 32, target),
                                      {"fixture": "private_item"})
+                    bridge = local_bridge.LocalBridge.__new__(local_bridge.LocalBridge)
+                    bridge._lock, bridge._command_count = asyncio.Lock(), 0
+                    bridge._submit, bridge._cancel = Mock(return_value=1), Mock()
+                    receipt = b"private_stock_game_receipt\n"
+
+                    def game_tick(ticket, timeout):
+                        time.sleep(.035)
+                        return len(receipt)
+
+                    def copy_receipt(ticket, buffer, count):
+                        buffer.raw = receipt
+                        return True
+
+                    bridge._wait, bridge._copy = game_tick, copy_receipt
+                    self.assertEqual(await bridge.command(b"b" * 32 + b"\tnative-world-loot-present-claim\tprivate_item\n", 1),
+                                     receipt.decode("ascii"))
                     await queued
                     await self.ready(lambda: wire.statistics()["keepalive_probes_acked"] > 0)
                     self.assertFalse(any(report.exists() for report in reports.values()))
@@ -919,6 +971,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("guest_round_trip", host_timing)
         self.assertNotIn("guest_wire_round_trip", host_timing)
         self.assertNotIn("host_settlement", guest_timing)
+        local_apply = guest_timing["local_bridge_reply_wait"]["pickup_projection"]
+        self.assertEqual(local_apply["completed"], 1)
+        self.assertGreaterEqual(local_apply["max_us"], 35_000)
+        self.assertNotIn("local_bridge_reply_wait", host_timing)
         guest_heartbeat = guest_report["overall"]["gameplay_heartbeat"]
         self.assertGreaterEqual(guest_heartbeat["replies"], 1)
         self.assertGreater(guest_heartbeat["max_rtt_us"], 0)
@@ -935,6 +991,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(row["guest_interactions_over_100_ms"] or 0 for row in guest_rows), 1)
         self.assertEqual(max(row["guest_interaction_round_trip_max_us"] or 0 for row in guest_rows),
                          guest_timing["guest_round_trip"]["pickup"]["max_us"])
+        self.assertEqual(max(row["local_bridge_reply_max_us"] or 0 for row in guest_rows), local_apply["max_us"])
+        self.assertEqual(max(row["local_bridge_queue_max_us"] or 0 for row in guest_rows),
+                         guest_timing["local_bridge_queue_wait"]["pickup_projection"]["max_us"])
         self.assertEqual(max(row["host_interaction_queue_max_us"] or 0 for row in host_rows),
                          host_timing["host_queue_wait"]["pickup"]["max_us"])
         self.assertEqual(max(row["host_interaction_settlement_max_us"] or 0 for row in host_rows),
@@ -942,6 +1001,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(host_timing["host_settlement"]["pickup"]["max_us"], 100_000)
         for report in reports.values():
             self.assertNotIn("private_item", report.read_text())
+            self.assertNotIn("private_stock_game_receipt", report.read_text())
             self.assertNotIn(request["guest_id"], report.read_text())
 
     async def start(self, peer, *, native_title=False):

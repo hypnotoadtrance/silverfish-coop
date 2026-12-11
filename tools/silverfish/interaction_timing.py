@@ -1,4 +1,4 @@
-"""Bounded, opt-in timings for shared gameplay requests and heartbeats."""
+"""Bounded, opt-in timings for shared gameplay requests, local commands, and heartbeats."""
 
 from bisect import bisect_left
 from contextlib import contextmanager
@@ -12,6 +12,42 @@ INTERACTION_WINDOW_FIELDS = (
     "guest_interaction_replies", "guest_interactions_over_100_ms", "guest_interaction_round_trip_max_us",
     "host_interaction_queue_max_us", "host_interaction_settlement_max_us",
 )
+LOCAL_BRIDGE_WINDOW_FIELDS = (
+    "local_bridge_queue_max_us", "local_bridge_reply_max_us", "local_bridge_busy",
+)
+
+_BRIDGE_CATEGORIES = {
+    b"native-loot-roll-local": "container_roll_read",
+    b"native-resident-crate-project": "container_projection",
+    b"native-world-loot-frame": "world_loot_projection",
+    b"native-loot-adopt-outcome": "container_settlement",
+    b"native-loot-recover-outcome": "container_settlement",
+    b"native-loot-claim": "pickup_settlement",
+    b"native-loot-claim-recover": "pickup_settlement",
+    b"native-resident-placed-pickup": "pickup_settlement",
+    b"native-world-loot-present-claim": "pickup_projection",
+    b"native-loose-pickup-present-claim": "pickup_projection",
+    b"native-resident-placed-pickup-view": "placed_pickup_view",
+    b"native-resident-placed-respawns": "pickup_respawn_scan",
+    b"native-guest-ui-read-memory": "inventory_read",
+    b"native-guest-ui-project-memory": "inventory_projection",
+    b"native-stock-door-guest-interact": "door_settlement",
+    b"native-stock-door-project": "door_projection",
+    b"native-resident-stock-switch-report": "switch_settlement",
+    b"native-resident-stock-switch-project": "switch_projection",
+    b"native-resident-lockpick": "lockpick_settlement",
+    b"native-resident-lockpick-project": "lockpick_projection",
+}
+
+
+def bridge_category(payload):
+    if payload[32:33] != b"\t":
+        return None
+    header_end = payload.find(b"\n", 33, 97)
+    if header_end == -1:
+        header_end = 97
+    argument = payload.find(b"\t", 33, header_end)
+    return _BRIDGE_CATEGORIES.get(payload[33:header_end if argument == -1 else argument])
 
 
 @dataclass
@@ -28,7 +64,9 @@ class _Durations:
         if accepted is None:
             self.incomplete += 1
             return
-        elapsed_us = (ended_ns - started_ns) // 1_000
+        return self.add_elapsed((ended_ns - started_ns) // 1_000, accepted)
+
+    def add_elapsed(self, elapsed_us, accepted):
         self.buckets[bisect_left(_BOUNDS_US, elapsed_us)] += 1
         self.total_us += elapsed_us
         if self.max_ended_unix_ms is None or elapsed_us > self.max_us:
@@ -67,6 +105,9 @@ class _Capture:
         self.settlement = {}
         self.busy = {}
         self.pending = {}
+        self.bridge_queue = {}
+        self.bridge_reply = {}
+        self.bridge_busy = {}
         self.heartbeat_window = {}
         self.snapshot_window = {}
         self.interaction_window = {}
@@ -173,6 +214,27 @@ class _Capture:
         elapsed = self._record(self.settlement, entry.category, entry.started_ns, perf_counter_ns(), accepted)
         self._note_maximum("host_interaction_settlement_max_us", elapsed)
 
+    def local_bridge_deferred(self, category):
+        self.bridge_busy[category] = self.bridge_busy.get(category, 0) + 1
+        window = self.interaction_window
+        window["local_bridge_busy"] = window.get("local_bridge_busy", 0) + 1
+
+    def local_bridge_finished(self, category, elapsed_queue, elapsed_reply, *, submitted):
+        for table, field, elapsed in (
+            (self.bridge_queue, "local_bridge_queue_max_us", elapsed_queue),
+            (self.bridge_reply, "local_bridge_reply_max_us", elapsed_reply),
+        ):
+            if table is self.bridge_reply and not submitted:
+                continue
+            duration = table.get(category)
+            if duration is None:
+                duration = table[category] = _Durations()
+            if elapsed is None:
+                duration.incomplete += 1
+            else:
+                duration.add_elapsed(elapsed, True)
+                self._note_maximum(field, elapsed)
+
     def result(self):
         tables = {
             name: {category: duration.result() for category, duration in table.items()}
@@ -186,6 +248,17 @@ class _Capture:
                 size: {**row.durations.result(), "request_bytes": row.request_bytes, "reply_bytes": row.reply_bytes}
                 for size, row in self.guest_wire.items()
             }
+        for name, stage in (("local_bridge_queue_wait", self.bridge_queue), ("local_bridge_reply_wait", self.bridge_reply)):
+            if not stage:
+                continue
+            tables[name] = {}
+            for category, duration in stage.items():
+                row = duration.result()
+                row["completed"] = row.pop("accepted")
+                del row["refused"]
+                tables[name][category] = row
+        if self.bridge_busy:
+            tables["local_bridge_busy"] = self.bridge_busy.copy()
         return {"bucket_upper_bounds_us": _BOUNDS_US, **tables} if tables else {}
 
 

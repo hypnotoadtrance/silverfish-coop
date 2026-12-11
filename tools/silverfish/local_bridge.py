@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 import uuid
 
+from . import interaction_timing
 from .guest_request_scope import mark_effect
 
 
@@ -543,14 +544,23 @@ class LocalBridge(LocalStatus):
         return bool(self.has_pause_steam_invite and self._steam_pause_take(token.encode("ascii")))
 
     async def command(self, payload: bytes, timeout: float, *, skip_if_busy: bool = False, timing=None) -> str:
+        capture = interaction_timing.active.get()
+        category = interaction_timing.bridge_category(payload) if capture is not None else None
+        if category is not None and timing is None:
+            timing = {}
         if timing is not None:
             timing["lane_enter_us"] = time.monotonic_ns() // 1000
         # Account for waiting commands even during the lock's unlocked handoff.
         if skip_if_busy and self._command_count:
+            if category is not None:
+                capture.local_bridge_deferred(category)
             raise LocalCommandDeferred("The local co-op command lane is busy")
+        acquired = readable = False
+        ticket = 0
         self._command_count += 1
         try:
             async with self._lock:
+                acquired = True
                 if timing is not None:
                     timing["lane_acquired_us"] = time.monotonic_ns() // 1000
                 ticket = self._submit(payload, len(payload))
@@ -574,13 +584,19 @@ class LocalBridge(LocalStatus):
                     if not self._copy(ticket, buffer, size):
                         raise LocalCommandReplyUnavailable("The local co-op command receipt changed")
                     try:
-                        return buffer.raw.decode("utf-8")
+                        result = buffer.raw.decode("utf-8")
                     except UnicodeDecodeError as error:
                         raise LocalCommandReplyUnavailable("The local co-op command receipt is unreadable") from error
+                    readable = True
+                    return result
                 finally:
                     self._cancel(ticket)
         finally:
             self._command_count -= 1
+            if category is not None:
+                elapsed_queue = timing["lane_acquired_us"] - timing["lane_enter_us"] if acquired else None
+                elapsed_reply = timing["native_reply_us"] - timing["native_submit_return_us"] if readable else None
+                capture.local_bridge_finished(category, elapsed_queue, elapsed_reply, submitted=bool(ticket))
 
     def input_ready(self):
         return bool(self._input_ready())
