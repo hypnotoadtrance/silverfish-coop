@@ -177,7 +177,8 @@ namespace
     constexpr std::string_view resident_combat_read_suffix = "-recover";
     constexpr std::string_view combat_receipt_unavailable = "native_weapon_shot_reply_unavailable";
     constexpr std::string_view resident_melee_action = "native-resident-melee-contact";
-    constexpr std::size_t resident_melee_body_limit = 768;
+    constexpr std::size_t resident_melee_body_limit = 1280;
+    constexpr std::size_t resident_melee_frame_limit = resident_melee_body_limit + 1024;
     namespace melee = silverfish::native_guest_melee;
     constexpr std::size_t input_capacity = 64;
     constexpr std::uint32_t prop_poses_limit = 4 * 400;
@@ -740,6 +741,8 @@ namespace
                 if (combat_action == "native-resident-weapon-reload-result" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_reload_body_limit + 1024)
                     return NativeCommand::resident_weapon_reload_result;
+                if (combat_action == resident_melee_action && id_end + 1 + payload.size() <= resident_melee_frame_limit)
+                    return NativeCommand::resident_melee_contact;
                 if (combat_action == "native-resident-inventory-layout" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_stash_report_limit + 1024)
                     return NativeCommand::resident_inventory_layout;
@@ -760,7 +763,6 @@ namespace
             if (combat_action == "native-resident-throwable") return NativeCommand::resident_throwable;
             if (combat_action == "native-resident-weapon-shot") return NativeCommand::resident_weapon_shot;
             if (combat_action == "native-resident-weapon-contact") return NativeCommand::resident_weapon_contact;
-            if (combat_action == resident_melee_action) return NativeCommand::resident_melee_contact;
             if (action == "native-resident-lockpick") return NativeCommand::resident_lockpick;
             if (action == "native-resident-stock-switch-report") return NativeCommand::resident_power_report;
         }
@@ -12234,8 +12236,11 @@ namespace silverfish::local_bridge
             record.starts_with("native-resident-stock-dialogue\t") && layout_body.starts_with("!note|");
         const bool resident_reload_result = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
             record.starts_with("native-resident-weapon-reload-result\t");
+        const bool resident_melee_contact = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
+            record.starts_with("native-resident-melee-contact\t");
         const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
             resident_note ? silverfish::native_stock_quest_journal::note_report_limit + 1024 :
+            resident_melee_contact ? resident_melee_frame_limit :
             resident_reload_result ? silverfish::native_guest_item::resident_reload_body_limit + 1024 :
             resident_large_layout ? silverfish::native_guest_item::resident_stash_report_limit + 1024 :
             resident_crate_outcome || (crate_outcome_input_enabled && record.starts_with("loot-crate-open\t"))

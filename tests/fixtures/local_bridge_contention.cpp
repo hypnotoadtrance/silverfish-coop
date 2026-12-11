@@ -309,6 +309,70 @@ int main()
     SilverfishBridgeCloseV1();
     assert(SilverfishBridgeStatusRevisionV1() == 0);
 
+    // Keep all exact mounted names and stock scalars through the native input queue.
+    const std::string long_area = "/Custom-Campaign/" + std::string(144, 'M') + "/Foundry";
+    const std::string long_pawn = "Player_FP_C " + long_area + ".Foundry:PersistentLevel.Player_FP_C_2147483647";
+    std::string foundry_npc = "/Custom-Campaign/Maps/Streamed_Foundry.Streamed_Foundry:PersistentLevel.";
+    foundry_npc.resize(384, 'E');
+    const std::string component = "Imported Mesh-" + std::string(113, 'C');
+    const std::string bone = "Large Bone-" + std::string(116, 'B');
+    const std::string token(32, 'a'), guid(32, 'B');
+    melee::ResidentContact long_contact{2, guid, {foundry_npc, component}};
+    auto& hit = long_contact.contact;
+    hit.bone = bone;
+    hit.offset.fill(-1.2345678912345678e-307);
+    hit.direction.fill(0.5773502691896258);
+    hit.knockback = -1.2345678912345678e-307;
+    hit.damage.fill(-1.2345678912345678e-307);
+    const auto long_body = resident_melee_body(long_contact);
+    assert(long_body.size() > 1024);
+    const auto decoded_hit = parse_resident_melee_contact(std::string_view(long_body).substr(guid.size() + 1));
+    assert(decoded_hit && decoded_hit->identity == foundry_npc && decoded_hit->component == component &&
+           decoded_hit->bone == bone && decoded_hit->offset == hit.offset && decoded_hit->direction == hit.direction &&
+           decoded_hit->damage == hit.damage && decoded_hit->knockback == hit.knockback);
+    const silverfish::native_guest_join::OrdinaryVisit long_visit{token, token, long_area, token, nullptr};
+    const auto long_record = resident_input_prefix(resident_melee_action, long_visit, long_pawn) + "2\t" + long_body + "\n";
+    assert(long_record.size() > input_limit);
+    assert(SilverfishBridgeOpenV1() == 1);
+    // The standalone fixture has no title handshake or engine tick callback.
+    resident_status_enabled = true;
+    native_dispatch_installed = true;
+    native_resident_owner = ResidentOwner::guest;
+    assert(silverfish::local_bridge::queue_input(long_record));
+    assert(!silverfish::local_bridge::queue_input(std::string(input_limit + 1, 'X')));
+    assert(SilverfishBridgeReadInputV1(batch.data(), batch.size()) == long_record.size());
+    assert(std::string_view(batch.data(), long_record.size()) == long_record);
+
+    native_resident_owner = ResidentOwner::host;
+    const std::string long_operation = "op:" + token;
+    const auto long_command = [&](std::string_view action, const std::string& body) {
+        return token + '\t' + std::string{action} + '\t' + long_pawn +
+            "\t00000000-0000-0000-0000-000000000001\t" + token + "\t2\t" + body + '\t' + long_operation + '\n';
+    };
+    // Exercise the expanded host frame even when the actual serializer used shorter scalars.
+    std::string long_command_body = long_body;
+    std::size_t scalar = 0;
+    while ((scalar = long_command_body.find("e-307", scalar)) != std::string::npos)
+    {
+        long_command_body.insert(scalar, 6, '0');
+        scalar += 11;
+    }
+    const auto recovery = std::string{resident_melee_action} + "-recover";
+    for (std::string_view action : {resident_melee_action, std::string_view{recovery}})
+    {
+        const auto melee_command = long_command(action, long_command_body);
+        assert(melee_command.size() > native_command_limit);
+        const auto melee_ticket = SilverfishBridgeSubmitV1(melee_command.data(), static_cast<std::uint32_t>(melee_command.size()));
+        assert(melee_ticket > 0 && native_queued == NativeCommand::resident_melee_contact);
+        SilverfishBridgeCancelV1(melee_ticket);
+    }
+    native_resident_owner = ResidentOwner::none;
+    resident_status_enabled = false;
+    native_dispatch_installed = false;
+    SilverfishBridgeCloseV1();
+    std::printf("Mounted melee retained %zu input bytes and %zu host command bytes\n",
+        long_record.size(), long_command(resident_melee_action, long_command_body).size());
+
     // The guest could lose its stock save after the first pellet was applied.
     ResidentContactReceipt pellets{"operation", "payload", {}, "pellets:", 2};
     std::vector<std::size_t> attempted;

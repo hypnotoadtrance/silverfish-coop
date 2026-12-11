@@ -25,7 +25,8 @@ LOCAL_COMMANDS = (*ACTIONS, *(action + RECOVER_SUFFIX for action in ACTIONS), PR
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
 MAX_CONTACT_BODY = 768
-MAX_MELEE_BODY = 768
+# A maximum-size actor, component, and bone plus exact native double values.
+MAX_MELEE_BODY = 1280
 MAX_RELOAD_BODY = 4096
 _BODY_LIMITS = {CONTACT: MAX_CONTACT_BODY, MELEE: MAX_MELEE_BODY, RELOAD: MAX_RELOAD_BODY}
 _RELOAD_COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
@@ -324,8 +325,8 @@ def _contact_effect(body: str, effect: str) -> bool:
 
 def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
     for action, prefix in zip(ACTIONS, INPUTS, strict=True):
-        if fields := native_inventory_layout.scoped_input(record, prefix,
-                record_limit=MAX_RELOAD_BODY + 1024 if action == RELOAD else native_inventory_layout.INPUT_LIMIT):
+        limit = _BODY_LIMITS[action] + 1024 if action in (MELEE, RELOAD) else native_inventory_layout.INPUT_LIMIT
+        if fields := native_inventory_layout.scoped_input(record, prefix, record_limit=limit):
             try:
                 report = parse_body(action, fields[2], fields[1])
             except ValueError:

@@ -5178,8 +5178,12 @@ class Bridge:
                     return native_inventory_layout.MAX_STASH_BYTES
                 if index == 4 and action == native_stock_quest_journal.DIALOGUE:
                     return native_stock_quest_journal.MAX_NOTE_REPORT
-                if index == 6 and action.removesuffix(native_resident_combat.RECOVER_SUFFIX) == native_resident_combat.RELOAD:
-                    return native_resident_combat.MAX_RELOAD_BODY
+                if index == 6:
+                    combat_action = action.removesuffix(native_resident_combat.RECOVER_SUFFIX)
+                    if combat_action == native_resident_combat.RELOAD:
+                        return native_resident_combat.MAX_RELOAD_BODY
+                    if combat_action == native_resident_combat.MELEE:
+                        return native_resident_combat.MAX_MELEE_BODY
             if index == 4 and action in native_resident_consumable.LOCAL_COMMANDS and self.local_bridge is not None:
                 return native_resident_consumable.MAX_CONTAINER_BODY
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:

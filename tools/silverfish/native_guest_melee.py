@@ -113,7 +113,8 @@ def contact_payload(payload, *, resident=False):
         bone = fields.pop()
         if bone != "-" and (not re.fullmatch(r"[ -~]{1,127}", bone) or any(ch in bone for ch in "|@")):
             return False
-    if not contact_identity(fields[0], resident=resident) or not re.fullmatch(r"[A-Za-z0-9_]{1,127}", fields[1]):
+    component = r"[A-Za-z0-9_ -]{1,127}" if resident else r"[A-Za-z0-9_]{1,127}"
+    if not contact_identity(fields[0], resident=resident) or not re.fullmatch(component, fields[1]):
         return False
     if any(not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value) for value in fields[2:]):
         return False

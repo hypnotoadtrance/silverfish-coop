@@ -571,6 +571,52 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, report.target, combat.CONTACT), result)
         bridge.local_bridge.command.assert_awaited_once()
 
+    async def test_mounted_melee_keeps_full_component_and_bone_through_receipt_recovery(self):
+        area = "/Custom-Campaign/" + "LongPath" * 18 + "/Foundry"
+        pawn = f"Player_FP_C {area}.Foundry:PersistentLevel.Player_FP_C_2147483647"
+        room = "/Custom-Campaign/Maps/Streamed_Foundry.Streamed_Foundry:PersistentLevel."
+        actor = room + "E" * (384 - len(room))
+        component = "Imported Mesh-" + "C" * 113
+        bone = "Large Bone-" + "B" * 116
+        direction = "0.5773502691896258"
+        scalar = "-1.2345678912345678912345e-307"
+        body = f"{GUID}|" + ";".join((actor, component, *([scalar] * 3), *([direction] * 3), scalar,
+                                      "0", *([scalar] * 11), bone))
+        fields = combat.MELEE, SESSION, EPOCH, OWNER.replace("-", ""), area, pawn, "2", body
+        wire = "\t".join(fields).encode("ascii")
+        self.assertGreater(len(wire), 1536)
+        self.assertGreater(len(body), 1024)
+        report = combat.parse_input(wire)
+        self.assertIsInstance(report, combat.MeleeContactInput)
+        self.assertEqual(report.body, body)
+
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, area, OWNER, pawn)
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        bridge = runtime.Bridge(Path("unused"), None)
+        dispatched = []
+
+        async def settle(request, timeout):
+            self.assertGreater(len(request), 1536)
+            nonce, action, target, owner, epoch, sequence, sent_body, operation = request.decode("ascii").strip().split("\t")
+            self.assertEqual((target, owner, epoch, sequence, sent_body, operation),
+                             (pawn, OWNER, EPOCH, "2", body, f"op:{OP}"))
+            dispatched.append(action)
+            if action == combat.MELEE:
+                raise LocalCommandReplyUnavailable("Stock death receipt was delayed")
+            reply = combat.MELEE + "-reply", "1", nonce, area, target, owner, epoch, sequence, operation, "applied", "defeated"
+            return "\t".join(reply) + "\n"
+
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=settle))
+        state = combat.HostCombat()
+        with (patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+              patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True))):
+            result = await state.apply(host, bridge, "peer", OWNER, OP, report.target, combat.MELEE)
+            self.assertEqual(result[report.result_key]["effect"], "defeated")
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, report.target, combat.MELEE), result)
+        self.assertEqual(dispatched, [combat.MELEE, combat.MELEE + combat.RECOVER_SUFFIX])
+
     async def test_contact_replays_and_defers_live_level_membership_to_native(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
