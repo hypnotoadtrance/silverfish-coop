@@ -113,7 +113,7 @@ _ROSTER_SECTIONS = {
     "native_destructible_overflow": None,
     # False splits at the last colon. True splits at the first.
     "native_resident_electrodes": False,
-    "native_mobile_canisters": True,
+    "native_mobile_canisters": False,
     "native_acid_pools": True,
 }
 _MAX_ROSTER_ROWS = 512

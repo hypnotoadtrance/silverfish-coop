@@ -1777,11 +1777,14 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         snapshot = gameplay_snapshot
         area = OBSERVATORY
         visit = "a" * 32
+        canisters = sorted(f"/CoopPack/Maps/{room}.{room}:PersistentLevel.Prop_FuelDrum_C_{i:03d}:0"
+                           for room in ("Depot-A", "Depot-B") for i in range(45))
+        canisters.append("Prop_FuelDrum_C_007:1")
         sections = {
             "native_destructible_roster": [f"WoodBarricade_BP_C_{i:03d}" for i in range(120)],
             "native_resident_electrodes": [f"p{area}.Observitory_P:PersistentLevel.Electrode_BP_C_{i}:0"
                                            for i in sorted(range(90), key=str)],
-            "native_mobile_canisters": [f"Anomaly_Canister_BP_C_{i}:0" for i in sorted(range(90), key=str)],
+            "native_mobile_canisters": canisters,
             "native_acid_pools": [f"AcidPool_BP_C_{i}:a" for i in sorted(range(48), key=str)],
         }
         gameplay = {"players": {}, **{name: {"map": area, "epoch": visit, "actors": rows}
@@ -1813,6 +1816,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         legacy, legacy_size = exchange("older", old.base, snapshot.JOURNAL_ROW_LEVEL)
         self.assertEqual(lost[snapshot.BASE], reply[snapshot.BASE])
         self.assertEqual(set(reply[snapshot.DELTA][snapshot.ROSTER_CHANGES]), sections.keys())
+        self.assertEqual(reply[snapshot.DELTA][snapshot.ROSTER_CHANGES]["native_mobile_canisters"],
+                         {"changed": [canisters[7]], "removed": []})
         self.assertNotIn(snapshot.ROSTER_CHANGES, legacy[snapshot.DELTA])
         displayed = reader.read(reply)
         self.assertEqual(displayed, gameplay)
