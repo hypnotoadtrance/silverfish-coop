@@ -497,7 +497,10 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         host.store = Mock()
         host.guest = {"guest_id": "peer", "character_id": GUEST, "lease_id": "lease", "disconnected": None}
         host.members = Mock(grace_seconds=90)
-        host.members.disconnect.return_value = SimpleNamespace(character_id=GUEST)
+        member = SimpleNamespace(character_id=GUEST, entered=True, binding=None)
+        host.members.get.return_value = member
+        host.members.disconnect.return_value = member
+        host.enrollment = SimpleNamespace(pending=None)
         host.interrupt_departure_reports = Mock()
         host.consume_guest_leave = lambda guest_id: False
 

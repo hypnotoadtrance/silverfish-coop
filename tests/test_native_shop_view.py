@@ -110,7 +110,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock(return_value={})
         client = SimpleNamespace(
             last_game={"native_shop_view": dict(state="ready", stock=True, sequence=3, map=visit[2], pawn=visit[3])},
-            gameplay_action=send,
+            gameplay_action=send, stock_interaction_scope=lambda: visit,
         )
         clock = Mock(return_value=100.0)
         with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
@@ -146,7 +146,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 send = AsyncMock(side_effect=[TimeoutError("lost close"), {}])
                 client = SimpleNamespace(last_game={"save_scope": "c" * 32, "native_shop_view": {
                     "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
-                }}, gameplay_action=send)
+                }}, gameplay_action=send, stock_interaction_scope=lambda: visit)
                 clock = Mock(return_value=100.0)
                 with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
                     view.poll(client, visit, ())
@@ -180,7 +180,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock(return_value={})
         client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
             "state": "ready", "stock": True, "sequence": old.sequence, "map": visit[2], "pawn": visit[3],
-        }}, gameplay_action=send)
+        }}, gameplay_action=send, stock_interaction_scope=lambda: visit)
         clock = Mock(return_value=100.)
         with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
             view.poll(client, visit, (old,))
@@ -209,7 +209,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(view.close)
         send = AsyncMock(return_value={})
         screen = {"state": "ready", "stock": True, "sequence": old.sequence, "map": visit[2], "pawn": visit[3]}
-        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": screen}, gameplay_action=send)
+        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": screen},
+                                 gameplay_action=send, stock_interaction_scope=lambda: visit)
         clock = Mock(return_value=100.)
         with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
             view.poll(client, visit, (old,))
@@ -253,7 +254,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock(side_effect=action)
         client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
             "state": "ready", "stock": True, "sequence": cash.sequence, "map": visit[2], "pawn": visit[3],
-        }}, gameplay_action=send)
+        }}, gameplay_action=send, stock_interaction_scope=lambda: visit)
         clock = Mock(return_value=100.)
         with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
             view.poll(client, visit, ())
@@ -278,9 +279,69 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.await_args.args[2], barter.target("touch"))
             self.assertEqual(send.await_count, 3)
 
+    async def test_delayed_close_retires_when_the_guest_binding_changes(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        save = "c" * 32
+        for next_visit, next_save in ((visit, "d" * 32), ((*visit[:3], "new pawn"), save),
+                                      ((visit[0], "e" * 32, *visit[2:]), save)):
+            with self.subTest(visit=next_visit, save=next_save):
+                view = native_trade_screen.GuestPresence()
+                self.addAsyncCleanup(view.close)
+                closing, cancelled = asyncio.Event(), asyncio.Event()
+                old = native_trade_screen.Window(visit, "shop", 3, save)
+                new = native_trade_screen.Window(next_visit, "shop", 5, next_save)
+
+                async def action(_action, _operation, target):
+                    if target == old.target("close"):
+                        closing.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            cancelled.set()
+                    self.assertEqual(target, new.target("touch"))
+
+                send = AsyncMock(side_effect=action)
+                client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
+                    "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
+                }}, gameplay_action=send, stock_interaction_scope=Mock(return_value=visit))
+                clock = Mock(return_value=100.0)
+                with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+                    view.poll(client, visit, ())
+                    client.last_game.pop("native_shop_view")
+                    view.poll(client, visit, ())
+                    await asyncio.wait_for(closing.wait(), 1)
+                    view.poll(client, None, ())
+                    self.assertFalse(cancelled.is_set())
+
+                    client.last_game = {"save_scope": next_save, "native_shop_view": {
+                        "state": "ready", "stock": True, "sequence": 5, "map": next_visit[2], "pawn": next_visit[3],
+                    }}
+                    client.stock_interaction_scope.return_value = next_visit
+                    view.poll(client, next_visit, ())
+                    clock.return_value += native_trade_screen._RENEW_SECONDS
+                    view.poll(client, next_visit, ())
+                    await asyncio.sleep(0)
+                    self.assertTrue(cancelled.is_set())
+                    self.assertEqual([call.args[2] for call in send.await_args_list],
+                                     [old.target("close"), new.target("touch")])
+
+    async def test_queued_trade_close_checks_binding_at_send_time(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        view = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(view.close)
+        client = SimpleNamespace(last_game={"native_shop_view": {
+            "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
+        }}, gameplay_action=AsyncMock(), stock_interaction_scope=Mock(return_value=visit))
+        view.poll(client, visit, ())
+        client.last_game.clear()
+        view.poll(client, visit, ())
+        client.stock_interaction_scope.return_value = (*visit[:3], "replacement pawn")
+        await view.tasks["shop"]
+        client.gameplay_action.assert_not_awaited()
+
     async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
-        host = object()
+        host = SimpleNamespace(last_game={"save_scope": "c" * 32})
         for kind in ("shop", "barter"):
             for error in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
                 with self.subTest(kind=kind, error=error):
@@ -305,8 +366,25 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 bridge = SimpleNamespace(local_bridge=object(), command=command)
                 with patch.object(HostSnapshots, "visit", side_effect=[visit, None]):
                     with self.assertRaises(LocalCommandNotSubmitted):
-                        await native_trade_screen.perform(object(), bridge, "guest", visit.character, window.target(edge))
+                        await native_trade_screen.perform(SimpleNamespace(last_game={}), bridge, "guest",
+                                                          visit.character, window.target(edge))
                 command.assert_awaited_once()
+
+    async def test_trade_close_does_not_retry_against_a_replaced_host_save(self):
+        visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
+        window = native_trade_screen.Window((visit.session, visit.epoch, visit.area, visit.pawn), "shop", 6)
+        host = SimpleNamespace(last_game={"save_scope": "c" * 32})
+
+        async def replace_save(*_args, **_kwargs):
+            host.last_game = {"save_scope": "d" * 32}
+            raise LocalCommandReplyUnavailable("old close reply unavailable")
+
+        command = AsyncMock(side_effect=replace_save)
+        bridge = SimpleNamespace(local_bridge=object(), command=command)
+        with patch.object(HostSnapshots, "visit", return_value=visit):
+            with self.assertRaises(LocalCommandReplyUnavailable):
+                await native_trade_screen.perform(host, bridge, "guest", visit.character, window.target("close"))
+        command.assert_awaited_once()
 
     async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)

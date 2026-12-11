@@ -35,13 +35,15 @@ async def perform(host, bridge, guest_id, character, target):
     visit = HostSnapshots.visit(host, guest_id, character, session, epoch)
     if visit is None or bridge.local_bridge is None:
         raise party.RuleError("finite_shop_refused_trade_scope")
+    save = host.last_game.get("save_scope")
     command = (PRESENCE, visit.area, visit.pawn, kind, raw, edge)
     try:
         await bridge.command(*command, timeout=.5, update_status=False)
     except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
         # A failed renewal can wait for the next pulse. Closing has no next
         # pulse, and repeating the same close cannot affect a newer screen.
-        if edge != "close" or HostSnapshots.visit(host, guest_id, character, session, epoch) != visit:
+        if (edge != "close" or host.last_game.get("save_scope") != save
+                or HostSnapshots.visit(host, guest_id, character, session, epoch) != visit):
             raise
         await bridge.command(*command, timeout=.5, update_status=False)
     return {}
@@ -69,9 +71,11 @@ class PendingClose:
 
 class GuestPresence:
     def __init__(self):
+        self.scope = None
         self.window = None
         self.pending_close = {}
         self.tasks = {}
+        self.retired = set()
         self.next_touch = 0.0
 
     @staticmethod
@@ -89,7 +93,7 @@ class GuestPresence:
         return None
 
     async def close(self):
-        tasks = tuple(self.tasks.values())
+        tasks = (*self.tasks.values(), *self.retired)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -97,6 +101,8 @@ class GuestPresence:
         self.__init__()
 
     async def _send(self, client, window, edge, operation):
+        if (client.stock_interaction_scope(), client.last_game.get("save_scope")) != (window.visit, window.save):
+            return False
         try:
             await client.gameplay_action(PRESENCE, operation, window.target(edge))
         except (OSError, RuntimeError, ValueError):
@@ -113,6 +119,11 @@ class GuestPresence:
                 pending.retry_at = time.monotonic() + _CLOSE_RETRY_SECONDS
 
     def poll(self, client, visit, settling):
+        for task in tuple(self.retired):
+            if task.done():
+                self.retired.remove(task)
+                if not task.cancelled():
+                    task.result()
         for kind, task in tuple(self.tasks.items()):
             if task.done():
                 del self.tasks[kind]
@@ -122,8 +133,16 @@ class GuestPresence:
         now = time.monotonic()
         save = client.last_game.get("save_scope")
         observed = self._window(client.last_game, visit)
-        if self.window is not None and (self.window.visit, self.window.save) != (visit, save):
+        if self.scope != (visit, save):
+            # A temporary unavailable scope is handled above. Once a new
+            # binding is confirmed, its requests can use the lane immediately.
+            self.scope = visit, save
             self.window = None
+            self.pending_close.clear()
+            for task in self.tasks.values():
+                task.cancel()
+                self.retired.add(task)
+            self.tasks.clear()
         settling = {window for window in settling
                     if window is not None and (window.visit, window.save) == (visit, save)}
         sequences = {window.kind: window.sequence for window in settling}
@@ -133,7 +152,7 @@ class GuestPresence:
             return window.sequence >= sequences.get(window.kind, MAX_SEQUENCE + 1)
 
         for window, earlier in tuple(self.pending_close.items()):
-            if (window.visit, window.save) != (visit, save) or window == observed:
+            if window == observed:
                 del self.pending_close[window]
             elif waiting(window):
                 earlier.expires = now + _CLOSE_WINDOW_SECONDS
