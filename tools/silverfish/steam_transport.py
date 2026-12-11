@@ -712,8 +712,7 @@ class SteamTransport:
         # membership loss without a chat callback. Empty or conflicting samples
         # only suspend forwarding, since they can occur during an SDK outage.
         owner_present = owner in members and len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
-        if (owner_present and local not in members and self._guest is not None
-                and self._running_guest_route is not None and self._running_guest_route.lobby == self.lobby):
+        if owner_present and local not in members and self._guest is not None:
             if self._guest_absent_since is None:
                 self._guest_absent_since = now
             elif now - self._guest_absent_since >= _RELAY_ABSENCE_GRACE:

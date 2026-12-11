@@ -1446,7 +1446,21 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         previous = seat._route
                         await forms.handle("new-character", {})
                         generation = "c" * 32
-                        if offset != 1:
+                        if offset == 0:
+                            # Steam can return a populated roster without this guest
+                            # while the owner still resolves and no callback arrives.
+                            with patch.object(api, "lobby_owner", return_value=HOST):
+                                self.platform.members.remove(account)
+                                seat.transport._refresh_roster()
+                                self.assertFalse(seat.transport._allowed(HOST))
+                                self.assertTrue(seat.title_join.route_available(previous))
+                                self.platform.members.add(account)
+                                seat.transport._refresh_roster()
+                                self.assertTrue(seat.transport._allowed(HOST))
+                                self.platform.members.remove(account)
+                                await self.ready(lambda: seat.transport.lobby is None, timeout=2)
+                            self.assertTrue(seat.transport.guest_can_retry(LOBBY))
+                        elif offset == 2:
                             lose_membership(account)
                         marker = self.platform.metadata[_METADATA_KEY]
                         if offset == 2:
