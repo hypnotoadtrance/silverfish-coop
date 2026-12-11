@@ -207,9 +207,11 @@
         if (!mode.byte(STR("InAnimationMode"), 1) || !mode.boolean(STR("bForceInitAnimScriptInstance"), false))
             return false;
         stop_weapon_cycle(rig, cycle);
-        if (!ready() || !mode.run() || !ready() ||
-            !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
-                rig, U::Cast<U::AActor>(reflect::owner(rig)))) return false;
+        if (!ready()) return false;
+        auto* pawn = U::Cast<U::AActor>(reflect::owner(rig));
+        // The mode setter can replace the current animation instance.
+        if (!silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(rig, pawn) || !mode.run() || !ready() ||
+            !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(rig, pawn)) return false;
         auto* instance = cycle_instance(rig);
         const U::FWeakObjectPtr live_instance{instance};
         Call set{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"), 1};
