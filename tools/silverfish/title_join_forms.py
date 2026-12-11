@@ -99,11 +99,18 @@ class JoinForms:
                               note="Steam networking is unavailable.", focus="back")
         if action == "steam-public":
             return await self._search()
+        return await self._open_invite()
+
+    async def _open_invite(self) -> Page:
         try:
             self._route = await self._steam.take_invite()
         except SteamBuildMismatch as error:
             return self._show("join-steam-unavailable", "Join via Steam", (_BACK,),
                               note=self._incompatible_lobby(error.host_version), focus="back")
+        except SteamLobbyUnavailable:
+            return self._show("join-steam-invite-retry", "Join via Steam",
+                              (Choice("retry-invite", "Try again"), _BACK),
+                              note="Steam could not open the invitation yet.", focus="retry-invite")
         except (OSError, RuntimeError, ValueError):
             self._route = None
         if self._route is None:
@@ -480,6 +487,8 @@ class JoinForms:
             return await self._search(previous_lobby=first, page=self._index)
         if key == "trust":
             return await self._connect()
+        if key == "retry-invite":
+            return await self._open_invite()
         if key == "connect":
             if screen == "join-address":
                 self._address = values.get("address", "").strip()

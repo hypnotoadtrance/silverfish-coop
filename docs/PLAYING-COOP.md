@@ -72,6 +72,8 @@ The public list shows the mod build below each host name and marks incompatible 
 
 If the lobby closes just after you finish editing, keep the guest game open so you can [recover the finished draft](#rejoin-and-resume).
 
+If Steam temporarily fails to open an accepted invitation, choose **Try again** on the Join via Steam page. You can reuse the original invitation until it expires. A fresh Steam invitation supersedes it.
+
 Steam relay carries the connection without a publicly reachable UDP port. The host remains the authority for the same campaign and character roster. During play, a guest can retry the same lobby if Steam repeatedly omits the host from its member list. When the host closes or rehosts the campaign, use the new Public listing or a fresh invite. Direct IP remains available through the title menu.
 
 The group confirms Steam joining and Public lobby discovery in its playtests. Automated tests also cover the lobby modes, Steam's Join Game callback, and skipping the password prompt for an open lobby. Verify the updated password flow and rejoining after a guest crash in the next two-PC Steam playtest. If Steam is unavailable, check the `steam-coop-status.json` file in the current game bridge for the initialization result.

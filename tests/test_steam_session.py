@@ -15,7 +15,7 @@ import zlib
 
 from tools.silverfish import (
     direct_ip, embedded_startup, interaction_timing, link, local_bridge, native_session_exit, native_title_entry, runtime,
-    service, steam_browser, steam_network_report, steam_session, steamworks,
+    service, steam_browser, steam_network_report, steam_session, steam_transport, steamworks,
 )
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
@@ -1133,6 +1133,82 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((invite.name, invite.note), ("join-steam-unavailable", changed.note))
         settings.connect_native.assert_not_awaited()
         self.assertIsNone(guest.transport.lobby)
+
+    async def test_native_invite_retries_temporary_sdk_failures_before_opening_the_catalogue(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        store = self.enterContext(CampaignStore(self.directory / "invite-campaign"))
+        control = self.enterContext(Control(self.directory / "invite-host", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
+                                          steam_profile=host.transport.peer_profile)
+        server = await link.start_host(
+            "127.0.0.1", 0, "127.0.0.1", 32123, identity,
+            authority.admit, authority.disconnected, on_request=authority.guest_request, enroll=enrollment,
+        )
+        self.addAsyncCleanup(server.close)
+        profile = self.directory / "invite-guest"
+        profile.mkdir()
+        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=profile,
+                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True, timeout=6)
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(settings.close)
+        self.addAsyncCleanup(forms.close)
+        catalogue = AsyncMock(wraps=settings.connect_native)
+
+        with patch.object(service, "staged_build", return_value=BUILD), patch.object(settings, "connect_native", catalogue):
+            async with host.playing(role="host"):
+                await host.transport.host(server.address[1], fingerprint=fingerprint, access="invite")
+                guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+                await self.ready(guest.title_join.poll_invite)
+                with patch.object(guest_api, "join_lobby", return_value=0):
+                    retry = await forms.open("steam-invite")
+                self.assertEqual(retry.focus, "retry-invite")
+                self.assertFalse(guest.title_join.poll_invite())
+                catalogue.assert_not_awaited()
+
+                build = self.platform.metadata.pop(_BUILD_KEY)
+                try:
+                    with patch.object(steam_transport, "_LOBBY_TIMEOUT", .2):
+                        retry = await forms.handle("retry-invite", {})
+                    self.assertEqual(retry.focus, "retry-invite")
+                    self.assertFalse(guest.title_join.poll_invite())
+                    self.assertIsNone(guest.transport.lobby)
+                    catalogue.assert_not_awaited()
+                finally:
+                    self.platform.metadata[_BUILD_KEY] = build
+                page = await forms.handle("retry-invite", {})
+                self.assertEqual((page.name, page.fields), ("join-catalogue", ()))
+                catalogue.assert_awaited_once()
+                guest_id, = CampaignStore.read_existing(store.directory)["guests"]
+                self.assertTrue(enrollment.authorized(guest_id))
+
+    async def test_native_invite_retry_keeps_the_original_expiry_and_yields_to_a_new_invite(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="invite")
+        forms = JoinForms(Mock(spec=TitleJoinSettings), lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        guest.transport.queue_invite(LOBBY)
+        with patch.object(guest_api, "join_lobby", return_value=0):
+            retry = await forms.open("steam-invite")
+        self.assertEqual(retry.focus, "retry-invite")
+        with patch.object(steam_session, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + steam_session._TITLE_OFFER_LIFETIME + 1
+            unavailable = await forms.handle("retry-invite", {})
+        self.assertEqual(unavailable.name, "join-steam-unavailable")
+        guest.transport.queue_invite(LOBBY)
+        with patch.object(guest_api, "join_lobby", return_value=0):
+            retry = await forms.open("steam-invite")
+        self.assertEqual(retry.focus, "retry-invite")
+        guest.transport.queue_invite(LOBBY + 1)
+        self.assertTrue(guest.title_join.poll_invite())
+        route = await guest.title_join.take_invite()
+        self.assertEqual(route.lobby, LOBBY + 1)
+        await guest.title_join.cancel_title_route(route)
 
     async def test_native_public_open_lobby_reaches_catalogue_and_transfers_exact_route(self):
         _, host, _ = await self.start(HOST, native_title=True)
