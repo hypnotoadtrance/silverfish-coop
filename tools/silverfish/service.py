@@ -1104,7 +1104,14 @@ class Host:
                 saved = await self.capture_retained_guest_save(bridge, character, source)
                 guest_records[character] = saved["native_guest_save"]
                 retained_changes[character] = (lease_ids.get(character), saved)
-        revision = await self.commit_checkpoint(saved_party if escrow_records else proposed_party,
+        committed_party = saved_party if escrow_records else proposed_party
+        cash = snapshot.get("native_wallet")
+        if (snapshot.get(NATIVE_RESIDENT_HOST_STATUS) is True
+                and type(cash) is int and native_wallet.MIN_CASH <= cash <= native_wallet.MAX_CASH):
+            # The stock capture and party metadata must describe the same balance.
+            state = self.party if committed_party is None else committed_party
+            committed_party = {**state, "economy": {**state["economy"], "wallet": cash, "native_wallet_active": True}}
+        revision = await self.commit_checkpoint(committed_party,
                                                 native_record=record, guest_records=guest_records,
                                                 unleased_states=unleased_states, require_guest_frames=require_guest_frames,
                                                 retained_guest_changes=retained_changes)

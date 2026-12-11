@@ -131,6 +131,26 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({key: frame["character_id"] for key, frame in recorded["guest_records"].items()},
                          {"first": "first", "second": "second"})
 
+    async def test_paired_checkpoint_uses_stock_cash_from_the_capture_instead_of_the_party_cache(self):
+        self.host.party = party.new_party()
+        self.host.party["economy"]["wallet"] = 23
+        self.host.last_game.update(native_resident_host_status=True, native_wallet=28)
+        proposed = party.new_party()
+        proposed["economy"].update(wallet=15, stock=1, quest_completed=True)
+
+        async def capture(*args, **kwargs):
+            return {**await self.capture(*args, **kwargs), "native_wallet": 32}
+
+        self.bridge.command.side_effect = capture
+        self.assertEqual(await self.host.checkpoint_native(self.bridge, proposed), 19)
+        saved = self.host.commit_checkpoint.await_args.args[0]
+        self.assertEqual(saved["economy"], {
+            "wallet": 32, "stock": 1, "quest_completed": True, "native_wallet_active": True,
+        })
+        self.assertEqual(proposed["economy"]["wallet"], 15)
+        self.assertEqual(self.host.party["economy"]["wallet"], 23)
+        self.bridge.command.assert_awaited_once()
+
     async def test_partial_capture_never_publishes_campaign(self):
         self.missing_proof = True
         with self.assertRaisesRegex(RuntimeError, "exact detached guest save"):
