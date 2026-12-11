@@ -162,7 +162,6 @@ namespace
         std::optional<RenderBackup> backup;
         StockFrame player_baseline, stock_baseline;
         Guid stock_id{};
-        std::uint64_t settled{};
         std::optional<Draft> pending;
     };
 
@@ -172,7 +171,7 @@ namespace
         std::string row;
     };
 
-    struct ClosedExchange
+    struct RetainedExchange
     {
         Room room;
         std::string identity;
@@ -184,7 +183,7 @@ namespace
     };
 
     std::optional<Screen> screen;
-    std::optional<ClosedExchange> closed_exchange;
+    std::optional<RetainedExchange> retained_exchange;
     U::FWeakObjectPtr retired_menu;
     std::deque<Event> events;
     std::uint64_t sequence{};
@@ -1034,6 +1033,13 @@ namespace
         return stack.valid && stack.top == widget;
     }
 
+    void retain_exchange(Screen& current, bool settled)
+    {
+        retained_exchange.emplace(RetainedExchange{current.room, current.identity, current.sequence,
+            current.stock_id, std::move(*current.pending), settled ? StockFrame{} : std::move(current.player_baseline),
+            settled});
+    }
+
     std::string_view settle(Screen& current, const catalog_api::NpcBarterResult& outcome)
     {
         const auto& draft = *current.pending;
@@ -1116,7 +1122,8 @@ namespace
             backpack->CopyCompleteValue(bag, proposal.get());
             if (update() && backpack->Identical(bag, proposal.get()) && no_draft(widget, layout))
             {
-                current.settled = draft.sequence;
+                // The worker can retry this exact receipt after the widget closes.
+                retain_exchange(current, true);
                 current.pending.reset();
                 current.ready = false;
                 current.expires = Clock::now() + wait_for_catalog;
@@ -1137,7 +1144,7 @@ namespace
         return "mutation_unverified_barter_view_exchange";
     }
 
-    std::string_view settle_closed(U::UWorld* world, ClosedExchange& transaction, const catalog_api::NpcBarterResult& outcome)
+    std::string_view settle_retained(U::UWorld* world, RetainedExchange& transaction, const catalog_api::NpcBarterResult& outcome)
     {
         const auto& room = transaction.room;
         auto* pawn = room.pawn.Get();
@@ -1195,7 +1202,7 @@ namespace
         return "mutation_unverified_barter_view_exchange";
     }
 
-    bool release(bool retain_exchange = true)
+    bool release(bool preserve_pending = true)
     {
         if (!screen) return true;
         auto previous = std::move(*screen);
@@ -1228,10 +1235,9 @@ namespace
         bool restored{};
         try { restored = restore_catalog(previous); }
         catch (const std::exception&) {}
-        if (retain_exchange && previous.pending && previous.player_baseline &&
+        if (preserve_pending && previous.pending && previous.player_baseline &&
             Clock::now() < previous.pending->expires)
-            closed_exchange.emplace(ClosedExchange{previous.room, previous.identity, previous.sequence,
-                previous.stock_id, std::move(*previous.pending), std::move(previous.player_baseline)});
+            retain_exchange(previous, false);
         if (previous.hidden && same_widget(previous)) set_visibility(widget, previous.opacity, previous.enabled);
         if (previous.announced)
         {
@@ -1253,9 +1259,9 @@ namespace
 
     void observe_menu(const silverfish::session_observation::Snapshot& snapshot)
     {
-        if (closed_exchange && (closed_exchange->room.world.Get() != snapshot.world ||
-                                Clock::now() >= closed_exchange->draft.expires))
-            closed_exchange.reset();
+        if (retained_exchange && (retained_exchange->room.world.Get() != snapshot.world ||
+                                 Clock::now() >= retained_exchange->draft.expires))
+            retained_exchange.reset();
         const auto admitted = snapshot.pawns.empty() || !live(snapshot.server_connection)
             ? std::nullopt : guest::ordinary_visit(snapshot);
         if (!admitted || !live(admitted->save) || !safe_field(admitted->map) ||
@@ -1265,8 +1271,8 @@ namespace
             release();
             return;
         }
-        if (closed_exchange && !lease_matches(closed_exchange->room, snapshot, *admitted))
-            closed_exchange.reset();
+        if (retained_exchange && !lease_matches(retained_exchange->room, snapshot, *admitted))
+            retained_exchange.reset();
 
         auto stack = menus(snapshot.controller, screen ? screen->widget.Get() : nullptr);
         if (screen)
@@ -1359,14 +1365,13 @@ namespace silverfish::native_npc_barter_view
         if (!confirmation || !U::IsInGameThreadRaw()) return wrong_scope;
         try
         {
-            if (closed_exchange && closed_exchange->room.session == session && closed_exchange->room.visit == visit &&
-                closed_exchange->room.scope == scope && closed_exchange->opened == opened &&
-                closed_exchange->identity == owner && closed_exchange->draft.sequence == confirmation &&
-                Clock::now() < closed_exchange->draft.expires && guid_text(closed_exchange->stock_id) == stock_id)
-                return settle_closed(world, *closed_exchange, result);
+            if (retained_exchange && retained_exchange->room.session == session && retained_exchange->room.visit == visit &&
+                retained_exchange->room.scope == scope && retained_exchange->opened == opened &&
+                retained_exchange->identity == owner && retained_exchange->draft.sequence == confirmation &&
+                Clock::now() < retained_exchange->draft.expires && guid_text(retained_exchange->stock_id) == stock_id)
+                return settle_retained(world, *retained_exchange, result);
             if (!matches(world, session, visit, scope, opened, owner)) return wrong_scope;
             if (guid_text(screen->stock_id) != stock_id || !linked_menu(*screen, world)) return wrong_scope;
-            if (screen->settled == confirmation) return {};
             if (!screen->pending || screen->pending->sequence != confirmation ||
                 Clock::now() >= screen->pending->expires) return wrong_scope;
             return settle(*screen, result);
@@ -1440,6 +1445,6 @@ namespace silverfish::native_npc_barter_view
     {
         if (!U::IsInGameThreadRaw() || (world && screen && screen->room.world.Get() != world)) return;
         release(false);
-        if (!world || (closed_exchange && closed_exchange->room.world.Get() == world)) closed_exchange.reset();
+        if (!world || (retained_exchange && retained_exchange->room.world.Get() == world)) retained_exchange.reset();
     }
 }
