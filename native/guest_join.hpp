@@ -37,6 +37,7 @@ namespace silverfish::native_guest_join
         std::optional<session_observation::Snapshot> connection;
         std::optional<native_save_scope::GuestStart> world_start;
         std::string_view diagnostic;
+        std::string_view pending_pawn;
     };
 
     enum class OrdinaryPoll { status_only, when_due };

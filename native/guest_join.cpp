@@ -42,6 +42,7 @@ namespace
     constexpr auto ordinary_join_timeout = std::chrono::seconds{33};
     constexpr auto transition_poll = std::chrono::milliseconds{50};
     constexpr auto connection_poll = std::chrono::milliseconds{250};
+    constexpr auto binding_grace = std::chrono::milliseconds{750};
 
     enum class Stage { joining, connected, disconnected, leaving, returning_for_rejoin, held_title };
 
@@ -106,6 +107,7 @@ namespace
         U::FWeakObjectPtr ordinary_instance;
         std::optional<RecoveryArrival> recovery;
         std::string ordinary_request;
+        std::optional<Clock::time_point> missing_binding_since;
 
         save::GuestStart start() const
         {
@@ -275,6 +277,21 @@ namespace
         return server && *server != network.server;
     }
 
+    bool wait_for_guest_binding(U::UWorld* world, Clock::time_point now)
+    {
+        if (!guest->ordinary || guest->closing || guest->ordinary_return_requested || !world ||
+            guest->world.Get() != world || guest->pawn.empty() || !guest->ordinary_instance.Get() ||
+            object_field(world, STR("OwningGameInstance")) != guest->ordinary_instance.Get() ||
+            !guest->save.Get() || save::selected_id() != guest->id) return false;
+        const auto network = guest->network();
+        if (!network.driver || !network.server || object_field(world, STR("NetDriver")) != network.driver ||
+            object_field(network.driver, STR("World")) != world ||
+            object_field(network.driver, STR("ServerConnection")) != network.server ||
+            object_field(network.server, STR("Driver")) != network.driver) return false;
+        if (!guest->missing_binding_since) guest->missing_binding_since = now;
+        return now - *guest->missing_binding_since < binding_grace;
+    }
+
     bool owns_return_connection(U::UWorld* world)
     {
         const auto driver = object_field(world, STR("NetDriver"));
@@ -428,7 +445,7 @@ bool join::awaiting_rejoin() { return guest && guest->stage == Stage::held_title
 bool join::clock_visit_matches(U::UWorld* world, std::string_view visit, std::string_view map)
 {
     return U::IsInGameThreadRaw() && world && ordinary_active() && guest->stage == Stage::connected &&
-        !guest->closing && !guest->ordinary_return_requested && guest->world.Get() == world &&
+        !guest->closing && !guest->ordinary_return_requested && !guest->missing_binding_since && guest->world.Get() == world &&
         !guest->session.empty() && guest->visit == visit && guest->map == map && guest->save.Get() &&
         save::selected_id() == guest->id && !connection_retired(world);
 }
@@ -628,6 +645,8 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
         auto connection = checked_connection ? std::move(checked_connection) : observe_bound_guest(world);
         if (connection)
         {
+            guest->missing_binding_since.reset();
+            guest->pawn = connection->pawns.front().name;
             result.phase = census::Phase::connected;
             result.clients = connection->clients;
             result.server = true;
@@ -636,6 +655,16 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
             if (owns_travel_cover() && travel_cover->visit != guest->visit && travel_cover->destination == result.map)
                 clear_travel_cover(world);
             census::observe_phase({result.map, true, true, true, true, true});
+            return result;
+        }
+        if (wait_for_guest_binding(world, Clock::now()))
+        {
+            // Keep the visit while the existing transport waits for its private pawn binding.
+            // Publish no pawn census until the normal checks pass again.
+            result.phase = census::Phase::connected;
+            result.server = true;
+            result.pending_pawn = guest->pawn;
+            result.diagnostic = "Waiting for the native guest pawn on the current connection";
             return result;
         }
         result.diagnostic = "The scoped native guest connection or pawn save is unavailable";
@@ -994,11 +1023,13 @@ static bool poll_guest(U::UWorld* world, const std::optional<title::Input>& curr
     if (guest->stage != Stage::connected) return false;
     if (auto observed = observe_bound_guest(world))
     {
+        guest->missing_binding_since.reset();
         // A join or closing poll can change ownership. Reuse only this successful, read-only poll.
         if (checked_connection && guest->ordinary && !guest->closing)
             *checked_connection = std::move(observed);
         return false;
     }
+    if (wait_for_guest_binding(world, now)) return false;
     guest->stage = Stage::disconnected;
     retire_ordinary_gameplay();
     if (!guest->ordinary) census::observe_phase({guest->map, false, false, false, false, false});

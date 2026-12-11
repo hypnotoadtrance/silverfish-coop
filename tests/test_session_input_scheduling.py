@@ -4177,6 +4177,45 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.gameplay_action("native-loot-open", "c" * 32, "source-crate")
         request.assert_not_called()
 
+    async def test_connected_guest_waits_for_private_pawn_without_returning_to_title(self):
+        request = AsyncMock()
+        client = self.guest(request)
+        client.invite["character_id"] = "c" * 32
+        client.host_session, client.zone_epoch, client.expected_zone = "a" * 32, "b" * 32, OBSERVATORY
+        visit = client.host_session, client.zone_epoch, OBSERVATORY
+        client.game_visit = visit
+        client.pending_game_join = visit, 10, None
+        client.needs_travel = False
+        client.bridge.resident_guest_native_status = True
+        client.bridge.process.poll.return_value = None
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.leave_for_rejoin = AsyncMock()
+        client.check_host_end = Mock(return_value=False)
+        scope = client.invite["character_id"]
+        pawn = "Player_FP_C /Game/Test.Test:PersistentLevel.Player_FP_C_0"
+        parser = runtime.Bridge(Path("unused"), None)
+        header = (f"schema\t1\nseq\t11\nsession\tclient\tconnected\t{OBSERVATORY}\t0\t1\n"
+                  f"native-save-scope\t{scope}\nnative-resident-guest-status\t1\n")
+        pending = parser._parse_status(header + f"native-guest-binding-pending\t{pawn}\n")
+        self.assertIsNotNone(pending)
+        client.bridge.snapshot.return_value = pending
+        await client.reconcile_game()
+        self.assertEqual(client.native_bound_visit_scope(),
+                         (client.control.generation, client.host_session, client.zone_epoch, pawn))
+        self.assertIsNone(client.stock_interaction_scope())
+        self.assertFalse(client._pending_game_connection(visit, pending))
+        with self.assertRaisesRegex(RuntimeError, "game_connection_unavailable"):
+            await client.gameplay_action("native-loose-pickup", "d" * 32, "item")
+        request.assert_not_awaited()
+        client.leave_for_rejoin.assert_not_awaited()
+
+        client.bridge.snapshot.return_value = parser._parse_status(
+            header + f"pawn\tlocal\t{pawn}\t100\t0\t0\t0\tController\t250\n")
+        await client.reconcile_game()
+        self.assertEqual(client.stock_interaction_scope(), (*visit, pawn))
+        self.assertTrue(client._pending_game_connection(visit, client.last_game))
+        client.leave_for_rejoin.assert_not_awaited()
+
     async def test_host_skips_stale_queued_work_before_the_next_valid_action(self):
         action = service.native_loose_pickup.CLAIM
         for change, reason in (

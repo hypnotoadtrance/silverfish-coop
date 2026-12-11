@@ -2326,6 +2326,13 @@ class Bridge:
                     if fields[1:] != ["1"] or any(marker in data for marker in _NATIVE_RESIDENT_STATUS_MARKERS.values()):
                         raise ValueError("Invalid native resident status marker")
                     data[_NATIVE_RESIDENT_STATUS_MARKERS[fields[0]]] = True
+                elif fields[0] == "native-guest-binding-pending":
+                    if (len(fields) != 2 or not 0 < len(fields[1]) <= 512
+                            or data.get(NATIVE_RESIDENT_GUEST_STATUS) is not True or data.get("state") != "connected"
+                            or data.get("mode") != "client" or not data.get("server_connection")
+                            or "native_guest_binding_pending" in data):
+                        raise ValueError("Invalid pending native guest binding")
+                    data["native_guest_binding_pending"] = fields[1]
                 elif fields[0] == "native-guest-world-start":
                     key = native_guest_clock.WORLD_START
                     if (len(fields) not in (6, 7) or key in data or data.get("mode") != "client"

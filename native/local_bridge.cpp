@@ -3701,6 +3701,12 @@ namespace
         frame.append(observation && observation->server ? "\t1\n" : "\t0\n");
         frame.append("native-save-scope\t").append(scope.empty() ? "-" : scope).push_back('\n');
         frame.append("native-resident-guest-status\t1\nnative-zone-loading-support\t1\n");
+        if (observation && !observation->pending_pawn.empty())
+        {
+            frame.append("native-guest-binding-pending\t");
+            append_status_field(frame, observation->pending_pawn);
+            frame.push_back('\n');
+        }
         guest::refresh_travel_cover(world, current ? current->controller : nullptr);
         frame.append(guest::travel_cover_rows(world));
         if (observation && observation->phase == session::Phase::connected)
@@ -4004,7 +4010,7 @@ namespace
         if (pause_offer) append_pause_offer(frame, "guest", *pause_offer);
         else pause::clear_guest();
         // Gameplay input belongs to the active visit, which can outlive an individual Pause offer.
-        if (!stock_visit)
+        if (!stock_visit && (!observation || observation->pending_pawn.empty()))
         {
             silverfish::native_zone::clear_resident_guest();
             loot::clear_resident_runtime_crates(session::Seat::guest);

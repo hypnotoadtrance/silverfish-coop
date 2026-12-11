@@ -7798,6 +7798,7 @@ class Client:
             if self.pending_game_join is not None:
                 return self._pending_game_connection(visit, state)
             return ((state["state"], state["map"]) == ("connected", visit[2])
+                    and not state.get("native_guest_binding_pending")
                     and (after_sequence is None or state.get("sequence", -1) >= after_sequence)
                     and native_zone_rejoin.preserves_private_scope(self, state))
 
@@ -7870,6 +7871,7 @@ class Client:
     def _pending_game_connection(self, visit, snapshot: dict | None) -> bool:
         return (self._matches_pending_game_join(visit, snapshot)
                 and (snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) == ("client", "connected", visit[2])
+                and not snapshot.get("native_guest_binding_pending")
                 and snapshot.get("server_connection") is True)
 
     def _finish_pending_game_join(self, visit, snapshot: dict | None) -> bool:
@@ -8121,7 +8123,7 @@ class Client:
     def native_bound_visit_scope(self) -> tuple[str, ...] | None:
         """Identify the stock guest binding while the control link is reattaching."""
         game = self.last_game
-        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        pawn = game.get("native_guest_binding_pending") or game.get("pawns", {}).get("local", {}).get("name")
         character = self.invite.get("character_id", "")
         if (self.stopping or self.bridge.resident_guest_native_status is not True
                 or self.needs_travel or self.server_transitioning or not self.host_session or not self.zone_epoch
@@ -8199,7 +8201,7 @@ class Client:
             raise RuntimeError("game_connection_unavailable")
         area, epoch, session = self.last_game.get("map"), self.zone_epoch, self.host_session
         if action != "keep" and action not in _WIPE_TRAVEL_ACTIONS and (
-                self.needs_travel or self.server_transitioning
+                self.last_game.get("native_guest_binding_pending") or self.needs_travel or self.server_transitioning
                 or self.expected_zone and area != self.expected_zone
                 or self.game_visit and self.game_visit != (session, epoch, area)):
             raise RuntimeError("game_connection_unavailable")
@@ -9983,6 +9985,7 @@ class Client:
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         area = game.get("map")
         if (not self.stopping and self.transport.connected and game.get("state") == "connected"
+                and not game.get("native_guest_binding_pending")
                 and not self.needs_travel and not self.server_transitioning and area == self.expected_zone
                 and self.host_session and self.zone_epoch and pawn
                 and (game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True or self.guest_inventory_bootstrap.ready(self))):
@@ -11148,6 +11151,7 @@ class Client:
             if self.stopping:
                 break
             active = (self.transport.connected and self.last_game.get("state") == "connected"
+                      and not self.last_game.get("native_guest_binding_pending")
                       and not self.needs_travel and not self.server_transitioning)
             await self.guest_inventory_bootstrap.sync(self)
             inventory_ready = self.guest_inventory_bootstrap.ready(self)
