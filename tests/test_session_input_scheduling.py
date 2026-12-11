@@ -37,6 +37,82 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         return client
 
+    async def test_guest_utility_clears_recover_after_a_lost_snapshot_without_an_early_retry(self):
+        avatar = native_player_avatar
+        light = native_flashlight
+        epoch = "a" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        helmet = "/Game/Classes/Armor_Items/Helm_TacLight.Helm_TacLight_C"
+        transform = "@0.00@0.00@0.00@0.00@0.00@0.00@1.00@1.00@1.00"
+        meshes = (f"/Game/Assets/StaticMeshes/Mesh_Props/PropActor_Meshes/{name}.{name}"
+                  for name in ("SM_Item_Lighter_Flip_01", "SM_Item_Lighter_Flip_Lid_01"))
+        lighter = "|".join("s@" + mesh + transform for mesh in meshes) + "~closed"
+        capability = {avatar.KEY: {"lighter_modes": {}, "visor_players": []}, light.GUEST_SUPPORT: True}
+        host = SimpleNamespace(
+            authenticated_guest=lambda _: ("guest", "guest"), stopping=False, departure_reports=None,
+            map_preflight=None, zone_epoch=epoch, native_guest=True, transitioning=False,
+            native_recipients=lambda: {"guest": {"connected": True, "pawn": pawn}}, last_seen=10.,
+            resident_native_host=False, party={"players": {"guest": {"downed": False}}},
+            last_game={avatar.KEY: {"3": {"pawn": pawn, "head": helmet, "weapon": lighter}},
+                       light.GUEST_AUTHORITY: {"3": {"pawn": pawn, "profile": None}}},
+            guest_avatar_lighters={}, guest_avatar_visors={}, guest_flashlights={},
+            gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
+            snapshot_for_guest=lambda *_: {"ok": True, "zone": OBSERVATORY, "zone_epoch": epoch, "gameplay": capability},
+        )
+
+        clears = {avatar.GUEST_LIGHTER: "-", avatar.GUEST_VISOR: "-", light.GUEST_SOURCE: None}
+        lost_clear = False
+
+        async def submit(payload, *, timeout):
+            nonlocal lost_clear
+            if not lost_clear and all(key in payload and payload[key] == value for key, value in clears.items()):
+                lost_clear = True
+                raise service.link.LinkError("transport_unavailable")
+            return service.Host.guest_request(host, "peer", payload)
+
+        request = AsyncMock(side_effect=submit)
+        client = self.guest(request)
+        client.zone_epoch, client.expected_zone = epoch, OBSERVATORY
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}}}
+        client.gameplay = capability
+        local = {avatar.LOCAL_LIGHTER: "lit", avatar.LOCAL_VISOR: helmet,
+                 light.GUEST_SOURCE: {"pawn": pawn, "sample": [8, 1, True]}}
+        client.last_game.update(local)
+        now = 10.
+        with patch.object(service, "time", SimpleNamespace(monotonic=lambda: now)):
+            await client.refresh_gameplay(project=False)
+            self.assertTrue(all((host.guest_avatar_lighters, host.guest_avatar_visors, host.guest_flashlights)))
+            for field in local:
+                del client.last_game[field]
+            now = 10.1
+            await client.refresh_gameplay(project=False)
+            self.assertTrue(lost_clear)
+            self.assertTrue(all((host.guest_avatar_lighters, host.guest_avatar_visors, host.guest_flashlights)))
+
+            now = 10.3
+            await client.refresh_gameplay(project=False)
+            self.assertEqual(request.await_count, 2)
+
+            now = 10.61
+            await client.refresh_gameplay(project=False)
+            sent = request.await_args.args[0]
+            self.assertEqual({field: sent.get(field, "missing") for field in clears}, clears)
+            self.assertFalse(any((host.guest_avatar_lighters, host.guest_avatar_visors, host.guest_flashlights)))
+
+            # A replacement report stops the clear for that utility immediately.
+            now = 10.7
+            client.last_game[avatar.LOCAL_VISOR] = helmet
+            await client.refresh_gameplay(project=False)
+            self.assertEqual(request.await_args.args[0][avatar.GUEST_VISOR], helmet)
+            self.assertIn(pawn, host.guest_avatar_visors)
+
+            now = 11.7
+            host.last_seen = now
+            await client.refresh_gameplay(project=False)
+            sent = request.await_args.args[0]
+            self.assertEqual(sent[avatar.GUEST_VISOR], helmet)
+            self.assertFalse({avatar.GUEST_LIGHTER, light.GUEST_SOURCE} & sent.keys())
+
     async def test_join_mounted_map_keeps_admission_until_registry_confirms_package(self):
         area = "/CommunityPack/Maps/Shelter"
         changes = (

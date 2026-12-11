@@ -21,7 +21,7 @@ GUEST_SUPPORT = "native_guest_flashlight_support"
 MAX_GUEST_SOURCES = 16
 HEAVY = "heavy"
 OFFHAND = "offhand"
-_LEASE = 1.5
+_LEASE = native_player_avatar.UTILITY_LEASE_SECONDS
 _BOUNDS = ((-250, 250),) * 3 + ((-180, 180),) * 3 + ((0, 1),) * 3
 
 

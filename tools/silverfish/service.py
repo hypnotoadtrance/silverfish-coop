@@ -7576,9 +7576,8 @@ class Client:
         self.last_voice_attempt = self.last_voice_ack = None
         self.last_avatar_sent = None
         self.next_avatar_attempt = 0.
-        self.last_lighter_sent = None
-        self.last_visor_sent = None
-        self.last_flashlight_sent = None
+        self.last_utility_edges: dict[str, tuple] = {}
+        self.utility_clear_deadlines: dict[str, tuple[str, float]] = {}
         self.next_projection = 0.0
         self.gameplay_seen = 0.0
         self.guest_clock = native_guest_clock.GuestClockView() if guest_clock else None
@@ -7734,11 +7733,12 @@ class Client:
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
         self.avatar_motion_coverage.clear()
-        self.last_sprint_sent = self.last_aim_sent = self.last_lighter_sent = self.last_visor_sent = None
+        self.last_sprint_sent = self.last_aim_sent = None
         self.last_voice_attempt = self.last_voice_ack = None
         self.last_avatar_sent = None
         self.next_avatar_attempt = 0.
-        self.last_flashlight_sent = None
+        self.last_utility_edges.clear()
+        self.utility_clear_deadlines.clear()
         self.stack_drop_projection.rebind()
         self.crate_lids.reset()
         self.control.event("client_link_authenticated", character_id=request["character_id"],
@@ -9240,6 +9240,11 @@ class Client:
         finally:
             self.bridge.wake_guest_update()
 
+    def _last_utility_edge(self, field):
+        edge = self.last_utility_edges.get(field)
+        if edge is not None and edge[0] == self.zone_epoch:
+            return edge
+
     def _schedule_gameplay_snapshot(self, *, edges_only: bool = False) -> None:
         if self.snapshot_request is not None or self.stopping:
             return
@@ -9250,21 +9255,22 @@ class Client:
         aim = self.last_game.get(native_player_avatar.LOCAL_AIM) if active else None
         sprint_update = (self.zone_epoch, sprint) if type(sprint) is bool else None
         aim_update = (self.zone_epoch, aim) if type(aim) is bool else None
-        flashlight_ready = active and self.gameplay.get(native_flashlight.GUEST_SUPPORT) is True
-        flashlight_update = native_flashlight.guest_update(self.last_game, self.zone_epoch) if flashlight_ready else None
-        outfit_frame = self.gameplay.get(native_player_avatar.KEY, {})
-        lighter_ready = active and isinstance(outfit_frame, dict) and "lighter_modes" in outfit_frame
-        lighter_mode = self.last_game.get(native_player_avatar.LOCAL_LIGHTER) if lighter_ready else None
-        lighter_update = (self.zone_epoch, lighter_mode) if lighter_mode is not None else None
-        lighter_changed = lighter_ready and lighter_update != self.last_lighter_sent
-        visor_ready = active and isinstance(outfit_frame, dict) and "visor_players" in outfit_frame
-        visor_helmet = self.last_game.get(native_player_avatar.LOCAL_VISOR) if visor_ready else None
-        visor_update = (self.zone_epoch, visor_helmet) if visor_helmet is not None else None
-        visor_changed = visor_ready and visor_update != self.last_visor_sent
+        utility_updates = {}
+        if active and self.gameplay.get(native_flashlight.GUEST_SUPPORT) is True:
+            flashlight = native_flashlight.guest_update(self.last_game, self.zone_epoch)
+            utility_updates[native_flashlight.GUEST_SOURCE] = (
+                native_flashlight.guest_edge(flashlight), flashlight[1] if flashlight else None)
+        outfit_frame = self.gameplay.get(native_player_avatar.KEY)
+        if active and isinstance(outfit_frame, dict):
+            for support, field, local in (("lighter_modes", native_player_avatar.GUEST_LIGHTER, native_player_avatar.LOCAL_LIGHTER),
+                                          ("visor_players", native_player_avatar.GUEST_VISOR, native_player_avatar.LOCAL_VISOR)):
+                if support in outfit_frame:
+                    value = self.last_game.get(local)
+                    utility_updates[field] = ((self.zone_epoch, value), value) if value is not None else (None, "-")
+        utility_edges = {field for field, (edge, _) in utility_updates.items()
+                         if edge != self._last_utility_edge(field)}
         sprint_changed = sprint_update is not None and sprint_update != self.last_sprint_sent
         aim_changed = aim_update is not None and aim_update != self.last_aim_sent
-        flashlight_changed = flashlight_ready and native_flashlight.guest_edge(flashlight_update) != native_flashlight.guest_edge(
-            self.last_flashlight_sent)
         voting = self.map_package_vote()
         departure = self.departure_ready if active and self.departure_ready == self.departure_offer else None
         events = native_voice.client_events(self.last_game) if active else []
@@ -9283,7 +9289,7 @@ class Client:
         trigger = "periodic"
         if edges_only or now < self.next_snapshot:
             early_sprint = sprint_changed and not self.avatar_motion_coverage.active(self, now)
-            if (early_sprint or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
+            if (early_sprint or aim_changed or utility_edges or voting
                     or voice_changed or avatar or departure):
                 trigger = "local_update"
             elif self.gameplay_change_ready():
@@ -9342,17 +9348,21 @@ class Client:
                 request.update(avatar_aim=aim, zone_epoch=self.zone_epoch)
             if sprint_update is not None:
                 request.update(sprinting=sprint, zone_epoch=self.zone_epoch)
-            if lighter_update is not None or lighter_changed:
-                request.update({native_player_avatar.GUEST_LIGHTER: lighter_mode or "-", "zone_epoch": self.zone_epoch})
-            if visor_update is not None or visor_changed:
-                request.update({native_player_avatar.GUEST_VISOR: visor_helmet or "-", "zone_epoch": self.zone_epoch})
-            if flashlight_update is not None or flashlight_changed:
-                request.update({native_flashlight.GUEST_SOURCE: flashlight_update[1] if flashlight_update else None,
-                                "zone_epoch": self.zone_epoch})
+            for field, (edge, value) in utility_updates.items():
+                if edge is not None:
+                    self.last_utility_edges[field] = edge
+                    self.utility_clear_deadlines.pop(field, None)
+                elif field in utility_edges:
+                    # The first clear can be lost or arrive before the host has a current
+                    # pawn. Repeat on normal snapshots until the old state would expire.
+                    self.last_utility_edges.pop(field, None)
+                    self.utility_clear_deadlines[field] = self.zone_epoch, now + native_player_avatar.UTILITY_LEASE_SECONDS
+                visit, deadline = self.utility_clear_deadlines.get(field, (None, 0.0))
+                if edge is not None or (visit == self.zone_epoch and now < deadline):
+                    request.update({field: value, "zone_epoch": self.zone_epoch})
+                else:
+                    self.utility_clear_deadlines.pop(field, None)
         self.last_sprint_sent, self.last_aim_sent = sprint_update, aim_update
-        self.last_flashlight_sent = flashlight_update
-        self.last_lighter_sent = lighter_update
-        self.last_visor_sent = visor_update
         self.snapshot_request = asyncio.create_task(
             self._request_gameplay_snapshot(request, voice_report=voice_report if voice_pending else None))
         if capture := interaction_timing.active.get():

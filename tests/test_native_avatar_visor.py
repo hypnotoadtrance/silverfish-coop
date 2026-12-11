@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_player_avatar as avatar, service
+from tools.silverfish import gameplay_snapshot, native_player_avatar as avatar, service
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -56,5 +56,6 @@ class VisorProjectionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertEqual(request.await_args.args[0], {
                 "action": "snapshot", "zone_epoch": client.zone_epoch, avatar.GUEST_VISOR: path,
+                gameplay_snapshot.BASE: "", gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL,
             })
             await client.cancel_gameplay_snapshot()

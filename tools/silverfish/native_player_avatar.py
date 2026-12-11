@@ -25,6 +25,7 @@ LOCAL_VISOR = "native_avatar_local_visor"
 GUEST_VISOR = "avatar_visor"
 VISOR_SOURCE = "native_avatar_visor_source"
 VISOR_VIEW = "native_avatar_visor_view"
+UTILITY_LEASE_SECONDS = 1.5
 LIGHTER_MODES = ("closed", "open", "lit")
 _LIGHTER_MESHES = [
     f"/Game/Assets/StaticMeshes/Mesh_Props/PropActor_Meshes/{name}.{name}"
@@ -185,7 +186,7 @@ def guest_lighter(host, character, member, mode):
         host.guest_avatar_lighters.pop(pawn, None)
     elif any(outfit["pawn"] == pawn and _lighter_shape(outfit["weapon"])[1]
              for outfit in host.last_game.get(KEY, {}).values()):
-        host.guest_avatar_lighters[pawn] = host.zone_epoch, mode, time.monotonic() + 1.5
+        host.guest_avatar_lighters[pawn] = host.zone_epoch, mode, time.monotonic() + UTILITY_LEASE_SECONDS
 
 
 def guest_visor(host, character, member, helmet):
@@ -196,7 +197,7 @@ def guest_visor(host, character, member, helmet):
                        for outfit in host.last_game.get(KEY, {}).values())):
         host.guest_avatar_visors.pop(pawn, None)
     else:
-        host.guest_avatar_visors[pawn] = host.zone_epoch, helmet, time.monotonic() + 1.5
+        host.guest_avatar_visors[pawn] = host.zone_epoch, helmet, time.monotonic() + UTILITY_LEASE_SECONDS
 
 
 def frame(host, *, recipients=None):
