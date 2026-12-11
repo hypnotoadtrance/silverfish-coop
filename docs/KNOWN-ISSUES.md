@@ -11,7 +11,7 @@ Use the same release candidate on every PC. Campaigns from before **rc-ad3c9da**
 | Combat and avatar state | Isolated checks verified Friendly Fire in both guest-to-guest directions with the Baseball Bat, Cut Down Rifle, and SG-71 A. The receiving guests logged native hurt cues. Compare the same weapons on Steam, including hurt audio and overlay, and inspect the host's equipped items on both guests. |
 | Performance | Isolated Depot and Crossroads runs held about 20 network heartbeats per second. The 100 ms response target, receive spikes, and rendered frame pacing still need measurements on separate Steam PCs. Packaged replays reduced full world snapshots on join, baseline reset, and delayed retries. [Timing capture](PLAYING-COOP.md#network-timing) |
 | Shared world and progress | Isolated checks verified streamed prop destruction, buried loot through rejoin, Signal Jammer payout, and party wipe recovery. Compare the same outcomes on Steam, including late join and travel. |
-| Content mods | Isolated checks covered mounted quest handling and stock-derived items and actors. Matching content packs still need a playtest across maps, shared quest rewards, and props from streamed rooms. |
+| Content mods | Isolated checks covered mounted quest handling and stock-derived items and actors. Matching content packs still need a playtest across maps, including Blue Cube recovery after rehosting, shared quest rewards, and props from streamed rooms. |
 
 [Build-by-build results and limitations](NATIVE-INTEGRATION.md#private-package-without-lua)
 
