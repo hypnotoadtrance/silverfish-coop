@@ -7504,7 +7504,6 @@ class Client:
         self.jammer_playback = native_flood_jammer.JammerPlayback()
         self.angler_playback = native_anomaly_effects.AnglerPlayback()
         self.destructible_playback = native_destructibles.Playback()
-        self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
         self.loot_motion_playback = native_stock_enemy_drops.MotionPlayback()
         self.snapshot_request: asyncio.Task[tuple[dict, float]] | None = None
@@ -9412,14 +9411,12 @@ class Client:
             if angler := self.gameplay.get(native_anomaly_effects.ANGLER_COLORS):
                 await self.angler_playback.project(self, angler, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
-                if now >= self.next_resident_destructible_projection:
-                    try:
-                        await self.destructible_playback.project_resident(
-                            self, rubble, visit, overflow=self.gameplay.get(native_destructibles.OVERFLOW_KEY))
-                    except (OSError, RuntimeError, ValueError) as error:
-                        if self.stock_interaction_scope() == visit:
-                            self.next_resident_destructible_projection = now + .5
-                            self.control.event("native_destructible_projection_deferred", reason=str(error))
+                try:
+                    await self.destructible_playback.project_resident(
+                        self, rubble, visit, overflow=self.gameplay.get(native_destructibles.OVERFLOW_KEY))
+                except (OSError, RuntimeError, ValueError) as error:
+                    if self.stock_interaction_scope() == visit:
+                        self.control.event("native_destructible_projection_deferred", reason=str(error))
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
             if (unlocked := self.gameplay.get(native_loot.CRATE_UNLOCKS)) or self.crate_unlock_view.applied:

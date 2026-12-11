@@ -1,3 +1,4 @@
+import asyncio
 import time
 import unittest
 from pathlib import Path
@@ -5,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_destructibles, runtime, service
+from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.native_destructibles import Playback, RESIDENT_COMMAND, resident_reply, valid_roster
 from tools.silverfish.travel import OBSERVATORY
 
@@ -38,7 +40,7 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
                 await view.project_resident(client, frame, visit)
             validate.assert_called_once_with([])
         command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, session, epoch, save, visit[3],
-                                         "-", timeout=1.5, update_status=False)
+                                         "-", timeout=.35, update_status=False, skip_if_busy=True)
 
         client.last_game["save_scope"] = "d" * 32
         await view.project_resident(client, frame, visit)
@@ -100,7 +102,7 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
             await playback.project_resident(guest, gameplay[key], visit, overflow=gameplay[extra])
         command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, *visit[:2], save, pawn, "@",
                                          catalog_body=f"{'|'.join(crowded)}\n{room}\n".encode("ascii"),
-                                         timeout=1.5, update_status=False)
+                                         timeout=.35, update_status=False, skip_if_busy=True)
 
         observe([persistent])
         after_unload = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"]
@@ -112,7 +114,7 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frame["actors"], [room, persistent])
         await playback.project_resident(guest, frame, visit)
         command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, *visit[:2], save, pawn,
-                                         f"{room}|{persistent}", timeout=1.5, update_status=False)
+                                         f"{room}|{persistent}", timeout=.35, update_status=False, skip_if_busy=True)
 
         observe([room, plank, persistent])
         frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
@@ -195,6 +197,41 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
             resident_reply(raw.replace(epoch, "0" * 32), fields)
         with self.assertRaisesRegex(RuntimeError, "could not be applied"):
             resident_reply(raw.replace("accepted", "error"), fields)
+
+    async def test_busy_resident_projection_yields_and_applies_the_newest_roster(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, OBSERVATORY, "Player_FP_C guest"
+        room = "/CoopPack/Maps/Dock.RedDock:PersistentLevel"
+        frame = {"map": OBSERVATORY, "epoch": epoch, "actors": [room, room + ".Plank_C_1"]}
+        broken = {**frame, "actors": [room]}
+        projection = {"native_destructible_view": {"map": OBSERVATORY, "epoch": epoch}}
+        ready = asyncio.Event()
+
+        async def command(*args, skip_if_busy=False, **options):
+            if not ready.is_set():
+                if skip_if_busy:
+                    raise LocalCommandDeferred("busy test lane")
+                await ready.wait()
+            if args[-1].endswith(".Plank_C_1"):
+                raise RuntimeError("The old roster could not be applied")
+            return projection
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        client = SimpleNamespace(bridge=bridge, last_game={"save_scope": save}, stock_interaction_scope=lambda: visit)
+        view = Playback()
+        async with asyncio.timeout(.1):
+            await view.project_resident(client, frame, visit)
+        self.assertIsNone(view.applied)
+        ready.set()
+        with patch.object(native_destructibles.time, "monotonic", return_value=100.):
+            with self.assertRaisesRegex(RuntimeError, "old roster"):
+                await view.project_resident(client, frame, visit)
+            await view.project_resident(client, frame, visit)
+            await view.project_resident(client, broken, visit)
+            await view.project_resident(client, broken, visit)
+        self.assertEqual(bridge.command.await_count, 3)
+        bridge.command.assert_awaited_with(RESIDENT_COMMAND, OBSERVATORY, session, epoch, save, visit[3],
+                                           room, timeout=.35, update_status=False, skip_if_busy=True)
 
     async def test_projection_reapplies_after_local_stream_visibility_changes(self):
         epoch = "a" * 32

@@ -1,5 +1,7 @@
 import re
+import time
 
+from .local_bridge import LocalCommandDeferred
 from .native_guest_drop_record import valid_id
 from .native_map_preflight import valid_campaign_package
 
@@ -132,6 +134,7 @@ def resident_reply(raw, fields):
 class Playback:
     def __init__(self):
         self.applied = None
+        self.retry = None
 
     async def project_resident(self, client, frame, visit, *, overflow=None):
         if visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict):
@@ -150,7 +153,9 @@ class Playback:
         if not valid_id(save_scope):
             return
         fingerprint = visit, save_scope, tuple(ids), tuple(extra)
-        if self.applied == fingerprint or not valid_roster(ids):
+        if (self.applied == fingerprint
+                or self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]
+                or not valid_roster(ids)):
             return
         payload = "|".join(ids) or "-"
         options = {}
@@ -159,11 +164,21 @@ class Playback:
                 return
             options["catalog_body"] = f"{payload}\n{'|'.join(extra)}\n".encode("ascii")
             payload = "@"
-        result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,
-            pawn, payload, timeout=1.5, update_status=False, **options)
-        if (client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save_scope and
-                result.get("native_destructible_view") == {"map": area, "epoch": epoch}):
-            self.applied = fingerprint
+        try:
+            result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,
+                pawn, payload, timeout=.35, update_status=False, skip_if_busy=True, **options)
+        except LocalCommandDeferred:
+            # Keep input and other world updates moving while a local command owns the lane.
+            return
+        except (OSError, ValueError, RuntimeError):
+            self.retry = fingerprint, time.monotonic() + .25
+            raise
+        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
+            return
+        if result.get("native_destructible_view") == {"map": area, "epoch": epoch}:
+            self.applied, self.retry = fingerprint, None
+        else:
+            self.retry = fingerprint, time.monotonic() + .25
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")
