@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import gameplay_snapshot, link, native_stock_door as doors, native_stock_switch as switches, runtime, service
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 from tools.silverfish.travel import OBSERVATORY
 
@@ -45,7 +45,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client.last_game = await view.project_resident(client, frame)
         self.assertEqual(client.last_game[switches.KEY], {actor: new})
         self.assertIs(await view.project_resident(client, frame), client.last_game)
-        bridge.command.assert_awaited_once_with(*fields[1:], timeout=2, update_status=False)
+        bridge.command.assert_awaited_once_with(*fields[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
     async def test_media_timing_uses_host_clock_and_guest_elapsed_time_for_one_projection(self):
         area = OBSERVATORY
@@ -89,7 +89,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(switches.time, "monotonic", return_value=10.25):
             client.last_game = await view.project_resident(client, frame)
             self.assertIs(await view.project_resident(client, frame), client.last_game)
-        bridge.command.assert_awaited_once_with(*args, timeout=2, update_status=False)
+        bridge.command.assert_awaited_once_with(*args, timeout=.35, update_status=False, skip_if_busy=True)
         self.assertEqual(view.media_position(origin, 13.0), "-")
         view.note_media_clock({**snapshot, "zone_epoch": "f" * 32}, received_at=10.0)
         self.assertEqual(view.media_position(origin, 10.25), "-")
@@ -271,7 +271,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await switches.GuestView().project_resident(guest, frame))[switches.KEY], expected)
         command.assert_awaited_once_with(switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}",
                                          "-", f"{first}|1|intact|6", f"{second}|0|intact|7",
-                                         timeout=2, update_status=False)
+                                         timeout=.35, update_status=False, skip_if_busy=True)
 
         reloaded = bridge._parse_status(status(12, lamp(first, 0, 12, record=switches.TAG), lamp(second, 0, 7)))
         host_view.observe(reloaded, epoch)
@@ -337,7 +337,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         command.assert_awaited_once_with(
             switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}", "-",
             f"{candle}|1|-|4", f"{radio}|1|media=Même chanson.wav|5|{origin}:5250",
-            f"{television}|1|media=TV.mov|6|{origin}:5250", timeout=2, update_status=False,
+            f"{television}|1|media=TV.mov|6|{origin}:5250", timeout=.35, update_status=False, skip_if_busy=True,
         )
 
         after = bridge._parse_status(header + "\t".join(muted) + "\n"
@@ -590,7 +590,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             await view.project_resident(client, frame)
             clock.return_value = 10.02
             self.assertIs(await view.project_resident(client, frame), game)
-            bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+            bridge.command.assert_awaited_once_with(*command[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
             await view.project_resident(client, frame, sequence="12", exact_actor=lamp)
             bridge.command.assert_awaited_with(*command[1:4], "12", command[5], timeout=2, update_status=False)
@@ -604,6 +604,36 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             projected = await view.project_resident(client, newer)
             self.assertTrue(projected[switches.KEY][lamp]["powered"])
             self.assertNotIn(lamp, view.projection_retry.pending)
+
+    async def test_busy_resident_power_projects_only_the_latest_device_state(self):
+        area, session, epoch, save = "/CommunityMaps/Shelter", *("1" * 32, "2" * 32, "3" * 32)
+        pawn = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_1"
+        lamp = f"Prop_Lantern_01_C {area}.Shelter:PersistentLevel.Prop_Lantern_01_C_1"
+        game = {"map": area, "state": "connected", "sequence": 8, "save_scope": save,
+                "native_resident_guest_status": True, "pawns": {"local": {"name": pawn}}}
+        on = {"powered": True, "lamp": "intact", switches.OBSERVED: 6}
+        off = {**on, "powered": False, switches.OBSERVED: 7}
+        frame = {"map": area, "epoch": epoch, "switches": {lamp: on}}
+        newest = {**frame, "switches": {lamp: off}}
+
+        async def command(*args, skip_if_busy=False, **_options):
+            if bridge.command.await_count == 1:
+                self.assertTrue(skip_if_busy)
+                raise LocalCommandDeferred("busy")
+            return {**game, "sequence": 9, doors.LOCAL_SCOPE: pawn, switches.KEY: {lamp: off}}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        client = SimpleNamespace(last_game=game, bridge=bridge,
+                                 stock_interaction_scope=lambda: (session, epoch, area, pawn))
+        view = switches.GuestView()
+        self.assertIs(await view.project_resident(client, frame), game)
+        self.assertEqual(view.project_cursor, 0)
+        self.assertFalse(view.projection_retry.pending)
+        projected = await view.project_resident(client, newest)
+        self.assertEqual(projected[switches.KEY], newest["switches"])
+        bridge.command.assert_awaited_with(switches.RESIDENT_PROJECT, area, "@".join((session, epoch, save, pawn)),
+                                           "-", f"{lamp}|0|intact|7", timeout=.35, update_status=False,
+                                           skip_if_busy=True)
 
     async def test_flood_control_guest_can_recover_closure_from_a_host_snapshot(self):
         session, visit, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
@@ -629,7 +659,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client.last_game = await view.project_resident(client, frame)
         self.assertEqual(client.last_game[switches.KEY], {VALVE: switches.state_payload(closed)})
         self.assertIs(await view.project_resident(client, frame), client.last_game)
-        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
     async def test_resident_guest_retires_a_power_row_only_after_the_host_census_covers_it(self):
         area, session, epoch, scope, nonce = "/CommunityMaps/Shelter", *("1" * 32, "2" * 32, "3" * 32, "4" * 32)
@@ -655,7 +685,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.command.assert_not_awaited()
         projected = await view.project_resident(client, {**frame, "sequence": 13})
         self.assertEqual(projected[switches.KEY], {})
-        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
     async def test_full_host_power_view_retires_only_the_named_actor(self):
         area, session, epoch, save, nonce = OBSERVATORY, *("1" * 32, "2" * 32, "3" * 32, "4" * 32)
@@ -709,7 +739,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             projected = await view.project_resident(client, gameplay[switches.KEY])
 
         self.assertEqual(projected[switches.KEY], {lamp: lamp_state, radio: radio_state})
-        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
     async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
@@ -722,6 +752,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project_resident_stock_doors=AsyncMock(),
             crate_unlock_view=service.native_loot.CrateUnlockView(),
             gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
+            placed_pickup_frame=lambda: service.Client.placed_pickup_frame(client),
             authored_quest_frame=lambda: service.Client.authored_quest_frame(client),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
             stock_explosion_playback=service.native_anomaly_effects.ResidentStockExplosionPlayback(),

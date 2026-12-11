@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from tools.silverfish import native_stock_door as door, party, runtime, service
+from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.travel import CROSSROADS
 
 
@@ -462,7 +463,8 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         actors = [streamed, *(self.actor.replace("_1719", f"_Door_{index}") for index in range(15))]
         frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 9, "doors": dict.fromkeys(actors, opened)}
 
-        async def command(action, area, scope, *rows, timeout):
+        async def command(action, area, scope, *rows, timeout, update_status, skip_if_busy):
+            self.assertEqual((timeout, update_status, skip_if_busy), (.35, False, True))
             message = "\t".join(("0" * 32, action, area, scope, *rows)) + "\n"
             self.assertLessEqual(len(message.encode()), 1536)
             self.assertLessEqual(len(rows), 13)
@@ -503,7 +505,8 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         observed = []
         loaded = {visible}
 
-        async def command(action, area, scope, *rows, timeout):
+        async def command(action, area, scope, *rows, timeout, update_status, skip_if_busy):
+            self.assertEqual((timeout, update_status, skip_if_busy), (.35, False, True))
             names = [row.partition("|")[0] for row in rows]
             observed.append(names)
             deferred = "".join(f"|{i}" for i, actor in enumerate(names, 1) if actor not in loaded)
@@ -596,6 +599,35 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             new_lease = seat, self.epoch, new_game["save_scope"], pawn
             await project(current=new_game, lease=new_lease)
             self.assertEqual(bridge.command.await_count, 7)
+
+    async def test_busy_resident_door_retries_with_the_latest_room_pose(self):
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        visit = "c" * 32, self.epoch, "d" * 32, pawn
+        game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": visit[2],
+                "pawns": {"local": {"name": pawn}}}
+        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        open_pose = dict(self.closed, open=True, yaw=90)
+        frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 10,
+                 "doors": {actor: self.closed, self.actor: self.closed}}
+        newest = {**frame, "sequence": 11, "doors": {actor: open_pose, self.actor: self.closed}}
+        reply = {**game, "sequence": 11, door.LOCAL_SCOPE: pawn, door.KEY: newest["doors"]}
+
+        async def command(*args, skip_if_busy=False, **_options):
+            if bridge.command.await_count == 1:
+                self.assertTrue(skip_if_busy)
+                raise LocalCommandDeferred("busy")
+            return reply
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        view = door.GuestView()
+        self.assertIs(await door.project(bridge, game, frame, self.epoch,
+                                         resident_visit=visit, resident_view=view), game)
+        self.assertEqual(view.project_cursor, 0)
+        self.assertFalse(view.projection_retry.pending)
+        projected = await door.project(bridge, game, newest, self.epoch, resident_visit=visit, resident_view=view)
+        self.assertEqual(projected[door.KEY], newest["doors"])
+        self.assertTrue(bridge.command.await_args.args[3].startswith(actor + "|0|1|1|0|90|"))
+        self.assertEqual(bridge.command.await_args.kwargs, {"timeout": .35, "update_status": False, "skip_if_busy": True})
 
     async def test_resident_projection_plays_new_motion_after_the_arrival_baseline(self):
         seat, save = "c" * 32, "d" * 32

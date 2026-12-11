@@ -5,7 +5,7 @@ import time
 
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
 from .native_map_preflight import valid_campaign_package
 from .resident_projection_retry import ProjectionRetry
 
@@ -335,6 +335,7 @@ class GuestView:
             return game
         batch = []
         start = self.project_cursor % len(candidates) if exact_actor is None else 0
+        next_cursor = None
         for index in range(len(candidates)):
             actor, state = candidates[(start + index) % len(candidates)]
             if not actor_package(actor):
@@ -381,18 +382,25 @@ class GuestView:
             args.append(row)
             batch.append((actor, state, playback, position))
             if exact_actor is None:
-                self.project_cursor = start + index + 1
+                next_cursor = start + index + 1
             if len(args) == 11:
                 break
         if len(args) == 3:
             return game
-        reply = await client.bridge.command(RESIDENT_PROJECT, *args, timeout=2, update_status=False)
+        periodic = exact_actor is None and sequence is None
+        options = {"timeout": .35, "skip_if_busy": True} if periodic else {"timeout": 2}
+        try:
+            reply = await client.bridge.command(RESIDENT_PROJECT, *args, update_status=False, **options)
+        except LocalCommandDeferred:
+            return client.last_game
         if client.last_game is not game or client.stock_interaction_scope() != visit:
             return client.last_game
         if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
             return game
         retired = reply.get("retired_switches", ())
         if self.projection_retry.scope == projection_scope:
+            if next_cursor is not None:
+                self.project_cursor = next_cursor
             unavailable = reply.get("unavailable_switches", ())
             deadline = time.monotonic() + self.projection_retry.delay
             for actor, state, playback, position in batch:

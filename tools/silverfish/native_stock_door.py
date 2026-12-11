@@ -7,6 +7,7 @@ import re
 import time
 
 from . import native_inventory, party
+from .local_bridge import LocalCommandDeferred
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .resident_projection_retry import ProjectionRetry
@@ -250,6 +251,7 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
     now = time.monotonic() if tracked_visit else 0.
     rotate = tracked_visit and len(candidates) > 1
     start = resident_view.project_cursor % len(candidates) if rotate else 0
+    next_cursor = None
     for index in range(len(candidates)):
         name, expected = candidates[(start + index) % len(candidates)]
         eligible = matches_area(name, area) and (resident_visit is not None or name in local)
@@ -275,12 +277,19 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
         if rotate:
             # A host row can precede the guest's streamed level. Leave space
             # for other doors on the next pass even if this row is deferred.
-            resident_view.project_cursor = start + index + 1
+            next_cursor = start + index + 1
         if len(batch) == limit:
             break
     if not batch:
         return game
-    result = await bridge.command(PROJECT, *arguments, timeout=4)
+    # Background poses can wait for the next current snapshot. The acting
+    # player's receipt still gets its direct projection attempt.
+    options = ({"timeout": .35, "update_status": False, "skip_if_busy": True}
+               if resident_visit is not None and not immediate else {"timeout": 4})
+    try:
+        result = await bridge.command(PROJECT, *arguments, **options)
+    except LocalCommandDeferred:
+        return game
     if resident_visit is not None and LOCAL_SCOPE not in result:
         raise RuntimeError("Stock hinged door projection did not verify the resident guest")
     after = result.get(KEY, {})
@@ -308,6 +317,8 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
             return game
         if tracked_visit and resident_view.projection_retry.scope == resident_visit:
             retry = resident_view.projection_retry
+            if next_cursor is not None:
+                resident_view.project_cursor = next_cursor
             deadline = time.monotonic() + retry.delay
             for index, (name, expected) in enumerate(batch, 1):
                 retry.record(name, expected, deferred.get(index), deadline)
