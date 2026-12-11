@@ -546,12 +546,8 @@ class HostSnapshots:
         history = self._peers.get(key, ())
         previous = next((snapshot for snapshot in history
                          if snapshot.revision == base and snapshot.scope == scope), None)
-        offered = history[0] if history else None
-        # If a retry produces the same view, keep the revision that may already
-        # be on its way to the guest. The acknowledged base still determines the wire patch.
-        latest = (offered if offered is not None and offered is not previous
-                  and offered.scope == scope and _same_value(offered.gameplay, current) else None)
-        cached = None
+        offered = history[0] if history and history[0] is not previous and history[0].scope == scope else None
+        latest = cached = None
         if previous:
             old = previous.gameplay
             changed, removed = _difference(old, current)
@@ -595,7 +591,13 @@ class HostSnapshots:
                                          journal_updates=journal_updates, pickup_updates=pickup_updates)
             rosters = _extract_rosters(old, changed, scope) if roster_updates else {}
             if rows or fields or rosters or len(changed) + len(removed) < len(current):
-                if latest is None:
+                # The health sample is displayed separately. Compare the baseline
+                # that the guest reconstructs before retiring an in-flight revision.
+                baseline = ({**current, _HEALTH_SECTION: old[_HEALTH_SECTION]}
+                            if offered is not None and health_sequence is not None else current)
+                if offered is not None and _same_value(offered.gameplay, baseline):
+                    latest = offered
+                else:
                     cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
                     if rows:
                         _apply_rows(cached, _copy_frame(rows))
@@ -615,6 +617,8 @@ class HostSnapshots:
                     reply[DELTA][ROSTER_CHANGES] = rosters
                 del reply["gameplay"]
         if "gameplay" in reply:
+            if offered is not None and _same_value(offered.gameplay, current):
+                latest = offered
             # Extended field support is anchored to a full baseline. The legacy
             # boolean and field paths stay available for earlier peers.
             if compact:

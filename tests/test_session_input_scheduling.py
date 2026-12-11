@@ -1959,12 +1959,22 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         health["sequence"] = 12
         client.gameplay[section]["health"] = 0
         await refresh()
-        self.assertNotEqual(received[-1][snapshot.REVISION], abandoned[snapshot.REVISION])
+        self.assertEqual(received[-1][snapshot.REVISION], abandoned[snapshot.REVISION])
         self.assertEqual(received[-1][snapshot.BASE], base)
         self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 12)
         self.assertTrue(client.gameplay["host_world"]["opened"])
         self.assertEqual(client.gameplay[section], health)
         self.assertTrue(client.guest_personal_actions.can_project_health(client.gameplay[section]))
+
+        # A guest that processed the first delayed reply must still be able
+        # to acknowledge it without asking for another full scene.
+        delayed = snapshot.ClientSnapshots()
+        delayed.read(received[0])
+        self.assertEqual(delayed.read(abandoned)[section]["sequence"], 11)
+        followup = encode(delayed.base, snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(followup[snapshot.BASE], delayed.base)
+        self.assertEqual(followup[snapshot.DELTA], {"changed": {}, "removed": []})
+        self.assertEqual(delayed.read(followup)[section], health)
 
         health.update(sequence=13, health=52)
         await refresh()
