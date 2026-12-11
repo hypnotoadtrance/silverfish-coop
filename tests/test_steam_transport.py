@@ -1236,6 +1236,29 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest.lobby)
                 rejoin.assert_called_once_with(LOBBY)
 
+    def test_guest_recovers_when_partial_rosters_keep_alternating(self):
+        platform = Platform()
+        api = platform.client(GUEST)
+        tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+        self.addCleanup(tunnel.close)
+        tunnel.lobby, tunnel._owner, tunnel._guest = LOBBY, HOST, Mock()
+        with patch.object(relay, "time") as clock:
+            for index in range(14):
+                clock.monotonic.return_value = 10.0 + index * .4
+                platform.members = {HOST if index % 2 == 0 else GUEST, OUTSIDER}
+                tunnel._refresh_roster()
+                self.assertFalse(tunnel._allowed(HOST))
+                if index == 4:
+                    # One complete read ends the first outage.
+                    platform.members = {HOST, GUEST, OUTSIDER}
+                    tunnel._refresh_roster()
+                    self.assertTrue(tunnel._allowed(HOST))
+                if index < 13:
+                    self.assertEqual(tunnel.lobby, LOBBY)
+            self.assertIsNone(tunnel.lobby)
+            self.assertTrue(tunnel.guest_can_retry(LOBBY))
+            self.assertEqual(api.left, [LOBBY])
+
     def test_lobby_departure_or_sustained_absence_releases_established_flow(self):
         for explicit_departure in (False, True):
             with self.subTest(explicit_departure=explicit_departure):

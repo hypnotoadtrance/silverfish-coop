@@ -192,7 +192,7 @@ class SteamTransport:
         self._local_absent_since: float | None = None
         self._peer_lobby_exits: dict[int, float] = {}
         self._owner_absent_since: float | None = None
-        self._guest_roster_unreadable_since: float | None = None
+        self._guest_roster_incomplete_since: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -610,7 +610,7 @@ class SteamTransport:
         self._local_absent_since = None
         self._peer_lobby_exits.clear()
         self._owner_absent_since = None
-        self._guest_roster_unreadable_since = None
+        self._guest_roster_incomplete_since = None
         self._joining_guest = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
@@ -727,20 +727,21 @@ class SteamTransport:
         # rosters. A host can still be reported as owner after it disappears
         # from the roster.
         roster_valid = 0 < len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
-        if self._guest is not None and not roster_valid:
-            # A short SDK interruption pauses forwarding. During a longer one,
-            # rejoin the verified lobby through the usual guest recovery.
-            if self._guest_roster_unreadable_since is None:
-                self._guest_roster_unreadable_since = now
-            elif now - self._guest_roster_unreadable_since >= _GUEST_ROSTER_READ_GRACE:
+        owner_present = roster_valid and owner in members
+        local_present = roster_valid and local in members
+        if self._guest is not None and not (owner_present and local_present):
+            # Incomplete reads can omit both endpoints or alternate which one
+            # is missing. Only a usable roster ends this guest outage.
+            if self._guest_roster_incomplete_since is None:
+                self._guest_roster_incomplete_since = now
+            elif now - self._guest_roster_incomplete_since >= _GUEST_ROSTER_READ_GRACE:
                 self._depart_local(allow_retry=True)
                 return
         else:
-            self._guest_roster_unreadable_since = None
-        owner_present = roster_valid and owner in members
+            self._guest_roster_incomplete_since = None
         guest_departure = owner_present and self._guest is not None
         host_departure = roster_valid and self._host is not None
-        if local not in members and (guest_departure or host_departure):
+        if not local_present and (guest_departure or host_departure):
             if self._local_absent_since is None:
                 self._local_absent_since = now
             elif now - self._local_absent_since >= _RELAY_ABSENCE_GRACE:
@@ -748,7 +749,7 @@ class SteamTransport:
                 return
         else:
             self._local_absent_since = None
-        if roster_valid and not owner_present and local in members and self._guest is not None:
+        if local_present and not owner_present and self._guest is not None:
             # Steam can keep reporting the owner while the populated guest roster
             # omits that host. Let the title draft or running guest recover the
             # same lobby if the omission persists.
@@ -759,7 +760,7 @@ class SteamTransport:
                 return
         else:
             self._owner_absent_since = None
-        if not owner_present or local not in members:
+        if not owner_present or not local_present:
             # Suspend forwarding until Steam returns a complete roster. Keep the
             # UDP endpoints so QUIC can resume on the same route.
             self._members = set()

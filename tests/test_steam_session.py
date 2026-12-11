@@ -1535,7 +1535,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
             with patch.object(service, "staged_build", return_value=BUILD):
                 for offset, name in enumerate(("Finished editing", "Saved before return", "Changed lobby",
-                                              "Host roster recovered", "Empty roster recovered")):
+                                              "Host roster recovered", "Empty roster recovered",
+                                              "Unrelated roster recovered")):
                     with self.subTest(name=name):
                         account = GUEST + offset
                         api, seat, mailbox = await self.start(account, native_title=True)
@@ -1582,8 +1583,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             with patch.object(api, "lobby_members", return_value=(account,)):
                                 await self.ready(lambda: seat.transport.lobby is None, timeout=2)
                             self.assertTrue(seat.title_join.route_recoverable(previous))
-                        elif offset == 4:
-                            with (patch.object(api, "lobby_members", return_value=set()),
+                        elif offset in (4, 5):
+                            members = () if offset == 4 else (OUTSIDER,)
+                            with (patch.object(api, "lobby_members", return_value=members),
                                   patch("tools.silverfish.steam_transport._GUEST_ROSTER_READ_GRACE", .25)):
                                 await self.ready(lambda: seat.transport.lobby is None, timeout=2)
                             self.assertTrue(seat.title_join.route_recoverable(previous))
@@ -2416,33 +2418,40 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 host_game.sendto(b"same game endpoint", original_game_endpoint)
                 self.assertEqual((await guest_packets.receive())[0], b"same game endpoint")
 
-                # An unreadable owner during a longer SDK interruption must
-                # also recover without changing the running game endpoint.
+                # A longer interruption can hide the owner lookup or return
+                # only another player's membership. Recover either on the
+                # running endpoint.
                 owner = guest_api.lobby_owner
-                owner_unavailable = True
+                for missing_owner in (True, False):
+                    with self.subTest(missing_owner=missing_owner):
+                        interrupted = True
 
-                def read_owner(lobby):
-                    return 0 if owner_unavailable else owner(lobby)
+                        def read_owner(lobby):
+                            return 0 if interrupted and missing_owner else owner(lobby)
 
-                def restore_owner(lobby):
-                    nonlocal owner_unavailable
-                    owner_unavailable = False
-                    return join(lobby)
+                        def read_members(lobby):
+                            return (OUTSIDER,) if interrupted and not missing_owner else members(lobby)
 
-                with (patch.object(guest_api, "lobby_owner", side_effect=read_owner),
-                      patch.object(guest_api, "join_lobby", side_effect=restore_owner) as rejoin,
-                      patch("tools.silverfish.steam_transport._GUEST_ROSTER_READ_GRACE", .25)):
-                    guest.transport._refresh_roster()
-                    self.assertFalse(guest.transport._allowed(HOST))
-                    self.assertIs(guest.transport._guest, original_relay)
-                    rejoin.assert_not_called()
-                    await self.ready(lambda: rejoin.called and guest.transport._allowed(HOST))
-                    rejoin.assert_called_once_with(LOBBY)
-                self.assertIs(guest.transport._guest, original_relay)
-                self.assertIs(wire._protocol, original_protocol)
-                action = {"action": "after-unreadable-roster"}
-                self.assertEqual(await wire.request(action), {"member": request["guest_id"]})
-                admit.assert_called_once()
+                        def restore_roster(lobby):
+                            nonlocal interrupted
+                            interrupted = False
+                            return join(lobby)
+
+                        with (patch.object(guest_api, "lobby_owner", side_effect=read_owner),
+                              patch.object(guest_api, "lobby_members", side_effect=read_members),
+                              patch.object(guest_api, "join_lobby", side_effect=restore_roster) as rejoin,
+                              patch("tools.silverfish.steam_transport._GUEST_ROSTER_READ_GRACE", .25)):
+                            guest.transport._refresh_roster()
+                            self.assertFalse(guest.transport._allowed(HOST))
+                            self.assertIs(guest.transport._guest, original_relay)
+                            rejoin.assert_not_called()
+                            await self.ready(lambda: rejoin.called and guest.transport._allowed(HOST))
+                            rejoin.assert_called_once_with(LOBBY)
+                        self.assertIs(guest.transport._guest, original_relay)
+                        self.assertIs(wire._protocol, original_protocol)
+                        action = {"action": "after-unreadable-roster"}
+                        self.assertEqual(await wire.request(action), {"member": request["guest_id"]})
+                        admit.assert_called_once()
 
                 newer = LOBBY + 1
                 guest.transport.queue_invite(newer)
