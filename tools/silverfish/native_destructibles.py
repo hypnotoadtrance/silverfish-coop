@@ -5,18 +5,20 @@ from .native_map_preflight import valid_campaign_package
 
 KEY = "native_destructible_roster"
 OVERFLOW_KEY = "native_destructible_overflow"
+RETIRED_KEY = "native_destructible_streamed_retirements"
 RESIDENT_COMMAND = "native-resident-breakables-project"
 RESIDENT_REPLY = "native-resident-breakables-reply"
 MAX_ROSTER_BYTES = 30 * 1024
 MAX_BODY_BYTES = 2 * (MAX_ROSTER_BYTES + 1)
 _MAX_ACTORS = 512
+_MAX_ACTOR_ID = 384
 _ACTOR_ID = re.compile(r"[A-Za-z0-9_]{1,96}")
 _STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
 
 
 def valid_roster(ids):
     if (not isinstance(ids, list) or len(ids) > _MAX_ACTORS
-            or any(not isinstance(actor, str) or len(actor) > 384 for actor in ids)
+            or any(not isinstance(actor, str) or len(actor) > _MAX_ACTOR_ID for actor in ids)
             or sum(len(actor) + 1 for actor in ids) > MAX_ROSTER_BYTES + 1
             or any(left >= right for left, right in zip(ids, ids[1:]))):
         return False
@@ -36,12 +38,26 @@ def valid_roster(ids):
     return True
 
 
+def parse_streamed_retirements(raw):
+    if not raw or len(raw) > _MAX_ACTORS * (_MAX_ACTOR_ID + 1):
+        return None
+    ids = raw.split("|")
+    if len(ids) > _MAX_ACTORS or len(set(ids)) != len(ids):
+        return None
+    for actor in ids:
+        match = _STREAM_ID.fullmatch(actor) if len(actor) <= _MAX_ACTOR_ID else None
+        if not match or actor.endswith(":PersistentLevel") or not valid_campaign_package(match[1]):
+            return None
+    return ids
+
+
 class HostRoster:
     """Keep the last observed contents of each streamed level for this visit."""
 
     def __init__(self):
         self.scope = None
         self.observed = None
+        self.observed_retired = None
         self.rows = None
         self.overflow = None
         self.streamed = {}
@@ -50,12 +66,14 @@ class HostRoster:
         scope = game["map"], epoch
         if self.scope != scope:
             self.scope = scope
-            self.observed = self.rows = self.overflow = None
+            self.observed = self.observed_retired = self.rows = self.overflow = None
             self.streamed.clear()
         incoming = game.get(KEY)
-        if incoming == self.observed or not valid_roster(incoming):
+        retired = game.get(RETIRED_KEY)
+        if (incoming == self.observed and retired == self.observed_retired) or not valid_roster(incoming):
             return self.rows
         self.observed = list(incoming)
+        self.observed_retired = retired
 
         # Keep complete level observations in a separate bounded history so a
         # crowded live snapshot cannot erase rooms that the host unloaded.
@@ -68,6 +86,15 @@ class HostRoster:
         for level, group in live.items():
             self.streamed.pop(level, None)
             self.streamed[level] = group, sum(len(actor) + 1 for actor in group)
+        if retired:
+            # The worker may miss the last live observation before a room unloads.
+            retired_ids = set(retired)
+            for level, (group, _) in self.streamed.items():
+                if level in live:
+                    continue
+                remaining = [actor for actor in group if actor not in retired_ids]
+                if len(remaining) != len(group):
+                    self.streamed[level] = remaining, sum(len(actor) + 1 for actor in remaining)
         count = sum(len(group) for group, _ in self.streamed.values())
         size = sum(group_size for _, group_size in self.streamed.values())
         while count > _MAX_ACTORS or size > limit:

@@ -1,9 +1,10 @@
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_destructibles, service
+from tools.silverfish import native_destructibles, runtime, service
 from tools.silverfish.native_destructibles import Playback, RESIDENT_COMMAND, resident_reply, valid_roster
 from tools.silverfish.travel import OBSERVATORY
 
@@ -143,6 +144,35 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(census.observe({**game, key: full}, epoch), full)
         self.assertEqual(census.observe({**game, key: sparse}, epoch), [room, *sparse])
         self.assertEqual(census.observe({**game, key: sparse}, "b" * 32), sparse)
+
+    def test_confirmed_break_survives_room_unload_before_the_next_roster(self):
+        bridge = runtime.Bridge(Path("."), Mock())
+        census = native_destructibles.HostRoster()
+        epoch = "a" * 32
+        room = "/CoopPack/Maps/Dock.RedDock:PersistentLevel"
+        other_room = "/CoopPack/Maps/Office.Office:PersistentLevel"
+        intact, broken = room + ".Plank_C_1", room + ".Plank_C_2"
+        unrelated = other_room + ".Plank_C_2"
+        initial = sorted((room, intact, broken, other_room, unrelated))
+
+        def observe(sequence, roster, retired=None, *, area=OBSERVATORY, visit=epoch):
+            line = f"native-destructible-roster\t{area}\t{roster}"
+            if retired is not None:
+                line += f"\t{retired}"
+            status = bridge._parse_status(
+                f"schema\t1\nseq\t{sequence}\nsession\thost\thosting\t{OBSERVATORY}\t0\t0\n{line}\n",
+                cache=False)
+            return census.observe(status, visit)
+
+        self.assertEqual(observe(1, "|".join(initial)), initial)
+        self.assertEqual(observe(2, "-"), initial)
+        self.assertEqual(observe(3, "-", other_room), initial)
+        self.assertEqual(observe(4, "-", broken, area="/Game/Other"), initial)
+        expected = sorted((room, intact, other_room, unrelated))
+        self.assertEqual(observe(5, "-", broken), expected)
+        self.assertEqual(observe(6, "-"), expected)
+        self.assertEqual(observe(7, "|".join(initial), broken), initial)
+        self.assertEqual(observe(8, "-", broken, visit="b" * 32), [])
 
     def test_streamed_history_evicts_whole_oldest_rooms_when_history_is_full(self):
         census = native_destructibles.HostRoster()

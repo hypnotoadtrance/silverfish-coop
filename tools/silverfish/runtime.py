@@ -4033,11 +4033,13 @@ class Bridge:
                     count = int(fields[1])
                     if data.get("state") == state and count >= 0:
                         data[fields[0].replace("-", "_")] = count
-                elif fields[0] == "native-destructible-roster" and len(fields) == 3 and data.get("state") == "hosting":
-                    area, roster = fields[1:]
+                elif fields[0] == "native-destructible-roster" and len(fields) in {3, 4} and data.get("state") == "hosting":
+                    area, roster = fields[1:3]
                     ids = [] if roster == "-" else roster.split("|")
                     if area == data.get("map") and native_destructibles.valid_roster(ids):
                         data[native_destructibles.KEY] = ids
+                        if len(fields) == 4 and (retired := native_destructibles.parse_streamed_retirements(fields[3])):
+                            data[native_destructibles.RETIRED_KEY] = retired
                 elif fields[0] == "native-destructible-view" and len(fields) == 3 and data.get("state") == "connected":
                     if fields[1] == data.get("map"):
                         data["native_destructible_view"] = {"map": fields[1], "epoch": fields[2]}

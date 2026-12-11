@@ -1074,7 +1074,7 @@ namespace
         std::vector<Breakable> actors;
         std::vector<std::string> intact;
         std::unordered_set<std::string> destroyed_streamed;
-        std::string roster;
+        std::string roster, retired_rows;
         Clock::time_point next_levels{}, next_pulse{};
         bool complete{}, dirty{true}, applied{};
     };
@@ -1257,8 +1257,11 @@ namespace
             // Only remember destruction in the same visible level occurrence.
             // Actor removal during stream-out does not count as destruction.
             if (!entry.level.empty() && breakable_level_visible(entry.owning_level.Get(), world) &&
-                view.destroyed_streamed.size() < breakable_roster_count)
-                view.destroyed_streamed.insert(entry.id);
+                view.destroyed_streamed.size() < breakable_roster_count && view.destroyed_streamed.insert(entry.id).second)
+            {
+                if (!view.retired_rows.empty()) view.retired_rows.push_back('|');
+                view.retired_rows.append(entry.id);
+            }
             entry.present = false;
             view.dirty = true;
         }
@@ -2508,7 +2511,7 @@ namespace silverfish::native_anomaly_fields
         resident_recover_trap = 0;
     }
 
-    std::optional<std::string_view> ordinary_breakable_roster(U::UWorld* world)
+    std::optional<BreakableRoster> ordinary_breakable_roster(U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw() || !breakable_object(world)) return {};
         auto& view = host_breakables;
@@ -2520,7 +2523,11 @@ namespace silverfish::native_anomaly_fields
             view.next_pulse = now + std::chrono::milliseconds(50);
             sample_breakable_removals(view, world);
         }
-        if (!view.dirty) return view.roster.empty() ? std::nullopt : std::optional<std::string_view>{view.roster};
+        if (!view.dirty)
+        {
+            if (view.roster.empty()) return {};
+            return BreakableRoster{view.roster, view.retired_rows};
+        }
         view.dirty = false;
         std::vector<std::string_view> ids;
         std::vector<std::string> markers;
@@ -2550,7 +2557,7 @@ namespace silverfish::native_anomaly_fields
             view.roster.append(id);
         }
         if (view.roster.empty()) view.roster = "-";
-        return view.roster;
+        return BreakableRoster{view.roster, view.retired_rows};
     }
 
     bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster, std::string_view overflow)

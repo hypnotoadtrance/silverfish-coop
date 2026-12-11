@@ -4671,7 +4671,11 @@ namespace
                 if (connection.clients)
                 {
                     if (const auto roster = silverfish::native_anomaly_fields::ordinary_breakable_roster(connection.world))
-                        frame.append("native-destructible-roster\t").append(observation->map).append("\t").append(*roster).push_back('\n');
+                    {
+                        frame.append("native-destructible-roster\t").append(observation->map).append("\t").append(roster->intact);
+                        if (!roster->retired_streamed.empty()) frame.append("\t").append(roster->retired_streamed);
+                        frame.push_back('\n');
+                    }
                     if (const auto roster = silverfish::native_anomaly_fields::ordinary_acid_roster(connection.world))
                         frame.append("native-acid-pool-roster\t").append(observation->map).append("\t").append(*roster).push_back('\n');
                     frame.append(silverfish::native_anomaly_fields::ordinary_fixed_rows(connection.world));
