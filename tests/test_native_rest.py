@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_loot, native_resident_bags, native_rest, party
 from tools.silverfish.service import Host
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -38,6 +38,33 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.assertEqual(retry.args[-3:], ("9", "2", "0"))
         self.host.checkpoint_native.assert_awaited_once()
         self.assertFalse(self.host.native_checkpoint_unsafe)
+
+    async def test_unreadable_rest_reply_recovers_the_same_selection(self):
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            self.proof, LocalCommandReplyUnavailable("The local co-op command receipt is unreadable"), self.proof,
+        ]))
+        result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9)
+
+        self.assertEqual(result["native_rest"], self.proof)
+        _, apply, retry = bridge.command.await_args_list
+        self.assertEqual(apply.args, retry.args)
+        self.host.checkpoint_native.assert_awaited_once()
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertFalse(self.host.stopping)
+
+    async def test_unreadable_rest_reply_after_a_busy_lane_still_recovers(self):
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            self.proof, LocalCommandNotSubmitted(), LocalCommandReplyUnavailable(), self.proof,
+        ]))
+        result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9)
+
+        self.assertEqual(result["native_rest"], self.proof)
+        _, first, apply, retry = bridge.command.await_args_list
+        self.assertEqual(first.args, apply.args)
+        self.assertEqual(apply.args, retry.args)
+        self.host.checkpoint_native.assert_awaited_once()
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertFalse(self.host.stopping)
 
     async def test_mounted_stock_bed_uses_its_interaction_receipt_for_the_checkpoint(self):
         area = "/CustomCamp/Maps/Shelter"

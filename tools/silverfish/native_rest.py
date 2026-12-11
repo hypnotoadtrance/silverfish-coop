@@ -89,17 +89,20 @@ async def checked(host, bridge, action: str, *arguments: str, selection: int | N
                 return await bridge.command(RESIDENT_APPLY, area, pawn, actor, *selected, timeout=timeout, update_status=False)
 
             try:
-                proof = await apply(1.5)
-            except TimeoutError:
+                for timeout in (1.5, 4):
+                    try:
+                        proof = await apply(timeout)
+                        break
+                    except LocalCommandNotSubmitted:
+                        continue
+                else:
+                    raise RestRefused("native_rest_bridge_busy")
+            except (TimeoutError, LocalCommandReplyUnavailable):
+                # The stock selection retains its outcome after application.
                 try:
                     proof = await apply(4)
                 except (RestRefused, LocalCommandNotSubmitted) as error:
                     raise LocalCommandReplyUnavailable("native_rest_selection_receipt_unavailable") from error
-            except LocalCommandNotSubmitted:
-                try:
-                    proof = await apply(4)
-                except LocalCommandNotSubmitted as error:
-                    raise RestRefused("native_rest_bridge_busy") from error
         else:
             raise RestRefused("native_rest_selection_unavailable")
     else:
