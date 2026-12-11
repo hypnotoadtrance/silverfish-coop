@@ -633,6 +633,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             with (patch.object(steam_network_report, "content_root", return_value=self.directory),
                   patch.object(steam_network_report.SteamFrameTiming, "start", return_value=frame),
                   patch.object(session.transport, "measure_peer_traffic", side_effect=RuntimeError("peer counters unavailable")),
+                  # This check concerns frame sampler failures. The stalled adapter has its own test.
+                  patch.object(steam_network_report, "ADAPTER_SAMPLE_BUDGET", .25),
                   patch.object(steam_network_report.windows_adapters, "byte_counters", return_value={})):
                 async with steam_network_report.capture(self.directory, control.run, session.transport, "host"):
                     session.transport.received_messages += 1
