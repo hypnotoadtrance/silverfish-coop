@@ -5,11 +5,12 @@ import time
 
 from . import native_guest_inventory, native_inventory_layout, party
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, asset_name, quest_id, table_object_path
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted
+from .local_bridge import LocalCommandDeferred, LocalCommandInvalidPayload, LocalCommandNotSubmitted
 
 
 CAPTURE = "native-stock-quest-journal-capture"
 PROJECT = "native-stock-quest-journal-project"
+PROJECT_HEADER_LIMIT = 1536
 REPLY = "native-stock-quest-journal-reply"
 HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
@@ -613,10 +614,10 @@ class GuestView:
 
     async def refresh(self, client):
         binding = self._binding(client)
-        scope, _ = binding
-        if scope is None or time.monotonic() - client.gameplay_seen >= 2:
+        scope, save = binding
+        if scope is None or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save) or time.monotonic() - client.gameplay_seen >= 2:
             return
-        _, visit, area, _ = scope
+        session, visit, area, pawn = scope
         if self.scope != binding:
             self.scope, self.applied, self.retry_at, self.retry_projection = binding, None, 0., None
         if self.activation_scope != binding:
@@ -667,21 +668,26 @@ class GuestView:
             settled = {sequence: accepted for sequence, accepted in self.activation_receipts.items()
                        if not accepted or type(revision) is int and revision >= accepted}
         sequences = sorted(settled)[:_ACTIVATION_RECEIPT_LIMIT]
-        extra = ()
-        if sequences:
-            extra = (binding[1], scope[3], ",".join(map(str, sequences)))
+        receipt_ids = ",".join(map(str, sequences)) or "-"
         payload = _encode(rows, templates, displays, flags, notes, trackers, fallbacks=fallbacks)
-        if self.applied == payload and not extra:
+        if self.applied == payload and not sequences:
             return
-        projection = (payload, extra)
+        projection = (payload, receipt_ids)
         if self.retry_projection == projection and time.monotonic() < self.retry_at:
             return
+        scope_fields = (save, pawn, receipt_ids, session)
+        header = "\t".join((PROJECT, visit, area, payload, *scope_fields))
         try:
-            if len(payload) > 1024:
-                reply = await client.bridge.command(PROJECT, visit, area, "body", *extra, timeout=1,
+            # Include the 32-byte command ID, its delimiter and the final newline.
+            if len(payload) > 1024 or len(header.encode("utf-8")) + 34 > PROJECT_HEADER_LIMIT:
+                reply = await client.bridge.command(PROJECT, visit, area, "body", *scope_fields, timeout=1,
+                                                    skip_if_busy=not sequences,
                                                     catalog_body=(payload + "\n").encode("ascii"))
             else:
-                reply = await client.bridge.command(PROJECT, visit, area, payload, *extra, timeout=1)
+                reply = await client.bridge.command(PROJECT, visit, area, payload, *scope_fields, timeout=1,
+                                                    skip_if_busy=not sequences)
+        except LocalCommandDeferred:
+            return
         except (OSError, RuntimeError, ValueError) as error:
             if self.scope != binding or self._binding(client) != binding:
                 return
@@ -703,7 +709,7 @@ class GuestView:
                 # A partial readback may already have changed the guest's journal.
                 self.applied = None
                 self.retry_at = time.monotonic() + 1
-                self.retry_projection = (payload, ())
+                self.retry_projection = (payload, "-")
             else:
                 self.applied = payload
                 self.retry_at = 0.

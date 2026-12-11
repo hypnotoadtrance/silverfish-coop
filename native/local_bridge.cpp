@@ -565,7 +565,7 @@ namespace
             case NativeCommand::resident_quest_photo: return count == 10;
             case NativeCommand::resident_quest_dialogue: return count == 8;
             case NativeCommand::resident_dialogue_turnin: return count == 7 || count == 10 || count == 11;
-            case NativeCommand::resident_quest_project: return count == 5 || count == 8;
+            case NativeCommand::resident_quest_project: return count == 9;
             case NativeCommand::resident_quest_xp: return count == 7;
             case NativeCommand::resident_quest_xp_project: return count == 8;
             default: return false;
@@ -9326,6 +9326,7 @@ namespace
         }
         if (action == NativeCommand::resident_quest_project)
         {
+            namespace guest = silverfish::native_guest_join;
             std::array<std::string_view, journal::row_limit + journal::campaign_flag_limit + journal::note_limit> entries{};
             auto text = fields[4];
             if (body && body->ends_with('\n')) text = std::string_view{*body}.substr(0, body->size() - 1);
@@ -9334,15 +9335,21 @@ namespace
             std::string_view status = "stock_quest_journal_scope_unavailable";
             std::size_t applied{};
             std::string readback;
-            if (world && area == fields[3] && native_scope_id(visit) && count)
+            const auto save_scope = fields[5], pawn = fields[6], session = fields[8];
+            if (world && area == fields[3] && count && guest::ordinary_visit_matches(world, session, visit, area, save_scope))
             {
-                const auto result = journal::project(world, visit, area, std::span(entries).first(*count), fields.subspan(5));
-                status = result.status;
-                applied = result.count;
-                if (status == "applied" || status == "partial")
+                if (const auto seat = guest::clock_seat(world, visit, area);
+                    seat && RC::to_utf8_string(seat->pawn->GetFullName()) == pawn)
                 {
-                    readback = journal::guest_rows(world);
-                    if (readback.empty()) status = "native_quest_journal_readback_mismatch";
+                    const auto receipts = fields[7] == "-" ? std::span<const std::string_view>{} : fields.subspan(5, 3);
+                    const auto result = journal::project(world, visit, area, std::span(entries).first(*count), receipts);
+                    status = result.status;
+                    applied = result.count;
+                    if (status == "applied" || status == "partial")
+                    {
+                        readback = journal::guest_rows(world);
+                        if (readback.empty()) status = "native_quest_journal_readback_mismatch";
+                    }
                 }
             }
             std::string reply;

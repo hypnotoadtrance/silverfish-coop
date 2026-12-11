@@ -5252,10 +5252,12 @@ class Bridge:
                     or catalog_body and (not catalog_body.endswith(b"\n") or not _GUEST_UI_BYTES.fullmatch(catalog_body))):
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
-        elif action == native_stock_quest_journal.PROJECT and catalog_body is not None:
-            if (self.local_bridge is None or len(arguments) not in (3, 6) or arguments[2] != "body"
-                    or not native_stock_quest_journal.valid_body(catalog_body)):
-                raise ValueError("Invalid native quest journal body")
+        elif action == native_stock_quest_journal.PROJECT:
+            if (self.local_bridge is None or len(arguments) != 7
+                    or len(header) > native_stock_quest_journal.PROJECT_HEADER_LIMIT
+                    or (arguments[2] == "body") != (catalog_body is not None)
+                    or catalog_body is not None and not native_stock_quest_journal.valid_body(catalog_body)):
+                raise LocalCommandInvalidPayload("Invalid native quest journal command")
         elif action == native_destructibles.RESIDENT_COMMAND and catalog_body is not None:
             if (self.local_bridge is None or len(arguments) != 6 or arguments[-1] != "@"
                     or not isinstance(catalog_body, bytes) or not 0 < len(catalog_body) <= native_destructibles.MAX_BODY_BYTES

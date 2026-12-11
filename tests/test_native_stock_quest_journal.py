@@ -7,7 +7,7 @@ from uuid import UUID
 from tools.silverfish import (
     native_board_contract as board, native_inventory_layout as layout, native_stock_quest_journal as journal, party, runtime,
 )
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
@@ -207,7 +207,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         revised = journal.parse_reply(captured(*revised_records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
         revised_payload = journal._encode(revised["rows"], displays=revised["displays"])
 
-        async def command(action, visit, area, sent, *extra, timeout):
+        async def command(action, visit, area, sent, *extra, timeout, skip_if_busy):
             status = "partial" if journal.time.monotonic() < 11.0 else "applied"
             snapshot = revised_records if sent == revised_payload else records
             return journal.parse_reply(projected(*snapshot, status=status), (NONCE, action, visit, area, sent, *extra))
@@ -240,10 +240,10 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await view.refresh(client)
         self.assertEqual(view.applied, revised_payload)
         self.assertEqual(bridge.command.await_args_list, [
-            call(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1),
-            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, timeout=1),
-            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "12", timeout=1),
-            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, timeout=1),
+            call(journal.PROJECT, VISIT, OBSERVATORY, payload, NONCE, CHARACTER, "-", NONCE, timeout=1, skip_if_busy=True),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "-", NONCE, timeout=1, skip_if_busy=True),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "12", NONCE, timeout=1, skip_if_busy=False),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "-", NONCE, timeout=1, skip_if_busy=True),
         ])
 
     async def test_cached_mounted_quest_progress_settles_before_the_table_reloads(self):
@@ -254,7 +254,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         frame.update(epoch=VISIT, activation_revision=1)
         payload = journal._encode(frame["rows"], frame["templates"])
 
-        async def command(action, visit, area, sent, *extra, timeout):
+        async def command(action, visit, area, sent, *extra, timeout, skip_if_busy):
             status = "partial" if journal.time.monotonic() < 11.0 else "applied"
             return journal.parse_reply(projected(*records, status=status), (NONCE, action, visit, area, sent, *extra))
 
@@ -271,12 +271,13 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             client.control.event.assert_not_called()
             await view.refresh(client)
             client.bridge.command.assert_awaited_once_with(
-                journal.PROJECT, VISIT, OBSERVATORY, payload, NONCE, PHOTO_PAWN, "7", timeout=1)
+                journal.PROJECT, VISIT, OBSERVATORY, payload, NONCE, PHOTO_PAWN, "7", SESSION, timeout=1, skip_if_busy=False)
         with patch.object(journal.time, "monotonic", return_value=11.2):
             await view.refresh(client)
         self.assertEqual(view.applied, payload)
         self.assertEqual(client.bridge.command.await_count, 2)
-        client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
+        client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, payload, NONCE, PHOTO_PAWN,
+                                                  "-", SESSION, timeout=1, skip_if_busy=True)
 
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
@@ -297,7 +298,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(journal.time, "monotonic", return_value=11.2):
             await view.refresh(client)
         self.assertEqual(view.applied, payload)
-        expected = call(journal.PROJECT, VISIT, OBSERVATORY, "body", timeout=1,
+        expected = call(journal.PROJECT, VISIT, OBSERVATORY, "body", NONCE, CHARACTER, "-", NONCE, timeout=1, skip_if_busy=True,
                         catalog_body=(payload + "\n").encode("ascii"))
         self.assertEqual(client.bridge.command.await_args_list, [expected, expected])
 
@@ -333,7 +334,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 world = {journal.KEY: first}
                 applied = None
 
-                async def project(action, visit, area, payload, *, timeout):
+                async def project(action, visit, area, payload, *scope, timeout, skip_if_busy):
                     nonlocal applied
                     if payload == "Jmr_CrossRoads|2|3":
                         if failure is LocalCommandReplyUnavailable:
@@ -369,7 +370,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 views = []
 
                 async def project(*args, **options):
-                    views.append((client.last_game["save_scope"], args[3]))
+                    views.append((args[4], args[5], args[7], args[3]))
                     if len(views) == 1:
                         client.last_game["save_scope"] = replacement
                         if first_reply:
@@ -386,8 +387,42 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                     await view.refresh(client)
                     await view.refresh(client)
                 self.assertEqual(view.applied, "Jmr_CrossRoads|-10|2")
-                self.assertEqual(views, [(save, view.applied), (replacement, view.applied)])
+                self.assertEqual(views, [(save, PHOTO_PAWN, NONCE, view.applied), (replacement, PHOTO_PAWN, NONCE, view.applied)])
                 client.control.event.assert_not_called()
+
+    async def test_busy_bridge_retries_only_the_latest_background_journal(self):
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [1, 3]}}
+        command = AsyncMock(side_effect=[{}, LocalCommandDeferred("busy"), {}])
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}}, bridge=Mock(command=command), control=Mock())
+        view = journal.GuestView()
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await view.refresh(client)
+            frame["rows"]["Jmr_CrossRoads"] = [2, 3]
+            await view.refresh(client)
+            self.assertEqual(view.applied, "Jmr_CrossRoads|1|3")
+            frame["rows"]["Jmr_CrossRoads"] = [-10, 3]
+            await view.refresh(client)
+        self.assertEqual(view.applied, "Jmr_CrossRoads|-10|3")
+        command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, view.applied, NONCE, PHOTO_PAWN,
+                                    "-", SESSION, timeout=1, skip_if_busy=True)
+        client.control.event.assert_not_called()
+
+    async def test_pawn_and_map_names_count_toward_the_inline_byte_limit(self):
+        map_path = "/Game/Maps/" + "M" * 160
+        pawn = "Player_FP_C " + map_path + "." + "A" * 160 + ":PersistentLevel.Player_FP_C_2"
+        page = "#Expedition;Expedition;" + "x" * 990
+        frame = {"map": map_path, "epoch": VISIT, "rows": {}, "notes": [page]}
+        command = AsyncMock(return_value={})
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, map_path, pawn),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}}, bridge=Mock(command=command), control=Mock())
+        self.assertLess(len(page), 1024)
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await journal.GuestView().refresh(client)
+        command.assert_awaited_once_with(journal.PROJECT, VISIT, map_path, "body", NONCE, pawn, "-", SESSION,
+                                         timeout=1, skip_if_busy=True, catalog_body=(page + "\n").encode("ascii"))
 
     async def test_bridge_dispatches_journal_catalog_in_memory(self):
         body = b"Jmr_CrossRoads|1|3\n"
@@ -395,16 +430,20 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         async def reply(payload, timeout):
             header, catalog = payload.split(b"\n", 1)
             nonce, *fields = header.decode("ascii").split("\t")
-            self.assertEqual(fields, [journal.PROJECT, VISIT, OBSERVATORY, "body"])
+            self.assertEqual(fields, [journal.PROJECT, VISIT, OBSERVATORY, "body", NONCE, PHOTO_PAWN, "-", SESSION])
             self.assertEqual(catalog, body)
             return projected(QUESTS[0], nonce=nonce)
 
         bridge = runtime.Bridge(Path("unused"), None)
         bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
-        response = await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "body", catalog_body=body)
+        response = await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "body", NONCE, PHOTO_PAWN, "-", SESSION,
+                                        catalog_body=body)
         self.assertEqual(response[journal.KEY]["rows"], {"Jmr_CrossRoads": [1, 3]})
-        with self.assertRaisesRegex(ValueError, "Invalid native quest journal body"):
-            await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "different-marker", catalog_body=body)
+        with self.assertRaisesRegex(ValueError, "Invalid native quest journal command"):
+            await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "different-marker", NONCE, PHOTO_PAWN, "-", SESSION,
+                                 catalog_body=body)
+        with self.assertRaisesRegex(ValueError, "Invalid native quest journal command"):
+            await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "Jmr_CrossRoads|1|3")
         bridge.local_bridge.command.assert_awaited_once()
 
     async def test_guest_applies_once_per_current_visit_and_ignores_stale_host_frame(self):
@@ -421,13 +460,15 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             scope.return_value = NONCE, NEXT_VISIT, OBSERVATORY, "a" * 32
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 1)
-            client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "Jmr_CrossRoads|1|3", timeout=1)
+            client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "Jmr_CrossRoads|1|3", NONCE,
+                                                      "a" * 32, "-", NONCE, timeout=1, skip_if_busy=True)
 
             frame["epoch"] = NEXT_VISIT
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 2)
             client.bridge.command.assert_awaited_with(journal.PROJECT, NEXT_VISIT, OBSERVATORY,
-                                                      "Jmr_CrossRoads|1|3", timeout=1)
+                                                      "Jmr_CrossRoads|1|3", NONCE, "a" * 32, "-", NONCE,
+                                                      timeout=1, skip_if_busy=True)
 
     def test_narrative_page_validates_scope_and_preserves_stock_sections(self):
         code = "#Contact;Contact;Meet at the relay%2C by sign %40A%0Aren%C3%A9"
@@ -596,7 +637,8 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             page = "#Relay Notes;Relay Notes;New message"
             frame.update(notes=[page], note_revision=2)
             await view.refresh(client)
-            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, page, timeout=1)
+            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, page, NONCE, "a" * 32,
+                                                           "-", SESSION, timeout=1, skip_if_busy=True)
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 1)
 
@@ -615,7 +657,8 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             frame.update(rows={"Jmr_CrossRoads": [1, 3]})
             client.last_game = {"save_scope": "b" * 32}
             await view.refresh(client)
-            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
+            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, payload, "b" * 32, PHOTO_PAWN,
+                                                           "-", SESSION, timeout=1, skip_if_busy=True)
 
     async def test_activation_receipts_reconcile_only_after_the_matching_host_snapshot(self):
         view = journal.GuestView()
@@ -633,13 +676,13 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             view.settle_activation(client, 9, 0)
             await view.refresh(client)
             client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "-", NONCE, PHOTO_PAWN,
-                                                       "9", timeout=1)
+                                                       "9", SESSION, timeout=1, skip_if_busy=False)
             self.assertEqual(view.activation_receipts, {7: 3})
 
             frame["activation_revision"] = 3
             await view.refresh(client)
             client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "-", NONCE, PHOTO_PAWN,
-                                                       "7", timeout=1)
+                                                       "7", SESSION, timeout=1, skip_if_busy=False)
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 3)
             self.assertFalse(view.activation_receipts)
