@@ -2379,7 +2379,7 @@ class Host:
                 raise RuntimeError("Cannot recover Blue Cube travel from the current campaign map")
             if self.resident_native_host:
                 try:
-                    snapshot, route = await self.blue_route(bridge, "native-blue-route")
+                    _, route = await self.blue_route(bridge, "native-blue-route")
                 except (OSError, RuntimeError, TimeoutError) as error:
                     return {"ok": False, "error": str(error), "pending": True}
                 if (route["destination"], route["bed"]) != (pending["destination"], pending["bed"]):
@@ -2391,7 +2391,9 @@ class Host:
                         return {**refusal, "pending": True}
             if pending["destination"] not in self.allowed_maps:
                 raise RuntimeError("Cannot recover Blue Cube travel to an unavailable campaign map")
-                self.last_game, self.last_seen = snapshot, time.monotonic()
+            if recovery and (refusal := self.travel_refusal(
+                    pending["destination"], self.roles(), staying=pending["destination"] == pending["source"])):
+                return {**refusal, "pending": True}
             try:
                 snapshot, item = await self.checked_cube(bridge, "blue", "debit", pending["guid"])
             except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
@@ -6169,11 +6171,14 @@ class Host:
             return
         if trip := pending_cube(self.party):
             kind, pending = trip
+            gate_map = pending["destination"]
+            if kind == "blue" and gate_map not in self.allowed_maps:
+                # After a restart, resume_blue verifies mounted destinations once the party is ready.
+                gate_map = pending["source"]
             if (self.last_game.get("state") != "hosting" or self.last_game.get("map") != pending["source"]
                     or self.party["players"]["host"]["downed"]
                     or time.monotonic() < getattr(self, "_resident_transport_retry_at", 0)
-                    or self.travel_refusal(pending["destination"], self.roles(),
-                                           staying=pending["destination"] == pending["source"])):
+                    or self.travel_refusal(gate_map, self.roles(), staying=gate_map == pending["source"])):
                 return
             self.transitioning = True
             self._resident_travel_source = self.zone_epoch, pending["source"]

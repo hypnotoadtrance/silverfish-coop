@@ -263,6 +263,69 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(native_blue.ledger(self.host.party)["spent"][GUID], "committed")
         self.host.switch_zone.assert_not_awaited()
 
+    async def test_restart_requalifies_a_pending_blue_trip_to_a_mounted_map(self):
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        bed = "SavePoint_BP_C_0-ServiceRoom-"
+        self.host.party = native_blue.begin(party.load_party(None), GUID, LAB_E206, destination, bed)
+        party.add_player(self.host.party, "host")
+        self.host.allowed_maps = {LAB_E206}
+        self.host.native_zones = self.host.resident_native_host = True
+        self.host.stopping = self.host.transitioning = self.host.native_checkpoint_unsafe = False
+        self.host.resident_bags = SimpleNamespace(pending=False)
+        self.host.resume_gold = AsyncMock()
+        self.host.resume_blue = Host.resume_blue.__get__(self.host)
+        self.host.travel_refusal = Host.travel_refusal.__get__(self.host)
+        self.host.blue_route = AsyncMock(return_value=(self.last_game, {"destination": destination, "bed": bed}))
+        self.host.checked_cube = AsyncMock(return_value=(self.last_game, {"state": "absent"}))
+        self.host.switch_zone = AsyncMock(return_value={"ok": True, "map": destination, "revision": 7})
+        self.bridge.resident_transport_requests = Mock(return_value=())
+        pawns = {
+            "host": {"map": LAB_E206, "location": [0, 0, 0]},
+            self.character: {"map": LAB_E206, "location": [2000, 0, 0]},
+        }
+        self.host.authoritative_pawns.return_value = pawns
+
+        async def qualify(bridge, proposed, roles):
+            self.assertIs(bridge, self.bridge)
+            self.assertEqual(proposed, destination)
+            self.assertEqual(roles, self.roles)
+            if self.host.qualify_discovered_destination.await_count == 1:
+                return {"ok": False, "error": "guest_destination_package_unavailable",
+                        "characters": [self.character]}
+            self.host.allowed_maps.add(destination)
+            if self.host.qualify_discovered_destination.await_count == 2:
+                pawns[self.character]["location"] = [2000, 0, 0]
+            return None
+
+        self.host.qualify_discovered_destination = AsyncMock(side_effect=qualify)
+        await Host.service_resident_transport(self.host, self.bridge, None)
+        self.host.qualify_discovered_destination.assert_not_awaited()
+
+        for expected, error in (
+            (1, "guest_destination_package_unavailable"), (2, "travel_blocked"),
+        ):
+            pawns[self.character]["location"] = [100, 0, 0]
+            self.host._resident_transport_retry_at = 0
+            await Host.service_resident_transport(self.host, self.bridge, None)
+            self.assertEqual(self.host.qualify_discovered_destination.await_count, expected)
+            self.assertEqual(self.host.control.event.call_args.kwargs["result"]["error"], error)
+            self.assertIsNotNone(native_blue.ledger(self.host.party)["pending"])
+            self.assertFalse(self.host.transitioning)
+            self.assertFalse(self.host.stopping)
+            self.host.checked_cube.assert_not_awaited()
+            self.host.switch_zone.assert_not_awaited()
+
+        pawns[self.character]["location"] = [100, 0, 0]
+        self.host._resident_transport_retry_at = 0
+        await Host.service_resident_transport(self.host, self.bridge, None)
+        self.assertEqual(self.host.qualify_discovered_destination.await_count, 3)
+        self.host.checked_cube.assert_awaited_once_with(self.bridge, "blue", "debit", GUID)
+        self.host.switch_zone.assert_awaited_once_with(
+            self.bridge, None, destination, "Bed", self.roles,
+            blue_plan=native_blue.ledger(self.host.party)["pending"])
+        self.assertFalse(self.host.transitioning)
+        self.assertIsNone(self.host._resident_travel_source)
+
     async def test_lost_gold_debit_reply_recovers_without_stopping_the_host(self):
         self.host.party = native_gold.begin(party.load_party(None), GUID, LAB_E206)
         party.add_player(self.host.party, "host")
