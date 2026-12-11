@@ -1397,6 +1397,47 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                             pending.cancel()
                             await asyncio.gather(pending, return_exceptions=True)
 
+    async def test_fresh_invite_matches_early_departure_to_the_advertised_host(self):
+        for departed, returned in ((HOST, False), (HOST, True), (OUTSIDER, False)):
+            with self.subTest(departed=departed, returned=returned):
+                platform = Platform()
+                api = platform.client(GUEST)
+                guest = SteamTransport(api, build=BUILD, version=VERSION)
+                self.addCleanup(guest.close)
+                platform.owner = 0
+                if departed == OUTSIDER:
+                    platform.members.add(HOST)
+                with patch.object(relay, "_ROSTER_INTERVAL", .02):
+                    pending = asyncio.create_task(guest.join(LOBBY))
+                    try:
+                        await asyncio.sleep(0)
+                        guest._callback(*api.poll_callbacks()[0])
+                        self.assertIsNone(guest.lobby)
+                        left = struct.pack("<QQQI4x", LOBBY, departed, departed, relay._ROSTER_LEFT)
+                        guest._callback(steamworks.LOBBY_CHAT_UPDATE, left, 0)
+                        if returned:
+                            entered = struct.pack("<QQQI4x", LOBBY, HOST, HOST, relay._ROSTER_ENTERED)
+                            guest._callback(steamworks.LOBBY_CHAT_UPDATE, entered, 0)
+                        platform.metadata[_METADATA_KEY] = f"1:{HOST}:{FINGERPRINT}"
+                        if departed == HOST and not returned:
+                            with self.assertRaisesRegex(relay.SteamLobbyChanged, "closed"):
+                                await asyncio.wait_for(pending, .6)
+                            self.assertEqual(api.left, [LOBBY])
+                            self.assertIsNone(guest.lobby)
+                            continue
+                        await asyncio.sleep(.04)
+                        self.assertFalse(pending.done())
+                        platform.owner = HOST
+                        platform.members.add(HOST)
+                        platform.metadata[_BUILD_KEY] = f"{VERSION}:{BUILD}"
+                        route = await asyncio.wait_for(pending, 1)
+                        self.assertEqual((route.lobby, route.peer_id), (LOBBY, HOST))
+                        self.assertEqual(api.left, [])
+                    finally:
+                        if not pending.done():
+                            pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+
     async def test_cancel_after_steam_success_releases_unclaimed_membership(self):
         platform = Platform()
         host_api = platform.client(HOST)

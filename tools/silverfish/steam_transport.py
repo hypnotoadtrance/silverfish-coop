@@ -189,7 +189,7 @@ class SteamTransport:
         self._running_guest_departure = asyncio.Event()
         self._local_lobby_exit: tuple[int, float] | None = None
         self._local_absent_since: float | None = None
-        self._owner_lobby_exit: float | None = None
+        self._peer_lobby_exits: dict[int, float] = {}
         self._owner_absent_since: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
@@ -205,7 +205,6 @@ class SteamTransport:
         self._search: tuple[int, asyncio.Future] | None = None
         self._opening: _LobbyCall | None = None
         self._joining_guest: int | None = None
-        self._joining_guest_owner: int | None = None
         self._join_presence = False
         self._join_presence_target: int | None = None
         self._join_presence_retry_at: float | None = None
@@ -298,6 +297,7 @@ class SteamTransport:
         pending = self._reusable_lobby_call()
         if pending is not None and (requested is None or pending.lobby != requested or not pending.result.done()):
             raise SteamLobbyUnavailable("Steam is still finishing a previous lobby request.")
+        self._peer_lobby_exits.clear()
         future = asyncio.get_running_loop().create_future()
         if pending is not None:
             # Steam gives the user one regular lobby membership. A retry for
@@ -451,13 +451,9 @@ class SteamTransport:
             expected = public_listing.owner, public_listing.fingerprint
         elif recovering is not None:
             expected = recovering.peer_id, recovering.fingerprint
-        self._joining_guest_owner = expected[0] if expected is not None else None
         deadline = time.monotonic() + _LOBBY_TIMEOUT
         while generation == self._generation and self.lobby == lobby:
             owner = self.api.lobby_owner(lobby)
-            if (self._joining_guest_owner is not None
-                    and self._owner_exit_confirmed(lobby, self._joining_guest_owner)):
-                raise SteamLobbyChanged("The Steam lobby closed while preparing the game connection.")
             marker = self.api.lobby_data(lobby, _METADATA_KEY)
             identity = _DISCOVERY_MARKER.fullmatch(marker)
             advertised = (int(identity[1]), identity[2]) if identity else None
@@ -465,6 +461,9 @@ class SteamTransport:
                     or marker and (advertised is None or not _steam_id(advertised[0])
                                    or advertised[0] == self.api.local_id)):
                 raise SteamTransportError("The Steam lobby is not a compatible Silverfish co-op session.")
+            campaign = expected or advertised
+            if campaign is not None and self._owner_exit_confirmed(lobby, campaign[0]):
+                raise SteamLobbyChanged("The Steam lobby closed while preparing the game connection.")
             if expected is not None and ((owner and owner != expected[0])
                                          or (advertised is not None and advertised != expected)):
                 if recovering is not None:
@@ -539,7 +538,7 @@ class SteamTransport:
             raise
         finally:
             if generation == self._generation:
-                self._joining_guest = self._joining_guest_owner = None
+                self._joining_guest = None
 
     def show_invites(self) -> bool:
         if self.lobby is None or self._host is None:
@@ -607,9 +606,9 @@ class SteamTransport:
         self._guest_lobby_left = None
         self._local_lobby_exit = None
         self._local_absent_since = None
-        self._owner_lobby_exit = None
+        self._peer_lobby_exits.clear()
         self._owner_absent_since = None
-        self._joining_guest = self._joining_guest_owner = None
+        self._joining_guest = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
             if not call.result.done():
@@ -680,10 +679,11 @@ class SteamTransport:
             self._running_guest_departure.set()
 
     def _owner_exit_confirmed(self, lobby: int, expected_owner: int, members: set[int] | None = None) -> bool:
-        if self._owner_lobby_exit is None:
+        expires = self._peer_lobby_exits.get(expected_owner)
+        if expires is None:
             return False
-        if time.monotonic() >= self._owner_lobby_exit:
-            self._owner_lobby_exit = None
+        if time.monotonic() >= expires:
+            del self._peer_lobby_exits[expected_owner]
             return False
         # Steam's owner lookup can go empty before the membership list settles.
         observed = members if members is not None else set(self.api.lobby_members(lobby))
@@ -693,10 +693,6 @@ class SteamTransport:
     def _refresh_roster(self, *, departed: int | None = None, change: int = 0) -> None:
         if self.lobby is None:
             return
-        lobby_owner = self._owner or self._joining_guest_owner
-        if (lobby_owner is not None and departed == lobby_owner and departed != self.api.local_id
-                and change & _ROSTER_EXIT):
-            self._owner_lobby_exit = time.monotonic() + _RELAY_ABSENCE_GRACE
         if self._owner is None:
             return
         owner = self.api.lobby_owner(self.lobby)
@@ -997,22 +993,31 @@ class SteamTransport:
                 self.queue_invite(int(match[1]))
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
+            opening = self._opening is not None and lobby == self._opening.lobby
             if (peer == self.api.local_id and change & _ROSTER_DENIED
                     and (lobby in (self._guest_lobby_left, self._joining_guest)
-                         or (self._opening is not None and lobby == self._opening.lobby)
+                         or opening
                          or (self._running_guest_route is not None
                              and lobby == self.lobby == self._running_guest_route.lobby))):
                 # A denial can arrive before the entry result or while its
                 # metadata and loopback endpoint are still being prepared.
                 self.leave()
                 return
+            if (change & (_ROSTER_ENTERED | _ROSTER_EXIT) and peer != self.api.local_id and _steam_id(peer)
+                    and (opening or lobby == self._joining_guest or (lobby == self.lobby and peer == self._owner))):
+                # Entry and exit callbacks can be drained together before join()
+                # receives the lobby or knows the advertised host's identity.
+                self._peer_lobby_exits.pop(peer, None)
+                if change & _ROSTER_EXIT:
+                    if len(self._peer_lobby_exits) >= _MAX_MEMBERS:
+                        del self._peer_lobby_exits[next(iter(self._peer_lobby_exits))]
+                    self._peer_lobby_exits[peer] = time.monotonic() + _RELAY_ABSENCE_GRACE
             if lobby == self.lobby:
                 if change & _ROSTER_ENTERED:
                     if peer == self.api.local_id:
                         self._local_lobby_exit = None
                         self._local_absent_since = None
-                    if peer == (self._owner or self._joining_guest_owner):
-                        self._owner_lobby_exit = None
+                    if peer == self._owner:
                         self._owner_absent_since = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
                                      change=change)
