@@ -10190,14 +10190,23 @@ class Client:
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         ladders = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         ladder_worker = None
-        ladder_visit = None
+        ladder_binding = None
         pickups = {}
         deferred_doors, deferred_power, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque(), deque()
+        deferred_ladders = deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
         latest_drop_source = {}
         latest_power_request = {}
+
+        def ladder_owner(scope):
+            if scope is not None:
+                game = self.last_game
+                return (scope, game.get("save_scope") if game.get(NATIVE_RESIDENT_GUEST_STATUS) is True else None)
+            if ladder_binding and ladder_binding[1] is not None and self._same_stock_input_visit(*ladder_binding):
+                return ladder_binding
+            return None
 
         async def report_power(scope, operation, target, previous, binding):
             if previous is not None:
@@ -10235,14 +10244,17 @@ class Client:
                             del latest_power_request[key]
                         await request
                 scope = self.stock_interaction_scope()
-                if scope != ladder_visit:
+                binding = ladder_owner(scope)
+                if binding != ladder_binding:
                     if ladder_worker is not None:
                         ladder_worker.cancel()
                         await asyncio.gather(ladder_worker, return_exceptions=True)
                         scope = self.stock_interaction_scope()
+                        binding = ladder_owner(scope)
                         ladders = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
-                    ladder_worker = asyncio.create_task(self.run_stock_input_queue(ladders)) if scope is not None else None
-                    ladder_visit = scope
+                    ladder_worker = (asyncio.create_task(self.run_stock_input_queue(ladders, ladder_save=binding[1]))
+                                     if binding is not None else None)
+                    ladder_binding = binding
                 if ladder_worker is not None and ladder_worker.done():
                     await ladder_worker
                 self.prop_carry.poll_local_edges(scope)
@@ -10260,7 +10272,7 @@ class Client:
                         inputs.append((operation, target))
                         door_sequences[operation] = sequence
                     inputs.extend(self.resident_power_inputs(scope, deferred_power))
-                    inputs.extend(native_ladder.resident_inputs(self, scope))
+                    inputs.extend(native_ladder.resident_inputs(self, scope, deferred_ladders))
                     inputs.extend(world_loot)
                     for identity, sequence, station in self.bridge.resident_broker_presses():
                         if scope is not None and identity == (*scope[:2], self.last_game.get("save_scope"), *scope[2:]):
@@ -10342,9 +10354,13 @@ class Client:
                     await request
             self.stock_door_requests.clear()
 
-    async def run_stock_input_queue(self, queue) -> None:
+    async def run_stock_input_queue(self, queue, *, ladder_save=None) -> None:
         while not self.stopping:
-            await self.dispatch_stock_interaction(*(await queue.get()))
+            request = await queue.get()
+            if ladder_save is None:
+                await self.dispatch_stock_interaction(*request)
+            else:
+                await self.finish_stock_interaction(*request, ladder_save=ladder_save)
 
     async def check_resident_crate_projection(self, scope, crate, roll):
         if self.stock_interaction_scope() != scope or not isinstance(roll, str) or not party.REQUEST_ID.fullmatch(roll):
@@ -10588,8 +10604,9 @@ class Client:
             return
         await self.finish_stock_interaction(scope, operation, target)
 
-    async def finish_stock_interaction(self, scope, operation, target, door_sequence=None, *, power_report=None) -> None:
-        if power_report is None and self.stock_interaction_scope() != scope:
+    async def finish_stock_interaction(self, scope, operation, target, door_sequence=None, *,
+                                       power_report=None, ladder_save=None) -> None:
+        if power_report is None and ladder_save is None and self.stock_interaction_scope() != scope:
             return
         started = time.monotonic()
         loot = native_world_loot.target_parts(target)
@@ -10601,6 +10618,9 @@ class Client:
         try:
             if power_report is not None:
                 result = await self.apply_stock_power_report(scope, operation, *power_report, resident=True)
+            elif ladder_save is not None:
+                result = await native_ladder.report(
+                    self, scope, operation, target, save_scope=ladder_save, retryable=_STOCK_OUTCOME_RETRY_REASONS)
             else:
                 result = await self.apply_stock_interaction(scope, operation, target)
         except (ValueError, OSError, RuntimeError) as error:

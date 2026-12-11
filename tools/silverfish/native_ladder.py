@@ -4,9 +4,11 @@ import asyncio
 import re
 import time
 import uuid
+from contextlib import nullcontext
 
-from . import party
+from . import native_inventory_layout, party
 from .content_paths import named_actor
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 
 
 ACTION = "native-ladder-state"
@@ -14,6 +16,7 @@ COMMAND = "native-resident-ladder"
 REPLY = "native-resident-ladder-reply"
 INPUT = b"native-resident-ladder-input\t"
 WAITING_FOR_SNAP = "ladder_stock_release_waiting_snap"
+REPLY_UNAVAILABLE = "ladder_receipt_unavailable"
 _TARGET = re.compile(r"ladder:(mount|release):(-?[0-9]{1,8}),(-?[0-9]{1,8}),(-?[0-9]{1,8})")
 
 
@@ -24,22 +27,17 @@ def target_parts(target):
     return None
 
 
-def resident_inputs(client, visit):
-    selected = client.last_game.get("save_scope")
-    for raw in client.bridge.resident_ladder_records():
-        try:
-            fields = raw.removesuffix(b"\n").decode("ascii").split("\t")
-        except UnicodeError:
-            continue
-        if len(fields) != 8 or fields[0] != INPUT[:-1].decode():
-            continue
-        _, session, epoch, scope, area, pawn, serial, target = fields
-        if ((session, epoch, area, pawn) != visit or scope != selected
-                or not all(party.REQUEST_ID.fullmatch(value) for value in (session, epoch, scope))
-                or not named_actor(area, pawn, "Player_FP_C")
-                or not 0 < len(serial) <= 16 or not serial.isdecimal()
-                or not 0 < int(serial) < 2**53 or not target_parts(target)):
-            continue
+def _resident_presses(bridge):
+    for raw in bridge.resident_ladder_records():
+        press = native_inventory_layout.scoped_input(raw.removesuffix(b"\n"), INPUT)
+        if press and target_parts(press[2]):
+            scope, serial, target = press
+            yield *scope, serial, target
+
+
+def resident_inputs(client, visit, deferred):
+    for session, epoch, scope, _, _, serial, target in client.match_resident_stock_presses(
+            visit, deferred, _resident_presses(client.bridge)):
         operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{scope}:ladder:{serial}")
         yield operation.hex, target
 
@@ -57,14 +55,19 @@ def parse_reply(raw, request):
     return {"ack": {"message": message}}
 
 
-async def report(client, visit, operation, target):
-    """Retry a release in the ordered ladder lane while the host finishes its stock snap."""
+async def report(client, visit, operation, target, *, save_scope=None, retryable=()):
+    """Keep ladder edges ordered across a link pause and the host's stock snap."""
     deadline = None
-    while client.stock_interaction_scope() == visit:
+    target = f"{visit[1]}@{target}"
+    while (client._same_stock_input_visit(visit, save_scope) if save_scope is not None
+           else client.stock_interaction_scope() == visit):
         try:
-            return await client.gameplay_action(ACTION, operation, f"{visit[1]}@{target}")
+            if save_scope is not None:
+                return await client.request_resident_stock_outcome(
+                    visit, save_scope, ACTION, operation, target, slots=nullcontext(), retryable=retryable)
+            return await client.gameplay_action(ACTION, operation, target)
         except ValueError as error:
-            if str(error) != WAITING_FOR_SNAP:
+            if str(error) != WAITING_FOR_SNAP and (save_scope is None or str(error) != REPLY_UNAVAILABLE):
                 raise
             now = time.monotonic()
             if deadline is None:
@@ -98,9 +101,11 @@ async def apply(host, bridge, character, target, operation):
     try:
         snapshot = await bridge.command(action, *arguments, timeout=2, update_status=False)
     except (OSError, RuntimeError, TimeoutError) as error:
-        raise party.RuleError(str(error)) from error
+        unavailable = isinstance(error, (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError))
+        reason = REPLY_UNAVAILABLE if action == COMMAND and unavailable else str(error)
+        raise party.RuleError(reason) from error
     expected = "mounted" if edge[0] == "mount" else "released"
     if snapshot.get("ack", {}).get("message") != expected:
-        raise party.RuleError("ladder_receipt_unavailable")
+        raise party.RuleError(REPLY_UNAVAILABLE)
     return {"native_ladder": {"state": expected}}
 

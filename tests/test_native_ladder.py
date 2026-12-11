@@ -1,8 +1,9 @@
 import asyncio
+from collections import deque
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 import uuid
 
 from tools.silverfish import native_ladder, service
@@ -20,15 +21,21 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
             fields = (SESSION, epoch, SCOPE, CROSSROADS, PAWN, str(index), f"ladder:{mode}:5,-7,9")
             return native_ladder.INPUT + ("\t".join(fields) + "\n").encode("ascii")
 
-        bridge = SimpleNamespace(
-            input_namespace=uuid.NAMESPACE_OID,
-            resident_ladder_records=lambda: [captured("mount", 1, "e" * 32), captured("mount", 2), captured("release", 3)],
-        )
-        client = SimpleNamespace(last_game={"save_scope": SCOPE}, bridge=bridge)
-        self.assertEqual(list(native_ladder.resident_inputs(client, (SESSION, VISIT, CROSSROADS, PAWN))), [
+        captures = [captured("mount", 1, "e" * 32), captured("mount", 2), captured("release", 3)]
+        client = service.Client.__new__(service.Client)
+        client.bridge = SimpleNamespace(input_namespace=uuid.NAMESPACE_OID,
+                                        resident_ladder_records=Mock(side_effect=[captures, []]))
+        client.host_session, client.zone_epoch, client.expected_zone = SESSION, VISIT, CROSSROADS
+        client.last_game = {"save_scope": "f" * 32}
+        pending = deque()
+        self.assertEqual(list(native_ladder.resident_inputs(client, None, pending)), [])
+        self.assertEqual(len(pending), 2)
+        client.last_game = {"save_scope": SCOPE}
+        self.assertEqual(list(native_ladder.resident_inputs(client, (SESSION, VISIT, CROSSROADS, PAWN), pending)), [
             (uuid.uuid5(uuid.NAMESPACE_OID, f"{SESSION}:{VISIT}:{SCOPE}:ladder:{index}").hex, f"ladder:{mode}:5,-7,9")
             for index, mode in ((2, "mount"), (3, "release"))
         ])
+        self.assertFalse(pending)
 
     async def test_authenticated_resident_mount_and_release_use_the_exact_guest(self):
         host = SimpleNamespace(

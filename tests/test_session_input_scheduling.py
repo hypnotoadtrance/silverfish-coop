@@ -2238,6 +2238,79 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(asyncio.CancelledError):
                         await worker
 
+    async def test_resident_ladder_retries_mount_before_releasing_after_reconnect(self):
+        ladder = service.native_ladder
+        session, epoch, save = (letter * 32 for letter in "abc")
+        area = OBSERVATORY
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        mount, release = (f"ladder:{edge}:100,200,300" for edge in ("mount", "release"))
+        captures = [ladder.INPUT + "\t".join((session, epoch, save, area, pawn, str(index), target)).encode("ascii")
+                    for index, target in enumerate((mount, release), 1)]
+        for travel in (False, True):
+            with self.subTest(travel=travel):
+                client = self.guest(AsyncMock())
+                client.host_session, client.zone_epoch, client.expected_zone = session, epoch, area
+                client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "state": "connected", "map": area,
+                                    "save_scope": save, "pawns": {"local": {"name": pawn}}}
+                client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+                client.prop_carry.poll_local_edges = Mock()
+                client.publish_resident_drop_motion = Mock()
+                client.bridge.stock_interaction_ready.return_value = False
+                client.bridge.input_namespace = uuid.NAMESPACE_OID
+                for method in ("stock_door_presses", "resident_power_presses", "resident_world_loot_presses",
+                               "resident_placed_pickup_presses", "resident_broker_presses", "resident_broker_offers",
+                               "resident_drop_inputs"):
+                    getattr(client.bridge, method).return_value = []
+                pending = captures.copy()
+
+                def collect():
+                    presses = pending.copy()
+                    pending.clear()
+                    return presses
+
+                client.bridge.resident_ladder_records.side_effect = collect
+                sent = asyncio.Queue()
+                attempts = 0
+
+                async def send(action, operation, target):
+                    nonlocal attempts
+                    attempts += 1
+                    sent.put_nowait((action, operation, target))
+                    if attempts == 1:
+                        client.transport.connected = False
+                        client.last_game["state"] = "disconnected"
+                        raise service.link.ActionTimeout("lost mount reply")
+                    return {"native_ladder": {"state": "mounted" if target.endswith(mount) else "released"}}
+
+                client.gameplay_action = AsyncMock(side_effect=send)
+                worker = asyncio.create_task(client.run_stock_interactions())
+                try:
+                    first = await asyncio.wait_for(sent.get(), .5)
+                    self.assertEqual((first[0], first[2]), (ladder.ACTION, f"{epoch}@{mount}"))
+                    await asyncio.sleep(.035)
+                    self.assertTrue(sent.empty())
+                    active_epoch = "d" * 32 if travel else epoch
+                    client.zone_epoch = active_epoch
+                    client.last_game["state"] = "connected"
+                    client.transport.connected = True
+                    if travel:
+                        pending.append(ladder.INPUT + "\t".join(
+                            (session, active_epoch, save, area, pawn, "3", mount)).encode("ascii"))
+                    next_action = await asyncio.wait_for(sent.get(), .5)
+                    if travel:
+                        self.assertEqual((next_action[0], next_action[2]), (ladder.ACTION, f"{active_epoch}@{mount}"))
+                        self.assertNotEqual(next_action[1], first[1])
+                        self.assertTrue(sent.empty())
+                    else:
+                        self.assertEqual(next_action, first)
+                        last = await asyncio.wait_for(sent.get(), .5)
+                        self.assertEqual((last[0], last[2]), (ladder.ACTION, f"{epoch}@{release}"))
+                        self.assertNotEqual(last[1], first[1])
+                finally:
+                    worker.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await worker
+
     async def test_independent_power_reports_bypass_a_linked_control_and_keep_device_order(self):
         switch = service.native_stock_switch
         epoch = "a" * 32
