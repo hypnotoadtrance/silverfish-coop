@@ -21,6 +21,12 @@ BALL_AMMO = NINE_MM_BALL.item_path
 
 
 class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
+    def presence_host(self, visit):
+        binding = Assignment("guest", visit.character, "d1", "c1", "stock connection", "controller", visit.pawn)
+        return SimpleNamespace(last_game={"save_scope": "c" * 32},
+                               authenticated_guest=Mock(return_value=("guest", visit.character)),
+                               role_pawn=Mock(return_value=("guest", binding)))
+
     async def test_disconnected_seat_releases_native_trade_window_without_waiting_for_pawn_retirement(self):
         binding = Assignment("guest", "character", "d1", "c1", "stock connection", "controller", "stock pawn")
         member = SimpleNamespace(guest_id="guest", binding=binding, disconnected_at=10.)
@@ -374,7 +380,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
-        host = SimpleNamespace(last_game={"save_scope": "c" * 32})
+        host = self.presence_host(visit)
         for kind in ("shop", "barter"):
             for error in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
                 with self.subTest(kind=kind, error=error):
@@ -387,8 +393,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result, {})
                     self.assertEqual(command.await_count, 2)
                     self.assertEqual(command.await_args_list[0], command.await_args_list[1])
-                    command.assert_awaited_with(native_trade_screen.PRESENCE, visit.area, visit.pawn, kind,
-                                                "6", "close", timeout=.5, update_status=False)
+                    command.assert_awaited_with(native_trade_screen.PRESENCE, visit.area, visit.pawn, "c" * 32,
+                                                "stock connection", "close", kind, "6", timeout=.5, update_status=False)
 
     async def test_trade_presence_does_not_retry_a_renewal_or_a_close_after_travel(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
@@ -399,14 +405,14 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 bridge = SimpleNamespace(local_bridge=object(), command=command)
                 with patch.object(HostSnapshots, "visit", side_effect=[visit, None]):
                     with self.assertRaises(LocalCommandNotSubmitted):
-                        await native_trade_screen.perform(SimpleNamespace(last_game={}), bridge, "guest",
+                        await native_trade_screen.perform(self.presence_host(visit), bridge, "guest",
                                                           visit.character, window.target(edge))
                 command.assert_awaited_once()
 
     async def test_trade_close_does_not_retry_against_a_replaced_host_save(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
         window = native_trade_screen.Window((visit.session, visit.epoch, visit.area, visit.pawn), "shop", 6)
-        host = SimpleNamespace(last_game={"save_scope": "c" * 32})
+        host = self.presence_host(visit)
 
         async def replace_save(*_args, **_kwargs):
             host.last_game = {"save_scope": "d" * 32}
@@ -418,6 +424,24 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(LocalCommandReplyUnavailable):
                 await native_trade_screen.perform(host, bridge, "guest", visit.character, window.target("close"))
         command.assert_awaited_once()
+
+    async def test_trade_close_does_not_retry_on_a_replacement_connection_with_the_same_pawn(self):
+        visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
+        host = self.presence_host(visit)
+        window = native_trade_screen.Window((visit.session, visit.epoch, visit.area, visit.pawn), "barter", 6)
+
+        async def replace_connection(*_args, **_kwargs):
+            host.role_pawn.return_value = ("guest", Assignment(
+                "guest", visit.character, "d1", "c2", "replacement connection", "controller", visit.pawn))
+            raise LocalCommandReplyUnavailable("old close reply unavailable")
+
+        command = AsyncMock(side_effect=replace_connection)
+        bridge = SimpleNamespace(local_bridge=object(), command=command)
+        with patch.object(HostSnapshots, "visit", return_value=visit):
+            with self.assertRaises(LocalCommandReplyUnavailable):
+                await native_trade_screen.perform(host, bridge, "guest", visit.character, window.target("close"))
+        command.assert_awaited_once_with(native_trade_screen.PRESENCE, visit.area, visit.pawn, "c" * 32,
+                                         "stock connection", "close", "barter", "6", timeout=.5, update_status=False)
 
     async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)

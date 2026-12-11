@@ -36,14 +36,22 @@ async def perform(host, bridge, guest_id, character, target):
     if visit is None or bridge.local_bridge is None:
         raise party.RuleError("finite_shop_refused_trade_scope")
     save = host.last_game.get("save_scope")
-    command = (PRESENCE, visit.area, visit.pawn, kind, raw, edge)
+    identity = host.authenticated_guest(guest_id)
+    if not save or identity is None:
+        raise party.RuleError("finite_shop_refused_trade_scope")
+    role, _ = identity
+    _, binding = host.role_pawn(role)
+    if binding is None or binding.pawn != visit.pawn:
+        raise party.RuleError("finite_shop_refused_trade_scope")
+    command = (PRESENCE, visit.area, visit.pawn, save, binding.connection, edge, kind, raw)
     try:
         await bridge.command(*command, timeout=.5, update_status=False)
     except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
         # A failed renewal can wait for the next pulse. Closing has no next
         # pulse, and repeating the same close cannot affect a newer screen.
         if (edge != "close" or host.last_game.get("save_scope") != save
-                or HostSnapshots.visit(host, guest_id, character, session, epoch) != visit):
+                or HostSnapshots.visit(host, guest_id, character, session, epoch) != visit
+                or host.role_pawn(role)[1] != binding):
             raise
         await bridge.command(*command, timeout=.5, update_status=False)
     return {}

@@ -602,7 +602,7 @@ namespace
 
     bool merchant_field_count(std::string_view action, std::size_t count)
     {
-        if (action == silverfish::stock_trade_menu::presence_action) return count == 7;
+        if (action == silverfish::stock_trade_menu::presence_action) return count == 7 || count == 9;
         if (action == merchant_list_action) return count >= 3 && count <= 5;
         if (action == merchant_quote_action) return count >= 4 && count <= 6;
         if (action == merchant_recover_action) return count >= 8 && count <= 10;
@@ -10457,21 +10457,6 @@ namespace
         static thread_local std::optional<Receipt> receipt;
         if (receipt && !receipt->belongs_to(connection)) receipt.reset();
         const auto verb = fields[1];
-        namespace access = silverfish::stock_trade_menu;
-        if (verb == access::presence_action)
-        {
-            const auto guest = connection.pawns.empty() ? connection.pawns.end() :
-                std::ranges::find(connection.pawns.begin() + 1, connection.pawns.end(), fields[3], &observation::Pawn::name);
-            const auto sequence = title_number<std::uint64_t>(fields[5]);
-            if (fields[2] != connection.map || guest == connection.pawns.end() || !guest->actor ||
-                !sequence || !*sequence || *sequence > access::max_sequence ||
-                (fields[4] != "shop" && fields[4] != "barter") || (fields[6] != "touch" && fields[6] != "close"))
-                return {false, "finite_shop_refused_trade_scope", {}};
-            const auto kind = fields[4] == "shop" ? access::Kind::shop : access::Kind::barter;
-            if (!access::presence(connection, guest->actor, kind, *sequence, fields[6] == "close"))
-                return {false, "finite_shop_refused_trade_window_expired", {}};
-            return {true, "stock trade presence updated", {}};
-        }
         if (verb == merchant_recover_action)
         {
             if (receipt && receipt->identity.front() == fields[0] &&
@@ -10504,7 +10489,7 @@ namespace
         if (fields.size() > required + 1)
         {
             const auto sequence = title_number<std::uint64_t>(fields[required + 1]);
-            if (!sequence || !*sequence || *sequence > access::max_sequence)
+            if (!sequence || !*sequence || *sequence > silverfish::stock_trade_menu::max_sequence)
                 return {false, "finite_shop_refused_trade_scope", {}};
             request.screen = *sequence;
         }
@@ -10548,7 +10533,7 @@ namespace
         namespace access = silverfish::stock_trade_menu;
         if (host && host->phase == observation::Phase::hosting && host->connection)
         {
-            if (fields[1] == access::presence_action && fields[6] == "release")
+            if (fields[1] == access::presence_action)
             {
                 result = {false, "finite_shop_refused_trade_scope", {}};
                 if (host->roster && area == fields[2] && host->scope == fields[4])
@@ -10557,8 +10542,24 @@ namespace
                     const auto seat = std::ranges::find(guests, fields[5], &observation::RosterMember::connection_name);
                     if (seat != guests.end() && seat->pawn && seat->pawn_name == fields[3])
                     {
-                        access::release_seat(*host->connection, seat->pawn);
-                        result = {true, "stock trade seat released", {}};
+                        if (fields.size() == 7 && fields[6] == "release")
+                        {
+                            access::release_seat(*host->connection, seat->pawn);
+                            result = {true, "stock trade seat released", {}};
+                        }
+                        else if (fields.size() == 9 && (fields[6] == "touch" || fields[6] == "close") &&
+                                 (fields[7] == "shop" || fields[7] == "barter"))
+                        {
+                            const auto sequence = title_number<std::uint64_t>(fields[8]);
+                            if (sequence && *sequence && *sequence <= access::max_sequence)
+                            {
+                                const auto kind = fields[7] == "shop" ? access::Kind::shop : access::Kind::barter;
+                                const bool accepted = access::presence(*host->connection, seat->pawn, kind, *sequence,
+                                    fields[6] == "close");
+                                result = {accepted, accepted ? "stock trade presence updated" :
+                                    "finite_shop_refused_trade_window_expired", {}};
+                            }
+                        }
                     }
                 }
             }
