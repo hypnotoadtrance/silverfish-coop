@@ -288,7 +288,8 @@ namespace
                 request.action != stock_guest_throw_restore))
             return "stock_guest_prop_fixture_scope_unavailable";
 
-        auto* pawn = host ? stock_guest_prop_remote(seat, request.pawn) : local;
+        const bool host_body_read = host && request.action == 96 && request.pawn == "local";
+        auto* pawn = host && !host_body_read ? stock_guest_prop_remote(seat, request.pawn) : local;
         if (!pawn) return "stock_guest_prop_fixture_guest_not_enrolled";
         auto* actor = find<U::AActor>(host_prop_path);
         auto* base = find<U::UClass>(host_prop_base);
@@ -359,6 +360,13 @@ namespace
         {
             auto& witness = guest_prop_stage;
             if (witness.world.Get() != world) witness = {};
+            if (request.action == 97 && witness.guest.Get() && witness.guest.Get() != pawn &&
+                witness.actor.Get() == actor && !*held && !holder && empty_grip)
+            {
+                // The host resolved the only admitted remote pawn above. A prior
+                // fixture pawn can still exist after its stock connection leaves.
+                witness = {};
+            }
             if (request.action == 100 && !witness.guest.Get())
                 return "stock-guest-prop-stage-restored\tno-stage";
             if (witness.guest.Get() && (witness.guest.Get() != pawn || witness.actor.Get() != actor))
