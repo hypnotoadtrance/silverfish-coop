@@ -2288,6 +2288,25 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(protocol._loop, "time", return_value=later):
             self.assertEqual(self.client.take_footsteps(), [])
 
+    async def test_deferred_motion_keeps_its_expiry_while_waiting_for_congestion(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.host._protocols[self.request["guest_id"]]
+        queued_at = protocol._loop.time()
+        with (patch.object(protocol._loop, "time", return_value=queued_at) as clock,
+              patch.object(protocol._quic, "datagrams_to_send", return_value=[])):
+            self.host.send_loot_motion((b"older loot pose",), lambda _: True)
+            clock.return_value += link._GAME_QUEUE_AGE / 2
+            protocol.forward_game_packet(b"new Unreal packet")
+            protocol.transmit()
+            self.assertEqual(len(protocol._quic._datagrams_pending), 2)
+
+            clock.return_value = queued_at + link._GAME_QUEUE_AGE + .001
+            protocol.transmit()
+            pending = protocol._quic._datagrams_pending
+            self.assertEqual(len(pending), 1)
+            self.assertTrue(pending[0].endswith(b"new Unreal packet"))
+            self.assertEqual(list(protocol._game_enqueued), [queued_at + link._GAME_QUEUE_AGE / 2])
+
     async def test_weapon_cues_reach_current_game_guest_without_entering_unreal(self):
         guest_id = self.request["guest_id"]
         self.assertTrue((await self.connect_guest())["accepted"])

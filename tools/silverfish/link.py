@@ -1404,11 +1404,13 @@ class _LinkProtocol(QuicConnectionProtocol):
             self.transmit()
         return True
 
-    def _queue_presentation(self, header: bytes, data: bytes) -> bool:
+    def _queue_presentation(self, header: bytes, data: bytes, *, queued_at: float | None = None) -> bool:
         if not self.authorized or not self.game_access or self.terminated or not 0 < len(data) <= _FRAGMENT_SIZE:
             return False
         now = self._loop.time()
         self._expire_game_queue(now)
+        queued_at = now if queued_at is None else queued_at
+        expires = queued_at + _GAME_QUEUE_AGE
         pending = self._quic._datagrams_pending
         frame = header + data
         heartbeat_pending = bool(pending and pending[0].startswith(_HEARTBEAT_HEADER))
@@ -1432,7 +1434,9 @@ class _LinkProtocol(QuicConnectionProtocol):
                 if queued.startswith(key):
                     # Preserve the channel's queue position while discarding the older pose.
                     pending[index] = frame
-                    self._game_enqueued[index] = now
+                    self._game_enqueued[index] = queued_at
+                    if self._next_game_expiry is None or expires < self._next_game_expiry:
+                        self._next_game_expiry = expires
                     if header == _PROP_POSE_HEADER:
                         self._stats.prop_pose_datagrams_replaced += 1
                     elif header == _AVATAR_POSE_HEADER:
@@ -1442,10 +1446,10 @@ class _LinkProtocol(QuicConnectionProtocol):
             if header == _WEAPON_SHOT_HEADER:
                 self._stats.weapon_cues_rejected_full_queue += 1
             return False
-        if not pending:
-            self._next_game_expiry = now + _GAME_QUEUE_AGE
+        if self._next_game_expiry is None or expires < self._next_game_expiry:
+            self._next_game_expiry = expires
         self._quic.send_datagram_frame(frame)
-        self._game_enqueued.append(now)
+        self._game_enqueued.append(queued_at)
         if header == _PROP_POSE_HEADER:
             self._stats.prop_pose_datagrams_queued += 1
         elif header == _AVATAR_POSE_HEADER:
@@ -1610,10 +1614,10 @@ class _HostProtocol(_LinkProtocol):
         pending = self._deferred_presentation
         before = len(pending)
         generation = self.host._game_route_generation
-        expires = self._loop.time() + _GAME_QUEUE_AGE
+        queued_at = self._loop.time()
         for frame in frames[:_MAX_QUEUED_FRAMES - before]:
             if 0 < len(frame) <= _FRAGMENT_SIZE:
-                pending.append((header, frame, route, generation, expires, allowed))
+                pending.append((header, frame, route, generation, queued_at, allowed))
         if len(pending) > before:
             self._transmit_soon()
             return True
@@ -1627,10 +1631,10 @@ class _HostProtocol(_LinkProtocol):
                     and self.host._native_route_permitted(guest_id)):
                 route = self.host._guest_routes.get(guest_id)
                 now = self._loop.time()
-                for header, frame, original, generation, expires, allowed in pending:
-                    if (now < expires and original is route and generation == self.host._game_route_generation
+                for header, frame, original, generation, queued_at, allowed in pending:
+                    if (now < queued_at + _GAME_QUEUE_AGE and original is route and generation == self.host._game_route_generation
                             and (allowed is None or allowed(guest_id))):
-                        self._queue_presentation(header, frame)
+                        self._queue_presentation(header, frame, queued_at=queued_at)
         super().transmit()
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
