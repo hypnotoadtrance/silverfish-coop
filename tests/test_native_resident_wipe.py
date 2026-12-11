@@ -166,8 +166,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     native_requests=Mock(empty=Mock(return_value=not unsafe)),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
                     control=SimpleNamespace(generation=SESSION), zone_epoch=EPOCH,
-                    pickup_audio=Mock(), pickup_playback=SimpleNamespace(sync=AsyncMock()),
-                    voice_audio=Mock(), voice_playback=SimpleNamespace(sync=AsyncMock()),
+                    pickup_audio=Mock(), voice_audio=Mock(), resident_audio=Mock(),
                     avatar_looks=Mock(), resident_avatar_view=SimpleNamespace(sync=AsyncMock()),
                     publish_host_status=Mock(), native_request_ready=object(),
                 )

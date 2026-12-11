@@ -2132,13 +2132,15 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         operation = "d" * 32
         target = native_stock_door.TARGET_PREFIX + actor + "|open"
         reply_lost = asyncio.Event()
-        for recover in (True, False):
-            with self.subTest(recover=recover):
+        for interruption in ("link", "pawn-read", "different-pawn", "different-visit"):
+            recover = interruption in ("link", "pawn-read")
+            with self.subTest(interruption=interruption):
                 client = self.guest(AsyncMock())
                 reply_lost.clear()
                 client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
                 client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "state": "connected",
-                                    "map": area, "save_scope": save, "pawns": {"local": {"name": pawn}}}
+                                    "map": area, "save_scope": save, "pawns": {"local": {"name": pawn}},
+                                    "server_connection": True}
                 client.guest_inventory_bootstrap.ready = Mock(return_value=True)
                 client.bridge.command = AsyncMock()
                 client.project_resident_stock_doors = AsyncMock()
@@ -2171,8 +2173,13 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                         host.last_game.update(sequence=12, native_stock_doors={actor: opened})
                         actions.settle(host)
                         self.assertTrue(future.result()["ok"])
-                        client.transport.connected = False
-                        client.last_game["state"] = "disconnected"
+                        if interruption in ("pawn-read", "different-pawn"):
+                            client.last_game["pawns"].clear()
+                            client.last_game["native_guest_binding_pending"] = (
+                                pawn if recover else pawn.removesuffix("42") + "43")
+                        else:
+                            client.transport.connected = False
+                            client.last_game["state"] = "disconnected"
                         reply_lost.set()
                         raise service.link.LinkError("lost door reply")
                     self.assertEqual(result, host.party["receipts"]["guest"][0]["result"])
@@ -2182,12 +2189,18 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(client.finish_stock_interaction(scope, operation, target, 42))
                 try:
                     await asyncio.wait_for(reply_lost.wait(), 1)
-                    self.assertFalse(task.done())
+                    if interruption == "pawn-read":
+                        await asyncio.sleep(.18)
+                        self.assertEqual(attempts, 1)
+                    if interruption != "different-pawn":
+                        self.assertFalse(task.done())
                     client.bridge.command.assert_not_awaited()
                     if recover:
                         client.transport.connected = True
                         client.last_game["state"] = "connected"
-                    else:
+                        client.last_game.pop("native_guest_binding_pending", None)
+                        client.last_game["pawns"]["local"] = {"name": pawn}
+                    elif interruption == "different-visit":
                         client.zone_epoch = "e" * 32
                     await asyncio.wait_for(task, 1)
                     self.assertEqual(attempts, 2 if recover else 1)

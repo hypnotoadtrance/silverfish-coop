@@ -147,6 +147,9 @@ _STOCK_PICKUP_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
     "native_loot_bridge_busy", "native_placed_pickup_owner_unavailable",
 }
 _STOCK_POWER_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {native_stock_switch.REPORT_BUSY}
+_STOCK_REVIVE_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
+    "actor_unavailable", "native_resident_party_visit_unavailable", "native_transaction_busy",
+}
 # Cap early refreshes during bursts without changing the ordinary snapshot fallback.
 _GAMEPLAY_CHANGE_INTERVAL = link.STATE_INTERVAL
 GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start", "native-quest-turnin", "native-quest-list",
@@ -9412,7 +9415,8 @@ class Client:
                 if not wipe_capable or not self.resident_wipe.blocks_projection(self):
                     await self.resident_party.project(self)
                 await self.resident_party.observe_casualties(self)
-                await self.resident_party.presses(self, self.bridge.resident_party_presses())
+                await self.resident_party.presses(
+                    self, self.bridge.resident_party_presses, retryable=_STOCK_REVIVE_RETRY_REASONS)
             visit = self.stock_interaction_scope()
             if placed := self.placed_pickup_frame():
                 await self.resident_placed_pickup_view.project(self, placed)
@@ -10050,6 +10054,10 @@ class Client:
     def _same_stock_input_visit(self, scope, save_scope):
         game = self.last_game
         pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if pawn is None and game.get(NATIVE_RESIDENT_GUEST_STATUS) is True and game.get("server_connection") is True:
+            # The native guest observer emits this identity only while the
+            # same private save and stock connection still hold the pawn.
+            pawn = game.get("native_guest_binding_pending")
         return (not self.stopping and not self.needs_travel and self.expected_zone == scope[2]
                 and (self.host_session, self.zone_epoch, game.get("map"), pawn, game.get("save_scope"))
                 == (*scope, save_scope) and game.get("state") in ("connected", "disconnected"))
@@ -11067,6 +11075,7 @@ class Client:
                     cleanup.push_async_callback(view.close)
             cleanup.push_async_callback(self.cancel_stock_inventory)
             cleanup.push_async_callback(self.resident_audio.close)
+            cleanup.push_async_callback(self.resident_party.close)
             cleanup.push_async_callback(self.cancel_gameplay_snapshot)
             cleanup.callback(self.update_map_package_check, None)
             cleanup.push_async_callback(stop_background_workers, workers)

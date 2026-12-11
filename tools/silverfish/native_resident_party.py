@@ -1,5 +1,7 @@
 """Scoped stock down and revive state for the resident co-op runtime."""
 
+import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 import math
 import time
@@ -307,6 +309,14 @@ class GuestRecovery:
         self.retry_at = 0.0
         self.markers = None
         self.markers_retry_at = 0.0
+        self.pending_revives = {}
+
+    async def close(self):
+        pending = tuple(self.pending_revives.values())
+        self.pending_revives.clear()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     @staticmethod
     def current(client):
@@ -399,7 +409,13 @@ class GuestRecovery:
                 # Native expiry will remove a marker if the clear was missed.
                 self.markers = None
 
-    async def presses(self, client, records):
+    async def presses(self, client, read_presses, *, retryable):
+        for key, task in tuple(self.pending_revives.items()):
+            if task.done():
+                del self.pending_revives[key]
+                await task
+        # Keep completed holds in the native queue while the pawn or the
+        # authoritative casualty frame is briefly unavailable.
         current = self.current(client)
         if current is None:
             return
@@ -410,7 +426,7 @@ class GuestRecovery:
                    if downed and owner in observers and owner != viewer}
         if not targets:
             return
-        for press in map(parse_press, records):
+        for press in map(parse_press, read_presses()):
             if not press or press[:3] != (area, save, epoch) or press[4] != pawn:
                 continue
             if (matched := targets.get(press[5])) is None:
@@ -418,8 +434,20 @@ class GuestRecovery:
             owner, injury = matched
             if press[6] != str(injury):
                 continue
+            scope = session, epoch, area, pawn
+            key = scope, save, owner, injury
+            if key in self.pending_revives:
+                continue
+            if len(self.pending_revives) == MARKER_LIMIT:
+                break
             operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{save}:revive:{press[3]}").hex
-            try:
-                await client.gameplay_action(REVIVE, operation, f"{epoch}@{owner}@{injury}")
-            except (OSError, RuntimeError, ValueError) as error:
+            self.pending_revives[key] = asyncio.create_task(
+                self.report_revive(client, scope, save, operation, f"{epoch}@{owner}@{injury}", retryable))
+
+    async def report_revive(self, client, scope, save, operation, target, retryable):
+        try:
+            await client.request_resident_stock_outcome(
+                scope, save, REVIVE, operation, target, slots=nullcontext(), retryable=retryable)
+        except (OSError, RuntimeError, ValueError) as error:
+            if client._same_stock_input_visit(scope, save):
                 client.control.event("native_resident_party_revive_refused", reason=str(error))

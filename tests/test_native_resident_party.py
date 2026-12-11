@@ -1,10 +1,12 @@
+import asyncio
+from functools import partial
 import unittest
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_resident_party as recovery
-from tools.silverfish import party
+from tools.silverfish import link, party, service
 
 
 AREA = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
@@ -260,6 +262,7 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
             last_game={"save_scope": SAVE, recovery.GUEST_ROW: True}, gameplay={}, gameplay_seen=100.0,
             invite={"character_id": NEAR}, bridge=SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock()),
             control=Mock(), gameplay_action=AsyncMock(),
+            request_resident_stock_outcome=AsyncMock(),
         )
         self.recovery = recovery.GuestRecovery()
         self.clock = Mock(return_value=100.0)
@@ -284,12 +287,16 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
             timeout=1, update_status=False,
         )
         state.update(rows=[["host", host, 12, True, 0]], observers={"host": 7})
-        await self.recovery.presses(self.client, [
+        await self.recovery.presses(self.client, lambda: [
             press(LOCAL_GUEST_PAWN, "20", area=area, visit=EPOCH, injury="12"),
             press(local, "21", area=area, visit=EPOCH, injury="12"),
-        ])
+        ], retryable=service._STOCK_REVIVE_RETRY_REASONS)
         operation = uuid.uuid5(BRIDGE, f"{SESSION}:{EPOCH}:{SAVE}:revive:21").hex
-        self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, f"{EPOCH}@host@12")
+        await asyncio.gather(*self.recovery.pending_revives.values())
+        request = self.client.request_resident_stock_outcome
+        self.assertEqual(request.await_count, 1)
+        self.assertEqual(request.await_args.args, (
+            (SESSION, EPOCH, area, local), SAVE, recovery.REVIVE, operation, f"{EPOCH}@host@12"))
 
     async def test_project_local_guest_state_once_and_ignore_stale_or_duplicate_player_frames(self):
         row = [NEAR, NEAR_PAWN, 11, True, 0]
@@ -320,18 +327,97 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_stock_press_requires_current_scope_and_a_downed_teammate(self):
         stock_press = press(LOCAL_GUEST_PAWN, "21", visit=EPOCH, injury="12")
         self.frame([[NEAR, NEAR_PAWN, 11, True, 0]])
-        await self.recovery.presses(self.client, [stock_press])
-        self.client.gameplay_action.assert_not_awaited()
+        read = Mock(return_value=[stock_press])
+        await self.recovery.presses(self.client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
+        read.assert_not_called()
 
         self.frame([["host", HOST_PAWN, 12, True, 0]])
         self.client.gameplay[recovery.FRAME]["observers"] = {"host": 7}
-        await self.recovery.presses(self.client, [press(LOCAL_GUEST_PAWN, "20", visit="f" * 32),
-                                                 press(HOST_PAWN, "21", visit=EPOCH, injury="12"),
-                                                 press(LOCAL_GUEST_PAWN, "22", visit=EPOCH, injury="11"),
-                                                 press(LOCAL_GUEST_PAWN, "23", visit=EPOCH, player="8", injury="12"),
-                                                 stock_press])
+        read.return_value = [press(LOCAL_GUEST_PAWN, "20", visit="f" * 32),
+                             press(HOST_PAWN, "21", visit=EPOCH, injury="12"),
+                             press(LOCAL_GUEST_PAWN, "22", visit=EPOCH, injury="11"),
+                             press(LOCAL_GUEST_PAWN, "23", visit=EPOCH, player="8", injury="12"),
+                             stock_press]
+        await self.recovery.presses(self.client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
         operation = uuid.uuid5(BRIDGE, f"{SESSION}:{EPOCH}:{SAVE}:revive:21").hex
-        self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, f"{EPOCH}@host@12")
+        await asyncio.gather(*self.recovery.pending_revives.values())
+        request = self.client.request_resident_stock_outcome
+        self.assertEqual(request.await_count, 1)
+        self.assertEqual(request.await_args.args, (
+            (SESSION, EPOCH, AREA, LOCAL_GUEST_PAWN), SAVE, recovery.REVIVE, operation, f"{EPOCH}@host@12"))
+
+    async def test_completed_revive_survives_lost_reply_without_blocking_guest_projection(self):
+        host = PartyHost()
+        host_recovery = recovery.HostRecovery()
+        receipt_bridge = SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(return_value=True))
+        host_recovery.capture(host, receipt_bridge, [fatal("host", HOST_PAWN, "12")])
+        await host_recovery.project(host, receipt_bridge)
+        self.assertTrue(host.party["players"]["host"]["downed"])
+
+        client = self.client
+        scope = SESSION, EPOCH, AREA, LOCAL_GUEST_PAWN
+        client.stopping = client.needs_travel = client.suspended = False
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.last_game.update(map=AREA, state="connected", mode="client", server_connection=True,
+                                native_resident_guest_status=True, pawns={"local": {"name": LOCAL_GUEST_PAWN}})
+        client.stock_interaction_scope = lambda: None if client.last_game.get("native_guest_binding_pending") else scope
+        client.request_resident_stock_outcome = partial(service.Client.request_resident_stock_outcome, client)
+        client._same_stock_input_visit = partial(service.Client._same_stock_input_visit, client)
+        self.frame([["host", HOST_PAWN, 12, True, 0]])
+        client.gameplay[recovery.FRAME]["observers"] = {"host": 7}
+        attempted = asyncio.Event()
+        release = asyncio.Event()
+        lost = asyncio.Event()
+
+        async def send(action, operation, target):
+            self.assertEqual(action, recovery.REVIVE)
+            result = host_recovery.revive(host, NEAR, operation, *target.split("@"))
+            if client.gameplay_action.await_count == 1:
+                attempted.set()
+                await release.wait()
+                client.last_game["pawns"].clear()
+                client.last_game["native_guest_binding_pending"] = LOCAL_GUEST_PAWN
+                lost.set()
+                raise link.ActionTimeout("lost after the revive settled")
+            return result
+
+        client.gameplay_action.side_effect = send
+        read = Mock(return_value=[press(LOCAL_GUEST_PAWN, "21", visit=EPOCH, injury="12")])
+        self.addAsyncCleanup(self.recovery.close)
+        await self.recovery.presses(client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
+        await asyncio.wait_for(attempted.wait(), .5)
+        self.assertEqual(len(self.recovery.pending_revives), 1)
+        # Gameplay can process another world snapshot before the revive reply.
+        self.frame([[NEAR, NEAR_PAWN, 13, False, 10]])
+        await self.recovery.project(client)
+        client.bridge.command.assert_awaited_once()
+        release.set()
+        await asyncio.wait_for(lost.wait(), .5)
+        read.reset_mock()
+        await self.recovery.presses(client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
+        read.assert_not_called()
+        self.assertFalse(next(iter(self.recovery.pending_revives.values())).done())
+        client.gameplay_action.assert_awaited_once()
+        client.last_game.pop("native_guest_binding_pending")
+        client.last_game["pawns"]["local"] = {"name": LOCAL_GUEST_PAWN}
+        await asyncio.wait_for(asyncio.gather(*self.recovery.pending_revives.values()), .9)
+        self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 2)
+        self.assertEqual(host.party["players"]["host"]["health"], 10)
+        self.assertEqual(sum(receipt["result"]["effect"] == "revive" for receipt in host.party["receipts"][NEAR]), 1)
+        client.control.event.assert_not_called()
+
+    async def test_stale_revive_does_not_drain_native_input_until_casualties_are_known(self):
+        read = Mock(return_value=[press(LOCAL_GUEST_PAWN, "21", visit=EPOCH, injury="12")])
+        self.frame([["host", HOST_PAWN, 12, True, 0]])
+        self.client.gameplay[recovery.FRAME]["observers"] = {"host": 7}
+        self.client.gameplay_seen = 95.0
+        await self.recovery.presses(self.client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
+        read.assert_not_called()
+        self.client.gameplay_seen = 100.0
+        await self.recovery.presses(self.client, read, retryable=service._STOCK_REVIVE_RETRY_REASONS)
+        await asyncio.gather(*self.recovery.pending_revives.values())
+        read.assert_called_once()
+        self.client.request_resident_stock_outcome.assert_awaited_once()
 
     async def test_guest_refreshes_only_teammate_markers_and_clears_after_revive(self):
         self.frame([[NEAR, NEAR_PAWN, 11, True, 0], ["host", HOST_PAWN, 12, True, 0]])
