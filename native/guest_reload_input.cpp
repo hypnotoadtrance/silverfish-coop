@@ -194,13 +194,17 @@ namespace
         if (!pawn || ordinary.pawn.Get() != pawn || !ordinary.save.Get() || ordinary.scope.empty()) return false;
         auto* world = static_cast<Unreal::UWorld*>(ordinary.world.Get());
         auto* driver = ordinary.driver.Get();
+        auto* controller = ordinary.controller.Get();
+        auto* connection = ordinary.connection.Get();
         return static_cast<Unreal::AActor*>(pawn)->GetWorld() == world &&
-            object_field(pawn, STR("Controller")) == ordinary.controller.Get() &&
+            controller && driver && connection && object_field(pawn, STR("Controller")) == controller &&
+            object_field(controller, STR("Pawn")) == pawn &&
             object_field(world, STR("NetDriver")) == driver &&
-            object_field(driver, STR("ServerConnection")) == ordinary.connection.Get() &&
+            object_field(driver, STR("ServerConnection")) == connection &&
             object_field(pawn, STR("Save")) == ordinary.save.Get() &&
             object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) == ordinary.save.Get() &&
-            silverfish::native_guest_join::ordinary_visit_matches(world, ordinary.session, ordinary.visit, ordinary.map, ordinary.scope);
+            silverfish::native_guest_join::ordinary_local_report_matches(
+                world, ordinary.session, ordinary.visit, ordinary.map, ordinary.scope);
     }
 
     void publish_intent(Unreal::UObject* pawn)

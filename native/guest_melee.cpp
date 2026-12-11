@@ -872,15 +872,17 @@ namespace
 
         bool current() const
         {
-            auto* active_pawn = pawn.Get();
+            auto* active_pawn = U::Cast<U::AActor>(pawn.Get());
             auto* active_world = U::Cast<U::UWorld>(world.Get());
             auto* active_controller = controller.Get();
             auto* active_save = save.Get();
             return active_pawn && active_world && active_controller && active_save &&
+                active_pawn->GetWorld() == active_world &&
                 object(active_pawn, STR("Save")) == active_save &&
+                object(object(active_world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) == active_save &&
                 object(active_pawn, STR("Controller")) == active_controller &&
                 object(active_controller, STR("Pawn")) == active_pawn &&
-                guest_join::ordinary_visit_matches(active_world, session, visit, map, owner);
+                guest_join::ordinary_local_report_matches(active_world, session, visit, map, owner);
         }
     };
 

@@ -1644,7 +1644,7 @@ namespace
         const auto& current = resident_shots;
         auto* world = static_cast<U::UWorld*>(current.seat.world.Get());
         auto* save = current.save.Get();
-        return world && live(save) && silverfish::native_guest_join::ordinary_visit_matches(
+        return world && live(save) && silverfish::native_guest_join::ordinary_local_report_matches(
                 world, current.session, current.visit, current.map, current.scope) && current_player(current.seat) &&
             object_field(current.seat.pawn.Get(), STR("Save")) == save &&
             object_field(current.seat.instance.Get(), STR("SaveSlot_Ref")) == save;
@@ -3014,6 +3014,7 @@ namespace silverfish::native_guest_primary_input
         auto& current = resident_shots;
         if (!U::IsInGameThreadRaw() || !sequence || !reference || reference > 65535 ||
             current.seat.world.Get() != world || current.session != session || current.visit != visit ||
+            !native_guest_join::ordinary_visit_matches(world, session, visit, current.map, current.scope) ||
             !current_resident_shooter()) return false;
         const auto found = std::ranges::find(current.props, sequence, &ProjectileProp::report);
         if (found == current.props.end()) return true;

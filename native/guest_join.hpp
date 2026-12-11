@@ -71,6 +71,10 @@ namespace silverfish::native_guest_join
     std::optional<OrdinaryVisit> ordinary_visit(const session_observation::Snapshot& snapshot);
     bool ordinary_visit_matches(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit,
         std::string_view map, std::string_view scope);
+    // Record stock outcomes during a brief census gap only after checking the live local pawn and private save.
+    // Command handlers and report publication still require ordinary_visit_matches or ordinary_visit.
+    bool ordinary_local_report_matches(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit,
+        std::string_view map, std::string_view scope);
 
     inline std::optional<OrdinaryVisit> ordinary_health_visit(const session_observation::Snapshot& snapshot)
     {

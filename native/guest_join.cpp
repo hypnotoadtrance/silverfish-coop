@@ -442,12 +442,17 @@ bool join::observation_due()
 
 bool join::awaiting_rejoin() { return guest && guest->stage == Stage::held_title && !guest->closing; }
 
-bool join::clock_visit_matches(U::UWorld* world, std::string_view visit, std::string_view map)
+static bool connected_visit_matches(U::UWorld* world, std::string_view visit, std::string_view map)
 {
-    return U::IsInGameThreadRaw() && world && ordinary_active() && guest->stage == Stage::connected &&
-        !guest->closing && !guest->ordinary_return_requested && !guest->missing_binding_since && guest->world.Get() == world &&
+    return U::IsInGameThreadRaw() && world && join::ordinary_active() && guest->stage == Stage::connected &&
+        !guest->closing && !guest->ordinary_return_requested && guest->world.Get() == world &&
         !guest->session.empty() && guest->visit == visit && guest->map == map && guest->save.Get() &&
         save::selected_id() == guest->id && !connection_retired(world);
+}
+
+bool join::clock_visit_matches(U::UWorld* world, std::string_view visit, std::string_view map)
+{
+    return connected_visit_matches(world, visit, map) && !guest->missing_binding_since;
 }
 
 std::optional<join::ClockSeat> join::clock_seat(U::UWorld* world, std::string_view visit, std::string_view map)
@@ -471,6 +476,13 @@ bool join::ordinary_visit_matches(U::UWorld* world, std::string_view session, st
     std::string_view map, std::string_view scope)
 {
     return clock_visit_matches(world, visit, map) && guest->session == session && guest->id == scope;
+}
+
+bool join::ordinary_local_report_matches(U::UWorld* world, std::string_view session, std::string_view visit,
+    std::string_view map, std::string_view scope)
+{
+    return connected_visit_matches(world, visit, map) && guest->session == session && guest->id == scope &&
+        (!guest->missing_binding_since || wait_for_guest_binding(world, Clock::now()));
 }
 
 save::TitleResult join::authorize_recovery_arrival(U::UWorld* world, const RecoveryVisit& visit,
