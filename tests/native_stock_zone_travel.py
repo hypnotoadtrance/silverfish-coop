@@ -3017,8 +3017,16 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     expected_xp = {seat: old + (seat in recipients) for seat, old in xp.items()}
     original = engine.bridge.command
     applied, recovered, requests = [], [], []
+    missed_reads = 0
 
     async def lose_reply(action, *args, **options):
+        nonlocal missed_reads
+        if action == native_sealed_package.RECOVER and args[5] == guid:
+            assert requests == [(args, options["command_id"])]
+            if missed_reads < 2:
+                missed_reads += 1
+                raise LocalCommandReplyUnavailable("private withheld immediate package receipt")
+            assert host.resident_sealed_packages.pending
         outcome = await original(action, *args, **options)
         if action == native_sealed_package.ACTION and args[5] == guid:
             assert not applied and outcome["status"] == "used", outcome
@@ -3026,7 +3034,6 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
             applied.append(outcome)
             raise LocalCommandReplyUnavailable("private lost reply after the farmhouse package opened")
         if action == native_sealed_package.RECOVER and args[5] == guid:
-            assert requests == [(args, options["command_id"])]
             recovered.append(outcome)
         return outcome
 
@@ -3034,7 +3041,11 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
         runtime.write_json(shared / f"b-stock-package-{seed_action}.json", {**identity, "guid": guid})
         guest = await message(shared / f"a-stock-package-{seed_action}.json",
                               lambda row: quick_slot_match(identity, row), timeout=28)
-    assert len(applied) == 1 and recovered == applied, (applied, recovered)
+    assert missed_reads == 2 and len(applied) == len(recovered) == 1, (missed_reads, applied, recovered)
+    recovered_wallet = recovered[0].get("current_wallet", applied[0]["wallet"])
+    assert {key: value for key, value in recovered[0].items() if key != "current_wallet"} == applied[0], (
+        applied, recovered)
+    assert host.party["economy"]["wallet"] == recovered_wallet
     _, _, _, _, operation, _, count, confirmed = requests[0][0]
     assert guest["guid"] == guid and guest["outcome"]["operation_id"] == operation
     quest = host.party["native_quests"][native_sealed_package.QUEST]
