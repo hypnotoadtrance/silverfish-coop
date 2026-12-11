@@ -821,7 +821,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
             None,
         ])
         rules = wipe.Rules(1, False, False)
-        bed = f"/CustomMap/Worlds/{'Interior' * 8}/Interior.Interior:PersistentLevel.{'RestBed' * 9}"
+        bed = f"/CustomMap/Worlds/{'Interior' * 8}/East-Wing.East-Wing:PersistentLevel.{'RestBed' * 9}"
         route = wipe.TravelRoute.parse([destination, bed, "0", "1", "0", "0", "1"], rules)
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[route, route, {HOST_ITEM: "selectable"}]))
         worker = wipe.HostWipe()

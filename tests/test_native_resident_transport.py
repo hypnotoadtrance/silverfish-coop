@@ -93,13 +93,19 @@ class ResidentTransportTests(unittest.TestCase):
 
     def test_blue_return_distinguishes_identically_named_beds_in_streamed_levels(self):
         destination = "/CoopPack/Maps/Shelter"
-        bed = "/CoopPack/Maps/North.North:PersistentLevel.CampBed_2"
-        route = transport.Travel("blue", GUID, CROSSROADS, destination, "Bed", bed)
-        actor = f"BP_CustomSavePoint_C {bed}"
+        bed = "/CoopPack/Maps/North-Wing.North-Wing:PersistentLevel.CampBed_2"
+        request = ("a" * 32, transport.REST_ROUTE, SCOPE, CROSSROADS, PAWN)
+        receipt = "\t".join((transport.REST_ROUTE + "-reply", "1", request[0], *request[2:],
+                             "ready", destination, bed)) + "\n"
+        self.assertEqual(transport.parse_rest_reply(receipt, request)["bed"], bed)
+        state = native_blue.begin(party.new_party(), GUID, CROSSROADS, destination, bed)
+        route = transport.committed_route(state, CROSSROADS, destination, "Bed",
+                                          blue_plan=native_blue.ledger(state)["pending"])
+        actor = f"BP_Custom-SavePoint_C {bed}"
         proof = {"destination": destination, "placement": "arrow", "location": [0, 0, 150], "actor": actor}
         game = {"state": "hosting", "map": destination, "native_authored_arrival": proof}
         route.verify_arrival(game)
-        duplicate = actor.replace("North.North", "South.South")
+        duplicate = actor.replace("North-Wing.North-Wing", "South-Wing.South-Wing")
         with self.assertRaises(RuntimeError):
             route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": duplicate}})
         start = f"PlayerStart {destination}.Shelter:PersistentLevel.PlayerStart_1"

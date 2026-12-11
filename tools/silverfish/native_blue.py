@@ -3,7 +3,7 @@
 import re
 
 from . import native_map_preflight, party
-from .content_paths import actor_package
+from .content_paths import actor_package, placed_prop_name
 from .native_gold import valid_guid
 from .travel import BOROUGH, CITY, DEAD_BRIDGE, LAKE, OBSERVATORY, PLAYTEST_MAPS, RUIN_FIELDS, SCAV_BAR
 
@@ -34,7 +34,7 @@ def _placed_actor_path(path):
     if package := actor_package(path):
         owner, _, name = path.partition(":PersistentLevel.")
         export = owner.split(".", 1)[1]
-        if not _OBJECT_NAME.fullmatch(export) or not _OBJECT_NAME.fullmatch(name):
+        if not placed_prop_name(export) or not _OBJECT_NAME.fullmatch(name):
             return None
         return package, export, name
     return None
@@ -69,7 +69,7 @@ def bed_actor(destination, actor):
         return None
     actor_class, separator, path = actor.partition(" ")
     placed = _placed_actor_path(path)
-    if not separator or not _OBJECT_NAME.fullmatch(actor_class) or not placed:
+    if not separator or not placed_prop_name(actor_class) or not placed:
         return None
     package, export, name = placed
     level = destination.rsplit("/", 1)[1]
@@ -96,7 +96,7 @@ def alternate_actor(destination, bed, actor):
 def fallback_start_actor(bed, actor, *, destination=None):
     actor_class, _, path = actor.partition(" ")
     placed = _placed_actor_path(path)
-    if not _OBJECT_NAME.fullmatch(actor_class) or not placed:
+    if not placed_prop_name(actor_class) or not placed:
         return False
     package, export, name = placed
     start = rest_start_name(bed)

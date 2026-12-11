@@ -79,6 +79,22 @@ class NativeRestTests(IsolatedAsyncioTestCase):
                          [(area, "host-pawn", actor), (area, "host-pawn", actor)])
         self.assertEqual(self.host.party["checkpoint"], {"map": area, "location": proof["location"]})
 
+    async def test_mounted_stock_rest_preserves_a_hyphenated_streaming_level(self):
+        area = "/CustomCamp/Maps/Shelter-West"
+        bed = "/CustomCamp/Maps/Bunk-House.Bunk-House:PersistentLevel.CampBed_2"
+        actor = f"Custom-SavePoint_C {bed}"
+        self.host.last_game["map"] = area
+        self.host.allowed_maps.add(area)
+        proof = {**self.proof, "map": area, "actor": actor, "bed": bed, "level": "Shelter-West"}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=proof))
+
+        result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, actor=actor)
+
+        self.assertEqual(result["native_rest"], proof)
+        self.assertEqual([call.args[1:4] for call in bridge.command.await_args_list],
+                         [(area, "host-pawn", actor), (area, "host-pawn", actor)])
+        self.host.checkpoint_native.assert_awaited_once()
+
     async def test_stock_rest_waits_for_guest_reports_before_reading_or_saving(self):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[self.proof, self.proof]))
         relay = object()
@@ -146,9 +162,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.service_guest_native_batch = AsyncMock(side_effect=apply_guest_work)
         host.service_requests = AsyncMock()
         host.pickup_audio = Mock()
-        host.pickup_playback = SimpleNamespace(sync=AsyncMock())
         host.voice_audio = Mock()
-        host.voice_playback = SimpleNamespace(sync=AsyncMock())
+        host.resident_audio = Mock()
         host.avatar_looks = Mock()
         host.resident_avatar_view = SimpleNamespace(sync=AsyncMock())
         host.native_recipients = dict

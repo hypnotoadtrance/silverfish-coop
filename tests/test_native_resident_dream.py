@@ -33,6 +33,22 @@ class ResidentDreamReceipts(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
                 dream.parse_reply(wrong, sent)
 
+    def test_mounted_return_retains_the_exact_hyphenated_rest_marker(self):
+        sent = request("route", "fruiting-stardust")
+        area = "/CoopPack/Maps/Shelter-West"
+        bed = "/CoopPack/Maps/Upper-Floor.Upper-Floor:PersistentLevel.CampBed_2"
+        route = dream.parse_reply(reply(sent, "ready", SLATE, "Tarot_Night", area, bed), sent)
+        self.assertEqual((route["return_map"], route["return_bed"]), (area, bed))
+        proof = {"destination": area, "placement": "arrow", "location": [1, 2, 3],
+                 "actor": f"Custom-SavePoint_C {bed}"}
+        trip = {**route, "phase": "returning", "guid": GUID}
+        game = {"state": "hosting", "map": area, "native_authored_arrival": proof}
+        dream.verify_arrival(game, trip)
+        with self.assertRaises(RuntimeError):
+            dream.verify_arrival({**game, "native_authored_arrival": {
+                **proof, "actor": proof["actor"].replace("Upper-Floor.Upper-Floor", "Lower-Floor.Lower-Floor"),
+            }}, trip)
+
     def test_effects_receipt_binds_operation_and_verified_reputation(self):
         sent = request("effects", "stardust", TOKEN, EXCHANGE, "-", "use")
         proof = dream.parse_reply(reply(sent, "applied", TOKEN, EXCHANGE, "-", "-80", "-70", "1800"), sent)
