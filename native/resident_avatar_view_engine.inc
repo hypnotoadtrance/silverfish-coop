@@ -218,6 +218,10 @@
         if (reflect::object_field(component, slot) == target) return true;
         if (skeletal)
         {
+            // A linked layer can be initialized between periodic rig checks.
+            // Qualify the outgoing instance before a new mesh replaces it.
+            if (target && !view::keep_animation_updates_on_game_thread(
+                component, U::Cast<U::AActor>(owner(component)))) return false;
             Call call{component, STR("/Script/Engine.SkeletalMeshComponent:SetSkeletalMeshAsset"), 1};
             if (!call.object(STR("NewMesh"), target) || !call.run()) return false;
         }
