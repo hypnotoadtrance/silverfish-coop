@@ -65,7 +65,7 @@ from . import native_pickup_audio
 from . import native_damage_feedback, native_storm_ambience, native_weather_view
 from . import native_voice
 from . import native_footsteps
-from . import party_hud, resident_avatar, resident_avatar_motion
+from . import party_hud, resident_audio, resident_avatar, resident_avatar_motion
 from . import native_anomaly_effects, native_exit_walls
 from . import native_destructibles
 from . import native_drum_fire
@@ -457,6 +457,7 @@ class Host:
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
         self.pickup_audio, self.pickup_playback = native_pickup_audio.PickupAudio(), native_pickup_audio.Playback()
         self.voice_audio, self.voice_playback = native_voice.VoiceQueue(), native_voice.Playback()
+        self.resident_audio = resident_audio.Playback(self.pickup_playback, self.voice_playback)
         self.avatar_looks = resident_avatar.HostLooks()
         self.resident_avatar_view = resident_avatar.View()
         self.guest_avatar_aims = {}
@@ -5816,6 +5817,7 @@ class Host:
                 if footstep_io is not None:
                     transport.set_footstep_handler(None)
                 self.stock_doors.close()
+                await self.resident_audio.close()
                 await stop_background_workers(workers)
                 if pause_exit is not None:
                     pause_exit.close()
@@ -6290,13 +6292,10 @@ class Host:
                                      not self.transitioning and not self.party["wipe"], board_action)
                     await self.stock_quest_journal.refresh(self, bridge)
             if not self.stopping and not self.transitioning:
-                await self.pickup_playback.sync(bridge, self.control, self.last_game,
-                    self.pickup_audio.frame(self.last_game, self.zone_epoch), self.zone_epoch, self.control.generation)
                 self.voice_audio.observed(self.last_game, self.zone_epoch, resident=True)
                 listener = self.last_game.get("pawns", {}).get("local", {}).get("name")
-                frame = self.voice_audio.frame(self.last_game, self.zone_epoch, listener, host=True)
-                await self.voice_playback.sync(bridge, self.control, self.last_game, frame, self.zone_epoch,
-                                               resident_session=self.control.generation)
+                self.resident_audio.poll(self, bridge, self.pickup_audio.frame(self.last_game, self.zone_epoch),
+                    self.voice_audio.frame(self.last_game, self.zone_epoch, listener, host=True))
                 await self.resident_avatar_view.sync(bridge, self.last_game, self.control.generation,
                     self.zone_epoch, self.avatar_looks.rows(self, host_look=False), party_hud.members(self, "host"))
             self.publish_host_status(transport, bridge)
@@ -7490,6 +7489,7 @@ class Client:
         self.quest_placement_view = native_loose_pickup.QuestPlacementView()
         self.pickup_playback = native_pickup_audio.Playback()
         self.voice_playback = native_voice.Playback()
+        self.resident_audio = resident_audio.Playback(self.pickup_playback, self.voice_playback)
         self.resident_avatar_view = resident_avatar.View()
         self.hurt_playback = native_damage_feedback.Playback()
         self.weather_sirens = native_weather_view.SirenPlayback()
@@ -9472,10 +9472,8 @@ class Client:
                     except (OSError, RuntimeError, ValueError) as error:
                         self.guest_clock.next_refresh = time.monotonic() + 2
                         self.control.event("native_guest_clock_projection_deferred", reason=str(error))
-                await self.pickup_playback.sync(self.bridge, self.control, self.last_game,
-                    self.gameplay.get(native_pickup_audio.KEY), visit[1], visit[0])
-                await self.voice_playback.sync(self.bridge, self.control, self.last_game,
-                    self.gameplay.get(native_voice.KEY), visit[1], resident_session=visit[0])
+                self.resident_audio.poll(self, self.bridge,
+                    self.gameplay.get(native_pickup_audio.KEY), self.gameplay.get(native_voice.KEY))
                 if self.stock_interaction_scope() == visit:
                     await self.resident_avatar_view.sync(self.bridge, self.last_game, visit[0], visit[1],
                         resident_avatar.guest_rows(self.gameplay.get(resident_avatar.FRAME), visit[2], visit[1]),
@@ -11061,6 +11059,7 @@ class Client:
                 if view is not None:
                     cleanup.push_async_callback(view.close)
             cleanup.push_async_callback(self.cancel_stock_inventory)
+            cleanup.push_async_callback(self.resident_audio.close)
             cleanup.push_async_callback(self.cancel_gameplay_snapshot)
             cleanup.callback(self.update_map_package_check, None)
             cleanup.push_async_callback(stop_background_workers, workers)

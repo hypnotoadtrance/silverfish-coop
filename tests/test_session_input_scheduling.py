@@ -3836,6 +3836,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.native_request_ready = asyncio.Event()
         host.mindcore_carry = None
         host.stock_doors = Mock()
+        host.resident_audio = SimpleNamespace(close=AsyncMock())
         transport = object()
         entered = []
 
@@ -3861,6 +3862,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         bridge = SimpleNamespace(local_bridge=SimpleNamespace(resident_crate_input_wake=watch))
         await host.run(bridge, transport)
         host.run_resident_host.assert_awaited_once()
+        host.resident_audio.close.assert_awaited_once()
         self.assertFalse(entered)
         self.assertIsNone(host.prop_carry_bridge)
 
@@ -3871,6 +3873,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.native_loot_input = False
         host.mindcore_carry = None
         host.stock_doors = Mock()
+        host.resident_audio = SimpleNamespace(close=AsyncMock())
         bridge = SimpleNamespace(local_bridge=None)
         transport = Mock(spec=service.link.HostLink)
         pause = Mock()
@@ -3902,6 +3905,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(host.run(bridge, transport, pause_exit=pause), 1)
 
         self.assertTrue(cues_finished.is_set())
+        host.resident_audio.close.assert_awaited_once()
         self.assertEqual(host.session_stop_reason, "host_session_ended")
         transport.set_drop_pose_handler.assert_called_with(None)
         pause.close.assert_called_once_with()
