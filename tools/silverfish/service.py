@@ -8442,7 +8442,8 @@ class Client:
         input_source = "memory_input" if captured is not None else "stock_status" if fresh else "tube_continuation"
         timing = {"capture_to_send_ms": max(0, round(time.time() * 1000) - captured)} if captured is not None else {}
         try:
-            result = await self.gameplay_action(native_guest_weapon.RELOAD, operation, target)
+            result = await native_guest_weapon.request_stock_reload(
+                self, scope, game.get("save_scope") if ordinary else None, operation, target)
             self.control.event("native_guest_reload_input", operation_id=operation, sequence=sequence,
                                input_source=input_source, **timing, **result)
         except (ValueError, OSError, RuntimeError) as error:

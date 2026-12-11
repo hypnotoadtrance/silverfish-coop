@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import (
-    generate_guest_weapon_registry, guest_weapon_profiles, native_guest_consumable, native_guest_weapon, party, runtime, service,
+    generate_guest_weapon_registry, guest_weapon_profiles, link, native_guest_consumable, native_guest_weapon, party, runtime, service,
 )
 from tools.silverfish.local_bridge import LocalBridge
 
@@ -357,6 +357,67 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(client.tube_reload)
         self.assertEqual(client.gameplay_action.await_count, 2)
 
+    async def test_stock_reload_retries_same_operation_after_disconnect_and_checks_scope(self):
+        area, pawn, guid, save = "zone", "pawn", "A" * 32, "b" * 32
+        for change in (None, "save", "weapon"):
+            with self.subTest(change=change):
+                selected = {"map": area, "pawn": pawn, "guid": guid}
+                game = {"state": "connected", "map": area, "save_scope": save,
+                        "pawns": {"local": {"name": pawn}}, service.NATIVE_RESIDENT_GUEST_STATUS: True,
+                        "native_guest_equipment_selection": selected,
+                        "native_guest_reload_intent": {**selected, "sequence": 5, "barrel": "primary"}}
+                client = service.Client(Mock(), Mock(connected=True, address=("127.0.0.1", 7777)), {},
+                                        Mock(input_namespace=uuid.uuid4()))
+                client.host_session, client.zone_epoch = "session", "epoch"
+                client.last_game = game
+                client.expected_zone = area
+                client.gameplay = {"native_equipped_weapon": {"kind": "rusty-pistol", "guid": guid}}
+                visit = ("session", "epoch", area, pawn)
+                client.stock_interaction_scope = lambda: visit if client.transport.connected else None
+                host = self.host()
+                host.zone_epoch, host.resident_native_host = "epoch", True
+                host.native_recipients = lambda: {"character": {"connected": True, "pawn": pawn}}
+                ammo, reserve = guest_weapon_profiles.NINE_MM_BALL.item_path, "E" * 32
+                proof = {"map": area, "pawn": pawn, "action": "reload", "guid": guid, "ok": True,
+                         "status": "equipped", "actor_ammo": 8, "stored_ammo": 8, "before": 6, "after": 8,
+                         "reserve_before": 9, "reserve_after": 7, "transfer": f"same@{ammo}@{reserve},9,7"}
+                host_bridge = Mock(command=AsyncMock(return_value={
+                    "state": "hosting", "map": area, "native_guest_weapon": proof,
+                }), local_bridge=None)
+                requested = asyncio.Event()
+                submitted = []
+
+                async def request(action, operation, target):
+                    submitted.append((action, operation, target))
+                    result = await native_guest_weapon.perform(
+                        host, host_bridge, "character", operation, action, target + "@same-ammo")
+                    if len(submitted) == 1:
+                        client.transport.connected = False
+                        requested.set()
+                        raise link.LinkError("link was interrupted after the magazine was refilled")
+                    return result
+
+                client.gameplay_action = request
+                with patch.object(native_guest_weapon.native_inventory, "retain_guest_save",
+                                  new=AsyncMock(return_value=True)):
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(client.service_reload_input(True))
+                        await asyncio.wait_for(requested.wait(), 1)
+                        if change == "save":
+                            game["save_scope"] = "c" * 32
+                        elif change == "weapon":
+                            selected["guid"] = "D" * 32
+                        client.transport.connected = True
+                if change is None:
+                    self.assertEqual(submitted, [submitted[0], submitted[0]])
+                    self.assertEqual(client.control.event.call_args.args, ("native_guest_reload_input",))
+                else:
+                    self.assertEqual(len(submitted), 1)
+                self.assertEqual(client.last_reload_intent, 5)
+                host_bridge.command.assert_awaited_once()
+                self.assertFalse(host.stopping)
+                host.checkpoint_native.assert_not_awaited()
+
     def host(self):
         player_party = party.new_party()
         party.add_player(player_party, "character")
@@ -372,7 +433,8 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_quick_slot_selection_retries_the_same_report_after_a_temporary_refusal(self):
         guid = "A" * 32
         weapon = {"status": "equipped", "guid": guid}
-        for refusal in ("game_snapshot_unavailable", "native_actions_busy"):
+        for refusal in (ValueError("game_snapshot_unavailable"), ValueError("native_actions_busy"),
+                        link.LinkError("link is not admitted"), ValueError("native_guest_selection_refused_owner")):
             with self.subTest(refusal=refusal):
                 report = {"map": "zone", "pawn": "pawn", "sequence": 1, "guid": guid}
                 client = SimpleNamespace(
@@ -380,7 +442,7 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
                                "native_guest_equipment_selection": report},
                     host_session="session", zone_epoch="visit", expected_zone="zone", stopping=False,
                     bridge=SimpleNamespace(input_namespace=uuid.uuid4()), control=Mock(),
-                    gameplay_action=AsyncMock(side_effect=[ValueError(refusal), {"native_guest_weapon": weapon}]),
+                    gameplay_action=AsyncMock(side_effect=[refusal, {"native_guest_weapon": weapon}]),
                     last_equipment_selection=None, equipment_selection_retry=(None, 0.0),
                 )
                 with patch.object(native_guest_weapon.time, "monotonic", return_value=10) as clock:

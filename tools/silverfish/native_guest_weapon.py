@@ -1,5 +1,6 @@
 """Scope exact stock weapon operations to a connected guest's native save."""
 
+import asyncio
 import re
 import time
 import uuid
@@ -21,6 +22,12 @@ _PREFLIGHT_REFUSALS = frozenset({
     "guest_weapon_refused_detached_save",
     "native_guest_weapon_operation_conflict",
 })
+_RETRYABLE_WEAPON_REPORTS = frozenset({
+    "game_connection_unavailable", "game_snapshot_unavailable", "guest_not_active", "native_actions_busy",
+    "guest_weapon_refused_detached_save", "native_guest_save_scope_changed", "native_guest_weapon_reply_unavailable",
+})
+_RELOAD_RETRY_DELAY = .15
+_RELOAD_RECONNECT_WINDOW = 4.
 REPLY_HEADER = "native-guest-weapon-reply\t1\n"
 REPLY_BYTES = "native_guest_weapon_reply_bytes"
 EQUIPPED = "native_guest_equipped_weapons"
@@ -275,9 +282,8 @@ async def service_equipment_selection(client, active: bool, *, pending_actions=N
         reason = str(error)
         # Queue backpressure and a changed host snapshot can refuse the
         # report before the game sees it. Retry only while this selection is current.
-        if reason in {"native_guest_selection_unavailable", "game_connection_unavailable",
-                      "guest_weapon_refused_detached_save", "native_guest_weapon_reply_unavailable",
-                      "game_snapshot_unavailable", "native_actions_busy"}:
+        if (isinstance(error, OSError) or reason in _RETRYABLE_WEAPON_REPORTS
+                or reason in {"native_guest_selection_unavailable", "native_guest_selection_refused_owner"}):
             client.equipment_selection_retry = selection, time.monotonic() + .8
             return
         client.control.event("native_guest_equipment_selection_rejected", sequence=sequence, reason=reason)
@@ -285,6 +291,37 @@ async def service_equipment_selection(client, active: bool, *, pending_actions=N
         client.control.event("native_guest_equipment_selected", sequence=sequence, **result)
     client.last_equipment_selection = selection
     client.equipment_selection_retry = None, 0.0
+
+
+async def request_stock_reload(client, scope, save, operation, target):
+    try:
+        return await client.gameplay_action(RELOAD, operation, target)
+    except (OSError, RuntimeError, ValueError) as error:
+        if not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save):
+            raise
+        if not isinstance(error, OSError) and str(error) not in _RETRYABLE_WEAPON_REPORTS | {
+            "native_guest_weapon_unavailable", "native_guest_reload_memory_scope_unavailable",
+        }:
+            raise
+
+        session, epoch, area, pawn, guid = scope
+        retry_after = time.monotonic() + _RELOAD_RETRY_DELAY
+        deadline = retry_after + _RELOAD_RECONNECT_WINDOW
+        # This runs in the combat worker. Reconnect and new input collection
+        # continue while the same stock reload waits for its one retry.
+        while time.monotonic() < deadline:
+            game = client.last_game
+            selection = game.get("native_guest_equipment_selection", {})
+            if (client.stopping or client.server_transitioning or client.needs_travel
+                    or (client.host_session, client.zone_epoch, game.get("map"), game.get("save_scope")) !=
+                       (session, epoch, area, save)
+                    or (selection.get("map"), selection.get("pawn"), selection.get("guid")) != (area, pawn, guid)):
+                raise
+            if time.monotonic() >= retry_after and client.stock_interaction_scope() == scope[:4]:
+                # The host caches the settled transfer under this operation.
+                return await client.gameplay_action(RELOAD, operation, target)
+            await asyncio.sleep(.05)
+        raise
 
 
 async def store_fire_mode(host, bridge, character: str, target: str | None) -> dict:
