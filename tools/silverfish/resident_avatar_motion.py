@@ -9,14 +9,23 @@ from .party import REQUEST_ID
 
 
 _VERSION = 1
+_COMPACT_VERSION = 2
 _HEADER = struct.Struct("!B16sI")
 _SAMPLE = struct.Struct("!Bhhh")
 _ROW = struct.Struct("!IBhhh")
+_COMPACT_SAMPLE = struct.Struct("!BI")
+_COMPACT_ROW = struct.Struct("!HBI")
 _NO_AIM = -32768
 _MAX_ROWS = 16
 SAMPLE_MAX_AGE = .40
 _REFRESH = .20
 _ANGLE_STEP = 25
+_ANGLE_BIAS = 18000 // _ANGLE_STEP
+_LEAN_BIAS = 4000 // _ANGLE_STEP
+_ANGLE_MASK = (1 << 11) - 1
+_LEAN_MASK = (1 << 9) - 1
+_YAW_OFFSET = 9
+_PITCH_OFFSET = _YAW_OFFSET + 11
 _MOVEMENT_MASK = 127
 _SPRINTING, _AIRBORNE, _GROUNDED = 2, 16, 32
 
@@ -81,21 +90,86 @@ def _header(packet):
     if len(packet) < _HEADER.size:
         return None
     version, epoch, serial = _HEADER.unpack_from(packet)
-    return (epoch, serial) if version == _VERSION and serial else None
+    return (epoch, serial) if version in (_VERSION, _COMPACT_VERSION) and serial else None
+
+
+def _pack_angles(pitch, yaw, lean):
+    if lean % _ANGLE_STEP or pitch != _NO_AIM and (pitch % _ANGLE_STEP or yaw % _ANGLE_STEP):
+        return None
+    # The top bit is reserved. Pitch and yaw use 11 bits each, and lean uses 9.
+    if pitch == _NO_AIM:
+        pitch = yaw = _ANGLE_MASK
+    else:
+        pitch = pitch // _ANGLE_STEP + _ANGLE_BIAS
+        yaw = yaw // _ANGLE_STEP + _ANGLE_BIAS
+    return (pitch << _PITCH_OFFSET) | (yaw << _YAW_OFFSET) | (lean // _ANGLE_STEP + _LEAN_BIAS)
+
+
+def _unpack_sample(flags, packed):
+    pitch = packed >> _PITCH_OFFSET
+    yaw = (packed >> _YAW_OFFSET) & _ANGLE_MASK
+    lean = packed & _LEAN_MASK
+    if lean > 2 * _LEAN_BIAS:
+        return None
+    if pitch == yaw == _ANGLE_MASK:
+        pitch = yaw = _NO_AIM
+    elif max(pitch, yaw) <= 2 * _ANGLE_BIAS:
+        pitch = (pitch - _ANGLE_BIAS) * _ANGLE_STEP
+        yaw = (yaw - _ANGLE_BIAS) * _ANGLE_STEP
+    else:
+        return None
+    return flags, pitch, yaw, (lean - _LEAN_BIAS) * _ANGLE_STEP
+
+
+def _encode_upload(epoch, serial, sample):
+    flags, pitch, yaw, lean = sample
+    packed = _pack_angles(pitch, yaw, lean)
+    if packed is None:
+        return _HEADER.pack(_VERSION, epoch, serial) + _SAMPLE.pack(*sample)
+    return _HEADER.pack(_COMPACT_VERSION, epoch, serial) + _COMPACT_SAMPLE.pack(flags, packed)
+
+
+def _upload(packet):
+    header = _header(packet)
+    if header is None:
+        return None
+    compact = packet[0] == _COMPACT_VERSION
+    row_format = _COMPACT_SAMPLE if compact else _SAMPLE
+    if len(packet) != _HEADER.size + row_format.size:
+        return None
+    row = row_format.unpack_from(packet, _HEADER.size)
+    sample = _unpack_sample(*row) if compact else row
+    return (header, sample) if sample is not None and _valid(sample) else None
+
+
+def _encode_view(epoch, serial, view):
+    ordered = sorted(view.items())
+    compact_rows = []
+    for player, (flags, pitch, yaw, lean) in ordered:
+        packed = _pack_angles(pitch, yaw, lean)
+        if player > 65535 or packed is None:
+            return _HEADER.pack(_VERSION, epoch, serial) + b"".join(
+                _ROW.pack(identifier, *sample) for identifier, sample in ordered)
+        compact_rows.append(_COMPACT_ROW.pack(player, flags, packed))
+    return _HEADER.pack(_COMPACT_VERSION, epoch, serial) + b"".join(compact_rows)
 
 
 def _download(packet):
     header = _header(packet)
     if header is None:
         return None
+    compact = packet[0] == _COMPACT_VERSION
+    row_format = _COMPACT_ROW if compact else _ROW
     body = memoryview(packet)[_HEADER.size:]
-    if len(body) > _MAX_ROWS * _ROW.size or len(body) % _ROW.size:
+    if len(body) > _MAX_ROWS * row_format.size or len(body) % row_format.size:
         return None
     rows = {}
-    for player, *sample in _ROW.iter_unpack(body):
-        if player > 2147483647 or player in rows or not _valid(sample):
+    for row in row_format.iter_unpack(body):
+        player = row[0]
+        sample = _unpack_sample(*row[1:]) if compact else row[1:]
+        if player > 2147483647 or player in rows or sample is None or not _valid(sample):
             return None
-        rows[player] = tuple(sample)
+        rows[player] = sample
     return header, rows
 
 
@@ -133,18 +207,20 @@ async def relay(host, bridge, transport):
     sequence = 0
 
     def receive(guest, packet):
-        if scope is None or host.transitioning or host.stopping or len(packet) != _HEADER.size + _SAMPLE.size:
+        if scope is None or host.transitioning or host.stopping:
             return
-        meta = _header(packet)
-        if not meta or meta[0] != scope[0] or _scope(host.last_game, host.zone_epoch) != scope:
+        decoded = _upload(packet)
+        if decoded is None:
+            return
+        meta, sample = decoded
+        if meta[0] != scope[0] or _scope(host.last_game, host.zone_epoch) != scope:
             return
         identity = host.authenticated_guest(guest)
         if identity is None or host.guest_leave_pending(guest):
             return
         character = identity[1]
         owner = _owner(host.last_game, host.native_recipients().get(character), host.guest_lease_ids().get(character))
-        sample = _SAMPLE.unpack_from(packet, _HEADER.size)
-        if owner is None or not _valid(sample):
+        if owner is None:
             return
         prior = samples.get(character)
         if prior and prior[0] == owner and meta[1] <= prior[1]:
@@ -212,8 +288,7 @@ async def relay(host, bridge, transport):
                 elif not view:
                     return None
                 offered[guest] = character, owner, view
-                return _HEADER.pack(_VERSION, scope[0], sequence) + b"".join(
-                    _ROW.pack(player, *motion) for player, motion in sorted(view.items()))
+                return _encode_view(scope[0], sequence, view)
 
             for guest in transport.send_avatar_views(view_for):
                 character, owner, view = offered[guest]
@@ -246,7 +321,7 @@ async def follow(client):
             continue
         if sample is not None and (sample != previous or now - coverage.sent_at >= _REFRESH):
             sequence = sequence % 4294967295 + 1
-            if transport.send_avatar_pose(_HEADER.pack(_VERSION, scope[0], sequence) + _SAMPLE.pack(*sample)):
+            if transport.send_avatar_pose(_encode_upload(scope[0], sequence, sample)):
                 previous, coverage.sent_at = sample, now
         decoded = _download(packet) if packet is not None else None
         if decoded and decoded[0][0] == scope[0] and decoded[0][1] > received:

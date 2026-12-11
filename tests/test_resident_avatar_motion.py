@@ -36,6 +36,40 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(motion._download(header + struct.pack("!IBhhh", 17, 4, 0, 1, 4001)))
         self.assertIsNone(motion._download(b"\0" + header[1:] + row))
 
+    def test_compact_packets_keep_the_exact_quantized_motion_in_each_datagram(self):
+        epoch = bytes.fromhex(EPOCH)
+        samples = {
+            257: (36, -18000, 18000, -4000),
+            258: (37, 18000, -18000, 4000),
+            259: (64, -32768, -32768, 25),
+            65535: (16, 0, 0, 0),
+        }
+        packet = motion._encode_view(epoch, 9, samples)
+        self.assertEqual(len(packet), 49)
+        self.assertEqual(motion._download(packet), ((epoch, 9), samples))
+        for sample in samples.values():
+            upload = motion._encode_upload(epoch, 10, sample)
+            self.assertEqual(len(upload), 26)
+            self.assertEqual(motion._upload(upload), ((epoch, 10), sample))
+
+        for player, sample in ((65536, samples[257]), (257, (36, 1, -1, 37))):
+            with self.subTest(player=player, sample=sample):
+                packet = motion._encode_view(epoch, 11, {player: sample})
+                self.assertEqual(packet[0], 1)
+                self.assertEqual(motion._download(packet), ((epoch, 11), {player: sample}))
+                self.assertEqual(motion._upload(motion._encode_upload(epoch, 12, sample)), ((epoch, 12), sample))
+
+    def test_compact_decoder_rejects_reserved_angles_and_duplicate_players(self):
+        header = struct.pack("!B16sI", 2, bytes.fromhex(EPOCH), 9)
+        valid = motion._pack_angles(150, -175, 0)
+        for malformed in (valid | (1 << 31), (valid & ~511) | 321, valid | (2047 << 20)):
+            self.assertIsNone(motion._download(header + struct.pack("!HBI", 27, 36, malformed)))
+            self.assertIsNone(motion._upload(header + struct.pack("!BI", 36, malformed)))
+        row = struct.pack("!HBI", 27, 36, valid)
+        self.assertIsNone(motion._download(header + row + row))
+        self.assertIsNone(motion._download(header + row[:-1]))
+        self.assertIsNone(motion._upload(header + row))
+
     async def test_relay_replaces_motion_only_for_live_admitted_pawns(self):
         guest_pawn = PAWN[:-1] + "1"
         observer_pawn = PAWN[:-1] + "2"
@@ -76,7 +110,7 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
             yield None
             handler("unknown", upload(EPOCH, 44, 32, 500, 0))
             handler("client", upload("c" * 32, 35, 32, 300, 0))
-            handler("client", upload(EPOCH, 3, 38, 150, -250, 500))
+            handler("client", motion._encode_upload(bytes.fromhex(EPOCH), 3, (38, 150, -250, 500)))
             handler("client", upload(EPOCH, 2, 32, 100, 0))
             yield None
             member["connected"] = False
@@ -171,4 +205,6 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
             await motion.follow(client)
         mailbox.publish_avatar_poses.assert_called_once_with(
             f"stock-avatar-motion-v1\n{EPOCH}\n{SAVE}\n1\n12|36|225|-150|45\n".encode("ascii"))
-        self.assertEqual(transport.send_avatar_pose.call_args_list[0].args[0], upload(EPOCH, 1, 36, 25, -25))
+        packet_sent = transport.send_avatar_pose.call_args_list[0].args[0]
+        self.assertEqual(len(packet_sent), 26)
+        self.assertEqual(motion._upload(packet_sent), ((bytes.fromhex(EPOCH), 1), (36, 25, -25, 0)))
