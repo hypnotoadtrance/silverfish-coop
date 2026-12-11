@@ -1,8 +1,10 @@
 import asyncio
+from contextlib import ExitStack
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
@@ -10,7 +12,7 @@ import uuid
 from test_title_handoff import ready
 from tools.silverfish import native_title_entry, runtime, service, title_host_campaigns, title_session
 from tools.silverfish.campaign import CampaignReadBusyError
-from tools.silverfish.control import Control
+from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
 from tools.silverfish.steam_transport import SteamLobbyChanged
@@ -1164,6 +1166,84 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await asyncio.wait_for(task, 1))
         self.assertTrue(child.cleanup.is_set())
         self.assertEqual(self.status()["last_failure"]["code"], "start_cancelled")
+
+    async def test_title_keeps_the_confirmed_second_guest_join_alive_past_the_first_stall_window(self):
+        saved = self.directory / "game-user" / "Saved"
+        saved.mkdir(parents=True)
+        character = "c" * 32
+        joining = dict(mode="client", state="joining", map=runtime.MENU, save_scope=character,
+                       server_connection=False, sequence=10, **{runtime.NATIVE_RESIDENT_GUEST_STATUS: True})
+        retry = dict(joining, sequence=20)
+        connected = dict(retry, state="connected", map=OBSERVATORY, sequence=21, server_connection=True)
+        retry_allowed, arrived, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        frame = joining
+        elapsed = 0.
+
+        async def wait_for_game(predicate, *, timeout):
+            nonlocal frame
+            if frame is joining:
+                self.assertFalse(predicate(frame))
+                raise TimeoutError
+            await arrived.wait()
+            frame = connected
+            self.assertTrue(predicate(frame))
+            return frame
+
+        with ExitStack() as resources:
+            worker = client = None
+            bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True,
+                                     process=self.bridge, snapshot=lambda: frame,
+                                     command=AsyncMock(side_effect=[joining, retry]),
+                                     wait_for=wait_for_game)
+            transport = SimpleNamespace(address=("127.0.0.1", 31000), connected=False, game_access=True,
+                                        session_end=None, reset_game_endpoint=Mock(), game_packets_sent=1,
+                                        game_packets_received=1, game_local_datagrams=1)
+            async def start():
+                nonlocal frame, worker, client
+                worker = resources.enter_context(Control(self.directory / "guest-run", resident=True))
+                client = service.Client(worker, transport, {"character_id": character, "native_zones": True}, bridge)
+                client.host_session, client.zone_epoch, client.expected_zone = "a" * 32, "b" * 32, OBSERVATORY
+                worker.status(active=True, role="client", state="starting", character_id=character)
+                with self.assertRaises(TimeoutError):
+                    await client.open_game_link()
+                await retry_allowed.wait()
+                frame = retry
+                await client.open_game_link()
+                worker.status(active=True, role="client", state="connected", character_id=character,
+                              game=client.last_game, link_connected=True, gameplay_fresh=True)
+                await finish.wait()
+
+            def status():
+                return control_status(worker.run) if worker is not None else None
+
+            plan = SessionPlan(start, status, lambda item: item["character_id"] == character, read_game=bridge.snapshot)
+            session = TitleSession(self.bridge, {"join": plan}, resident=True, poll_interval=.005,
+                                   title_saved_directory=saved, on_title_ready=Mock())
+            session._wait_for_solo_return = AsyncMock()
+            claim = Claim("join", "a" * 32, "b" * 32, plan)
+            with patch.object(title_session, "time", Mock(wraps=time, monotonic=lambda: elapsed)), \
+                    patch.object(session, "_publish", wraps=session._publish) as publish:
+                task = asyncio.create_task(session._launch(claim, (1, None)))
+                try:
+                    await self.wait(lambda: publish.call_count >= 2 or task.done())
+                    self.assertEqual(status().get("game"), joining)
+                    disk = (worker.run / "status.json").read_bytes()
+                    elapsed = 35.
+                    publish.reset_mock()
+                    retry_allowed.set()
+                    await self.wait(lambda: publish.called or task.done())
+                    self.assertEqual(status().get("game"), retry)
+                    self.assertEqual((worker.run / "status.json").read_bytes(), disk)
+
+                    elapsed = 61.
+                    arrived.set()
+                    await self.wait(lambda: self.status().get("state") == "ready" or task.done())
+                    self.assertFalse(task.done())
+                    self.assertEqual(client.game_visit, ("a" * 32, "b" * 32, OBSERVATORY))
+                    finish.set()
+                    await asyncio.wait_for(task, 1)
+                finally:
+                    await self.stop(task)
 
     async def test_only_an_advancing_frame_from_the_bound_creator_can_extend_its_watchdog(self):
         saved = self.directory / "game-user" / "Saved"

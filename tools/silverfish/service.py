@@ -7766,6 +7766,11 @@ class Client:
         if resident_join and type(sequence) is int:
             self.pending_game_join = visit, sequence, started.get("ack", {}).get("id")
             self.empty_zone_retry.note_stock_join(visit, sequence)
+            if self.game_visit is None:
+                # The title's stall timer follows confirmed startup progress,
+                # including a replacement stock attempt after a slow load.
+                self.control.status(active=True, role="client", state="starting",
+                                    character_id=self.invite["character_id"], game=started)
         self.last_game = started
         try:
             await self.wait_game_link(timeout, visit=visit, after_sequence=sequence)

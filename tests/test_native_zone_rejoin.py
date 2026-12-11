@@ -816,7 +816,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         transport = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=False, session_end=None,
                                     reset_game_endpoint=Mock(), game_packets_sent=1, game_packets_received=1,
                                     game_local_datagrams=1, request=AsyncMock(return_value={"ok": False}))
-        client = Client(SimpleNamespace(event=Mock()), transport,
+        client = Client(SimpleNamespace(event=Mock(), status=Mock()), transport,
                         {"character_id": character, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
         client.host_session, client.zone_epoch, client.expected_zone = session, epoch, CITY
 
@@ -1001,7 +1001,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                                             session_end=None, reset_game_endpoint=Mock(), game_packets_sent=2,
                                             game_packets_received=1, game_local_datagrams=2,
                                             request=AsyncMock(return_value={"ok": False}))
-                client = Client(SimpleNamespace(event=Mock()), transport,
+                client = Client(SimpleNamespace(event=Mock(), status=Mock()), transport,
                                 {"character_id": character, "native_zones": True},
                                 bridge, allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = visit
@@ -1067,7 +1067,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                     reset_game_endpoint=Mock(), game_packets_sent=2, game_packets_received=received,
                     game_local_datagrams=2,
                 )
-                client = Client(SimpleNamespace(event=Mock()), transport,
+                client = Client(SimpleNamespace(event=Mock(), status=Mock()), transport,
                                 {"character_id": scope, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = visit
                 if complete:
@@ -1173,7 +1173,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                     process=SimpleNamespace(poll=lambda: None), snapshot=lambda: dict(game),
                     command=AsyncMock(side_effect=command), wait_for=wait_for, wake_guest_update=Mock(),
                 )
-                control = SimpleNamespace(event=Mock())
+                control = SimpleNamespace(event=Mock(), status=Mock())
                 client = Client(control, transport, {"character_id": scope, "native_zones": True},
                                 bridge, allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = visit
@@ -1243,7 +1243,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 transport = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=False,
                                             session_end=None, reset_game_endpoint=Mock(),
                                             request=AsyncMock(return_value={"ok": False}))
-                client = Client(SimpleNamespace(event=Mock()), transport,
+                client = Client(SimpleNamespace(event=Mock(), status=Mock()), transport,
                                 {"character_id": character, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = visit
 
