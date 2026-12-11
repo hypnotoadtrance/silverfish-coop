@@ -582,7 +582,8 @@ namespace
     bool disown_or_drop(Grip& grip, U::UWorld* world)
     {
         if (free_grip(grip)) return true;
-        if (held(grip, world)) return finish_grip(grip, world, Edge::drop);
+        const bool stock_held = held(grip, world);
+        if (stock_held && finish_grip(grip, world, Edge::drop)) return true;
         // The engine can destroy the remote pawn between status ticks. Do not
         // touch another holder, even when the same prop still exists in this world.
         auto* actor = grip.actor.Get();
@@ -592,24 +593,51 @@ namespace
         auto* current_holder = object_field(actor, STR("Holding Actor"));
         if (!same_body(grip, world) || (live(current_holder) && current_holder != grip.pawn.GetEvenIfUnreachable()))
             return false;
-        if (live(pawn) && object_field(pawn, STR("HeldObject")) == actor)
+        auto* lingering_held_object = member<U::FObjectProperty>(pawn, STR("HeldObject"));
+        if (lingering_held_object && object_field(pawn, STR("HeldObject")) == actor)
         {
             // A native disconnect can clear one side of the constraint first.
             // The old pawn can still clear its own exact stock HeldObject.
             if (pawn->GetWorld() != world || !authority(pawn) || !live(handle) || handle->GetOuterPrivate() != pawn ||
                 object_field(pawn, STR("PhysicsHandle")) != handle ||
-                (live(object_field(handle, STR("GrabbedComponent"))) && object_field(handle, STR("GrabbedComponent")) != body) ||
-                !stock_input(grip, Edge::drop)) return false;
+                (live(object_field(handle, STR("GrabbedComponent"))) && object_field(handle, STR("GrabbedComponent")) != body))
+                return false;
+            if (!stock_held) (void)stock_input(grip, Edge::drop);
             if (free_grip(grip)) return true;
-            if (object_field(pawn, STR("HeldObject")) == actor) return false;
+            pawn = grip.pawn.Get();
+            if (object_field(pawn, STR("HeldObject")) == actor &&
+                (grip.corpse || grip.flare || grip.stock_item || owns_pawn(grip, world))) return false;
         }
+        handle = grip.handle.Get();
         if (live(handle) && object_field(handle, STR("GrabbedComponent")) == body &&
             !engine::invoke_empty(handle, STR("/Script/Engine.PhysicsHandleComponent:ReleaseComponent"))) return false;
+        if (!same_body(grip, world)) return false;
+        current_holder = object_field(actor, STR("Holding Actor"));
+        if (live(current_holder) && current_holder != grip.pawn.GetEvenIfUnreachable())
+            return free_grip(grip);
         if (!grip.corpse && !grip.flare && !grip.stock_item &&
             (current_holder || flag(actor, STR("BeingHeld")) != false) && !release_orphan_prop(actor))
             return false;
+        // Stock Drop may stop latching input as soon as the controller departs.
+        // Clear only the old pawn's exact link, after the body's release is verified.
+        if (lingering_held_object && grip.pawn.Get() == pawn && object_field(pawn, STR("HeldObject")) == actor)
+        {
+            if (owns_pawn(grip, world)) return false;
+            lingering_held_object->SetObjectPropertyValue(lingering_held_object->ContainerPtrToValuePtr<void>(pawn), nullptr);
+        }
         engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
         return free_grip(grip);
+    }
+
+    bool retire_grip(Grip& grip, U::UWorld* world, Clock::time_point now)
+    {
+        grip.pending.reset();
+        grip.expires = now;
+        if (now < grip.next_release) return free_grip(grip);
+        if (grip.release_attempts < 3) ++grip.release_attempts;
+        // A streamed-out body may become available after the initial release attempts.
+        grip.next_release = now + (grip.release_attempts < 3 ? 250ms : 1000ms);
+        return disown_or_drop(grip, world);
     }
 }
 
@@ -801,16 +829,7 @@ namespace silverfish::native_stock_host_guest_prop
             if (grip.expires <= now || !owns_pawn(grip, current_world) || host_holds_shared_body(grip) ||
                 flag(grip.pawn.Get(), STR("Dead")) != false || !held(grip, current_world))
             {
-                grip.pending.reset();
-                grip.expires = now;
-                if (now >= grip.next_release)
-                {
-                    if (grip.release_attempts < 3) ++grip.release_attempts;
-                    // A streamed-out body may become available after the initial release attempts.
-                    grip.next_release = now + (grip.release_attempts < 3 ? 250ms : 1000ms);
-                    if (disown_or_drop(grip, current_world)) entry.reset();
-                }
-                else if (free_grip(grip)) entry.reset();
+                if (retire_grip(grip, current_world, now)) entry.reset();
                 continue;
             }
             if (!grip.pending || now < grip.next_pose) continue;
@@ -850,14 +869,12 @@ namespace silverfish::native_stock_host_guest_prop
     void clear()
     {
         if (!available()) return;
+        const auto now = Clock::now();
         for (auto& entry : grips)
         {
-            if (entry)
-            {
-                if (auto* world = U::Cast<U::UWorld>(entry->world.Get()); live(world))
-                    (void)disown_or_drop(*entry, world);
-                entry.reset();
-            }
+            if (!entry) continue;
+            auto* world = U::Cast<U::UWorld>(entry->world.Get());
+            if (!live(world) || retire_grip(*entry, world, now)) entry.reset();
         }
     }
 }
