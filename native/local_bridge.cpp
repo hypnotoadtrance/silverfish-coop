@@ -8612,9 +8612,15 @@ namespace
                     else if (!body) accepted = hazards::apply_ordinary_breakables(world, fields[7]);
                     else if (fields[7] == "@" && body->ends_with('\n'))
                     {
-                        const auto pages = split_fixed_fields<2>(std::string_view{*body}.substr(0, body->size() - 1), '\n');
-                        if (pages && !(*pages)[1].empty())
-                            accepted = hazards::apply_ordinary_breakables(world, (*pages)[0], (*pages)[1]);
+                        const auto payload = std::string_view{*body}.substr(0, body->size() - 1);
+                        if (const auto pages = split_fixed_fields<3>(payload, '\n'); pages && !(*pages)[1].empty() &&
+                            !(*pages)[2].empty())
+                        {
+                            const auto overflow = (*pages)[1] == "-" ? std::string_view{} : (*pages)[1];
+                            accepted = hazards::apply_ordinary_breakables(world, (*pages)[0], overflow, (*pages)[2]);
+                        }
+                        else if (const auto previous = split_fixed_fields<2>(payload, '\n'); previous && !(*previous)[1].empty())
+                            accepted = hazards::apply_ordinary_breakables(world, (*previous)[0], (*previous)[1]);
                     }
                 }
             }

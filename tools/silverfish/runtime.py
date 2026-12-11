@@ -5265,7 +5265,7 @@ class Bridge:
         elif action == native_destructibles.RESIDENT_COMMAND and catalog_body is not None:
             if (self.local_bridge is None or len(arguments) != 6 or arguments[-1] != "@"
                     or not isinstance(catalog_body, bytes) or not 0 < len(catalog_body) <= native_destructibles.MAX_BODY_BYTES
-                    or catalog_body.count(b"\n") != 2 or not catalog_body.endswith(b"\n")
+                    or catalog_body.count(b"\n") not in (2, 3) or not catalog_body.endswith(b"\n")
                     or not _GUEST_UI_BYTES.fullmatch(catalog_body)):
                 raise ValueError("Invalid resident breakable roster body")
         elif action == native_board_contract.MENU_OPEN and catalog_body is not None:

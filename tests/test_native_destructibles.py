@@ -132,6 +132,60 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
         self.assertEqual(frame["actors"], [persistent])
 
+    async def test_late_join_receives_exact_retirement_without_covering_an_unseen_room(self):
+        store = Mock(status=Mock(return_value={"world": {}}), character_names=Mock(return_value={}))
+        host = service.Host(store, Mock(generation="a" * 32),
+                            "build", None, "127.0.0.1", 0, False, None,
+                            native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+        host.roles = lambda: {"host": "host", "guest": "late-scout"}
+        pawn = "Player_FP_C guest"
+        host.native_recipients = lambda: {"late-scout": {"connected": True, "pawn": pawn}}
+        host.game_link_connected = Mock(return_value=True)
+        transport = Mock(spec=service.link.HostLink)
+        room = "/Coop-Pack/Maps/Warehouse.Warehouse:PersistentLevel"
+        plank = room + ".Plank_C_1"
+        bridge = runtime.Bridge(Path("."), Mock())
+
+        def observe(sequence, roster_line):
+            host.last_game = bridge._parse_status(
+                f"schema\t1\nseq\t{sequence}\nsession\thost\thosting\t{OBSERVATORY}\t0\t0\n"
+                + roster_line, cache=False)
+            host.last_game[service.NATIVE_RESIDENT_HOST_STATUS] = True
+            host.last_seen = time.monotonic()
+            host.publish_gameplay_change(transport)
+
+        persistent = "Plank_C_1"
+        observe(1, f"native-destructible-roster\t{OBSERVATORY}\t{persistent}\t{plank}\n")
+        observe(2, "")
+        key = native_destructibles.KEY
+        frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(frame["actors"], [persistent])
+        self.assertEqual(frame["retired"], [plank])
+
+        save = "d" * 32
+        visit = host.control.generation, host.zone_epoch, OBSERVATORY, pawn
+        command = AsyncMock(return_value={"native_destructible_view": {"map": OBSERVATORY, "epoch": host.zone_epoch}})
+        guest = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
+                                stock_interaction_scope=lambda: visit)
+        playback = Playback()
+        for invalid in ([room], [persistent], [plank, plank]):
+            await playback.project_resident(guest, {**frame, "retired": invalid}, visit)
+        command.assert_not_awaited()
+        for _ in range(2):
+            await playback.project_resident(guest, frame, visit)
+        command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, *visit[:2], save, pawn, "@",
+                                         catalog_body=f"{persistent}\n-\n{plank}\n".encode("ascii"),
+                                         timeout=.35, update_status=False, skip_if_busy=True)
+
+        observe(3, f"native-destructible-roster\t{OBSERVATORY}\t{room}|{persistent}\t{plank}\n")
+        covered = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(covered["actors"], [room, persistent])
+        self.assertNotIn("retired", covered)
+
+        host.zone_epoch = "f" * 32
+        observe(4, f"native-destructible-roster\t{OBSERVATORY}\t{persistent}\n")
+        self.assertNotIn("retired", host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key])
+
     def test_streamed_history_never_publishes_partial_coverage_to_fit_the_roster(self):
         census = native_destructibles.HostRoster()
         epoch = "a" * 32

@@ -1072,7 +1072,7 @@ namespace
         U::FWeakObjectPtr world;
         std::vector<U::FWeakObjectPtr> levels;
         std::vector<Breakable> actors;
-        std::vector<std::string> intact;
+        std::vector<std::string> intact, retired_streamed;
         std::unordered_set<std::string> destroyed_streamed;
         std::string roster, retired_rows;
         Clock::time_point next_levels{}, next_pulse{};
@@ -1233,6 +1233,25 @@ namespace
         return result;
     }
 
+    bool read_streamed_breakable_removals(std::string_view raw, std::vector<std::string>& retired)
+    {
+        if (raw.empty()) return true;
+        if (raw.size() > breakable_roster_bytes) return false;
+        while (!raw.empty())
+        {
+            const auto pipe = raw.find('|');
+            const auto id = raw.substr(0, pipe);
+            const auto dot = id.rfind('.');
+            if (id.size() > 384 || dot == id.npos || !placed_prop_name(id.substr(dot + 1)) ||
+                !breakable_level_id(id.substr(0, dot)) || retired.size() == breakable_roster_count ||
+                (!retired.empty() && retired.back() >= id)) return false;
+            retired.emplace_back(id);
+            if (pipe == raw.npos) return true;
+            raw.remove_prefix(pipe + 1);
+        }
+        return false;
+    }
+
     void show_breakable(Breakable& entry, bool show)
     {
         auto* actor = static_cast<U::AActor*>(entry.actor.Get());
@@ -1255,6 +1274,53 @@ namespace
         view = {};
     }
 
+    void remember_streamed_break(BreakableView& view, const std::string& id)
+    {
+        const auto separator = view.retired_rows.empty() ? 0 : 1;
+        if (view.retired_rows.size() + separator + id.size() > breakable_roster_bytes ||
+            view.destroyed_streamed.size() == breakable_roster_count || !view.destroyed_streamed.insert(id).second) return;
+        if (separator) view.retired_rows.push_back('|');
+        view.retired_rows.append(id);
+        view.dirty = true;
+    }
+
+    void record_destroyed_streamed_breakable(U::AActor* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !breakable_object(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+            !silverfish::native_host_resume::ordinary_active()) return;
+        const auto* level = actor->GetLevel();
+        if (actor->GetOuterPrivate() != level) return;
+        auto* type = actor->GetClassPrivate();
+        if (!destructible_class(type) && !placed_landmine_class(type)) return;
+        auto* world = destructible_world(actor);
+        if (!breakable_object(world) || !resident_listen_world(world) ||
+            object(world, STR("PersistentLevel")) == level) return;
+        auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
+        auto* role = property<U::FByteProperty>(actor, STR("Role"));
+        if (!replicates || replicates->GetPropertyValueInContainer(actor) ||
+            !role || role->GetPropertyValueInContainer(actor) != 3) return;
+        auto scope = RC::to_utf8_string(level->GetPathName());
+        const auto name = RC::to_utf8_string(actor->GetName());
+        if (!breakable_level_id(scope) || !placed_prop_name(name) || scope.size() + 1 + name.size() > 384) return;
+
+        // EndPlay can run before a streamed level's first complete census.
+        auto& view = host_breakables;
+        if (view.world.Get() != world)
+        {
+            view = {};
+            view.world = world;
+        }
+        scope.push_back('.');
+        scope.append(name);
+        remember_streamed_break(view, scope);
+        const auto entry = std::ranges::find(view.actors, scope, &Breakable::id);
+        if (entry != view.actors.end() && entry->actor.Get() == actor)
+        {
+            entry->present = false;
+            view.dirty = true;
+        }
+    }
+
     void sample_breakable_removals(BreakableView& view, U::UWorld* world)
     {
         for (auto& entry : view.actors)
@@ -1262,12 +1328,8 @@ namespace
             if (!entry.present || breakable_alive(entry.actor.Get(), entry.destroying)) continue;
             // Only remember destruction in the same visible level occurrence.
             // Actor removal during stream-out does not count as destruction.
-            if (!entry.level.empty() && breakable_level_visible(entry.owning_level.Get(), world) &&
-                view.destroyed_streamed.size() < breakable_roster_count && view.destroyed_streamed.insert(entry.id).second)
-            {
-                if (!view.retired_rows.empty()) view.retired_rows.push_back('|');
-                view.retired_rows.append(entry.id);
-            }
+            if (!entry.level.empty() && breakable_level_visible(entry.owning_level.Get(), world))
+                remember_streamed_break(view, entry.id);
             entry.present = false;
             view.dirty = true;
         }
@@ -1397,13 +1459,14 @@ namespace
             if (!breakable_alive(actor, entry.destroying) || !breakable_level_visible(actor->GetLevel(), world)) continue;
             const bool covered = entry.level.empty() || std::ranges::binary_search(view.intact, entry.level);
             const bool intact = covered && std::ranges::binary_search(view.intact, entry.id);
-            const bool show = !covered || intact;
+            const bool destroyed = std::ranges::binary_search(view.retired_streamed, entry.id);
+            const bool show = !destroyed && (!covered || intact);
             if (entry.retired == show)
             {
                 show_breakable(entry, show);
                 if (!show && entry.intact_seen && breakable_alive(entry.actor.Get(), entry.destroying)) play_breakable_sound(actor, world);
             }
-            entry.intact_seen = intact;
+            entry.intact_seen = intact && !destroyed;
         }
     }
 
@@ -2570,7 +2633,8 @@ namespace silverfish::native_anomaly_fields
         return BreakableRoster{view.roster, view.retired_rows};
     }
 
-    bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster, std::string_view overflow)
+    bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster,
+        std::string_view overflow, std::string_view retired_streamed)
     {
         if (!U::IsInGameThreadRaw() || !guest_network_world(world)) return false;
         std::vector<std::string> intact;
@@ -2585,10 +2649,14 @@ namespace silverfish::native_anomaly_fields
             std::ranges::sort(intact);
             if (std::ranges::adjacent_find(intact) != intact.end()) return false;
         }
+        std::vector<std::string> retired;
+        if (!read_streamed_breakable_removals(retired_streamed, retired) ||
+            std::ranges::any_of(retired, [&](const auto& id) { return std::ranges::binary_search(intact, id); })) return false;
         auto& view = guest_breakables;
         refresh_breakables(view, world, true);
         if (!view.complete) return false;
         view.intact = std::move(intact);
+        view.retired_streamed = std::move(retired);
         view.applied = view.dirty = true;
         present_breakables(view, world);
         return true;
@@ -3565,8 +3633,11 @@ namespace silverfish::native_anomaly_fields
                 record_resident_trap_end(actor, reason);
                 end_resident_glass(actor, reason);
                 if (reason == U::EEndPlayReason::Destroyed)
+                {
+                    record_destroyed_streamed_breakable(actor);
                     silverfish::native_stock_power::record_destroyed_lamp(actor);
-            }, {false, false, owner, STR("Record stock projectile, trap, and lamp retirement")});
+                }
+            }, {false, false, owner, STR("Record stock projectile, trap, and breakable retirement")});
         stock_actor_begin = H::RegisterBeginPlayPostCallback(
             [](Iteration& call, U::AActor* actor) {
                 finish_throwable(actor);

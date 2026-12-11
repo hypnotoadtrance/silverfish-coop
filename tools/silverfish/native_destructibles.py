@@ -12,7 +12,7 @@ RETIRED_KEY = "native_destructible_streamed_retirements"
 RESIDENT_COMMAND = "native-resident-breakables-project"
 RESIDENT_REPLY = "native-resident-breakables-reply"
 MAX_ROSTER_BYTES = 30 * 1024
-MAX_BODY_BYTES = 2 * (MAX_ROSTER_BYTES + 1)
+MAX_BODY_BYTES = 3 * (MAX_ROSTER_BYTES + 1)
 _MAX_ACTORS = 512
 _MAX_ACTOR_ID = 384
 _STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.([A-Za-z0-9_-]{1,96}))?")
@@ -40,17 +40,24 @@ def valid_roster(ids):
     return True
 
 
+def valid_streamed_retirements(ids):
+    if (not isinstance(ids, list) or len(ids) > _MAX_ACTORS
+            or any(not isinstance(actor, str) or len(actor) > _MAX_ACTOR_ID for actor in ids)
+            or sum(len(actor) + 1 for actor in ids) > MAX_ROSTER_BYTES + 1
+            or len(set(ids)) != len(ids)):
+        return False
+    for actor in ids:
+        match = _STREAM_ID.fullmatch(actor)
+        if not match or not placed_prop_name(match[2]) or not valid_campaign_package(match[1]):
+            return False
+    return True
+
+
 def parse_streamed_retirements(raw):
-    if not raw or len(raw) > _MAX_ACTORS * (_MAX_ACTOR_ID + 1):
+    if not raw or len(raw) > MAX_ROSTER_BYTES:
         return None
     ids = raw.split("|")
-    if len(ids) > _MAX_ACTORS or len(set(ids)) != len(ids):
-        return None
-    for actor in ids:
-        match = _STREAM_ID.fullmatch(actor) if len(actor) <= _MAX_ACTOR_ID else None
-        if not match or not placed_prop_name(match[2]) or not valid_campaign_package(match[1]):
-            return None
-    return ids
+    return ids if valid_streamed_retirements(ids) else None
 
 
 class HostRoster:
@@ -62,6 +69,7 @@ class HostRoster:
         self.observed_retired = None
         self.rows = None
         self.overflow = None
+        self.retired = []
         self.streamed = {}
 
     def observe(self, game, epoch):
@@ -69,6 +77,7 @@ class HostRoster:
         if self.scope != scope:
             self.scope = scope
             self.observed = self.observed_retired = self.rows = self.overflow = None
+            self.retired = []
             self.streamed.clear()
         incoming = game.get(KEY)
         retired = game.get(RETIRED_KEY)
@@ -119,6 +128,9 @@ class HostRoster:
             rows.sort()
         self.rows = rows
         self.overflow = sorted(overflow) or None
+        # A complete room already encodes destruction by omitting the actor.
+        self.retired = sorted(actor for actor in (retired or ())
+                              if (level := actor.rsplit(".", 1)[0]) not in live and level not in self.streamed)
         return rows
 
 
@@ -152,17 +164,28 @@ class Playback:
         save_scope = client.last_game.get("save_scope")
         if not valid_id(save_scope):
             return
-        fingerprint = visit, save_scope, tuple(ids), tuple(extra)
+        retired = frame.get("retired", [])
+        if not isinstance(retired, list) or len(retired) > _MAX_ACTORS:
+            return
+        fingerprint = visit, save_scope, tuple(ids), tuple(extra), tuple(retired)
         if (self.applied == fingerprint
                 or self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]
                 or not valid_roster(ids)):
             return
         payload = "|".join(ids) or "-"
         options = {}
-        if extra:
-            if not valid_roster(extra) or not all(actor.startswith("/") for actor in extra) or not set(ids).isdisjoint(extra):
-                return
-            options["catalog_body"] = f"{payload}\n{'|'.join(extra)}\n".encode("ascii")
+        if extra and (not valid_roster(extra) or not all(actor.startswith("/") for actor in extra)
+                      or not set(ids).isdisjoint(extra)):
+            return
+        if retired and (not valid_streamed_retirements(retired)
+                        or any(left >= right for left, right in zip(retired, retired[1:]))
+                        or not set(retired).isdisjoint(ids) or not set(retired).isdisjoint(extra)):
+            return
+        if extra or retired:
+            pages = [payload, "|".join(extra) or "-"]
+            if retired:
+                pages.append("|".join(retired))
+            options["catalog_body"] = ("\n".join(pages) + "\n").encode("ascii")
             payload = "@"
         try:
             result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,

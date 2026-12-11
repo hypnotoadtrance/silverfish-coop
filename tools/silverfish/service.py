@@ -3103,6 +3103,8 @@ class Host:
                 gameplay[native_destructibles.KEY] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": breakables,
                 }
+                if self.resident_native_host and self.destructible_roster.retired:
+                    gameplay[native_destructibles.KEY]["retired"] = self.destructible_roster.retired
                 if self.resident_native_host and (overflow := self.destructible_roster.overflow):
                     gameplay[native_destructibles.OVERFLOW_KEY] = {
                         "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": overflow,
@@ -6650,6 +6652,7 @@ class Host:
             if breakables is not None:
                 self.gameplay_change_world_rosters[native_destructibles.OVERFLOW_KEY] = tuple(
                     self.destructible_roster.overflow or ())
+                self.gameplay_change_world_rosters[native_destructibles.RETIRED_KEY] = tuple(self.destructible_roster.retired)
         for key, rows in ((native_destructibles.KEY, breakables),
                           (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS)),
                           (native_anomaly_effects.MOBILE_CANISTERS, game.get(native_anomaly_effects.MOBILE_CANISTERS))):
