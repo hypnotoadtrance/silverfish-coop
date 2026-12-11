@@ -274,6 +274,52 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
                 view.observe(expired, epoch)
                 self.assertEqual(view.frame(expired, epoch)["switches"], {other_lamp: broken[switches.KEY][other_lamp]})
 
+    async def test_guest_receives_lamp_removed_between_observed_frames(self):
+        area, session, save, epoch = OBSERVATORY, "a" * 32, "b" * 32, "c" * 32
+        actor = "Red-Lamp_C /CommunityMaps/Harbor-Room.Harbor:PersistentLevel.Red-Lamp_C_1"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_2"
+        bridge = runtime.Bridge(None, None)
+
+        def status(sequence, *rows):
+            return bridge._parse_status(
+                f"schema\t1\nseq\t{sequence}\nsession\thost\thosting\t{area}\t1\t0\n"
+                f"native-save-scope\t{save}\n"
+                + "".join("\t".join(row) + "\n" for row in rows)
+            )
+
+        def lamp(tag, condition, version):
+            return tag, area, actor, "0", "0", "0", "0", "-", "-", condition, f"v={version}"
+
+        host = switches.HostView()
+        intact = status(4, lamp(switches.TAG, "intact", 4))
+        host.observe(intact, epoch)
+        # The worker misses the native frame containing the live removal.
+        hidden = status(6, lamp(switches.RETAINED_TAG, "removed", 5))
+        self.assertIsNotNone(hidden)
+        host.observe(hidden, epoch)
+        removed = hidden[switches.RETAINED][actor]
+        self.assertEqual(host.frame(hidden, epoch)["switches"], {actor: removed})
+
+        expired = status(7)
+        host.observe(expired, epoch)
+        frame = host.frame(expired, epoch)
+        self.assertEqual(frame["switches"], {actor: removed})
+        visit = session, epoch, area, pawn
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 10,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        command = AsyncMock(return_value={"state": "connected", "map": area, "sequence": 10,
+                                          doors.LOCAL_SCOPE: pawn, switches.KEY: {actor: removed}})
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: visit,
+                                 bridge=SimpleNamespace(command=command))
+        self.assertEqual((await switches.GuestView().project_resident(client, frame))[switches.KEY], {actor: removed})
+        command.assert_awaited_once_with(switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}",
+                                         "-", f"{actor}|0|removed|5", timeout=.35, update_status=False, skip_if_busy=True)
+
+        replacement = status(8, lamp(switches.TAG, "intact", 8))
+        host.observe(replacement, epoch)
+        host.observe(status(9), epoch)
+        self.assertEqual(host.frame(status(9), epoch), {})
+
     async def test_late_guest_gets_intact_lamp_state_after_host_unloads_its_room(self):
         area, session, save, epoch = OBSERVATORY, "a" * 32, "b" * 32, "c" * 32
         room = "/CommunityMaps/LoadedHarbor.Harbor:PersistentLevel."

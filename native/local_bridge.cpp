@@ -2887,8 +2887,7 @@ namespace
                 const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
                 if (row == resident_power.end()) return true;
                 const auto path = actor.substr(actor.find(' ') + 1);
-                if (retain_device && row->state && row->state->lamp < power::LampCondition::broken &&
-                    path.substr(0, path.find('.')) != area)
+                if (retain_device && row->state && path.substr(0, path.find('.')) != area)
                 {
                     if (resident_retained_power.size() >= resident_power_limit) resident_retained_power.pop_front();
                     resident_retained_power.push_back(std::move(*row));
@@ -2904,7 +2903,8 @@ namespace
                 return true;
             }, [](std::string_view actor) -> std::optional<power::State> {
                 const auto row = std::ranges::find(resident_retained_power, actor, &ResidentPower::actor);
-                return row != resident_retained_power.end() ? row->state : std::nullopt;
+                return row != resident_retained_power.end() && row->state &&
+                    row->state->lamp < power::LampCondition::broken ? row->state : std::nullopt;
             });
             for (const auto& row : resident_retired_power)
             {
@@ -8404,7 +8404,8 @@ namespace
                 const auto retained = std::ranges::find(resident_retained_power, name, &ResidentPower::actor);
                 const auto path = name.substr(name.find(' ') + 1);
                 const auto package = path.substr(0, path.find('.'));
-                if (retained != resident_retained_power.end() && package != area &&
+                if (retained != resident_retained_power.end() && retained->state &&
+                    retained->state->lamp < power::LampCondition::broken && package != area &&
                     !silverfish::native_zone::streamed_level_visible(world, package) &&
                     door::qualified_guest(guest->host, guest->pawn, guest->save))
                 {

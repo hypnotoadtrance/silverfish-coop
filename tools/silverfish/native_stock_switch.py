@@ -2,6 +2,7 @@
 
 import re
 import time
+from itertools import chain
 
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
@@ -154,8 +155,8 @@ def parse(fields, phase, area):
         if "media" not in state:
             raise ValueError("Invalid stock media origin")
         state[MEDIA_ORIGIN] = origin
-    if fields[0] == RETAINED_TAG and (phase != "hosting" or not observed or package == area
-                                      or state.get("lamp") in _TERMINAL_LAMP_STATES or "door" in state
+    if fields[0] == RETAINED_TAG and (phase != "hosting" or not observed or package == area or "door" in state
+                                      or state["powered"] and state.get("lamp") in _TERMINAL_LAMP_STATES
                                       or lights or fields[7] != "-" or any(angles)):
         raise ValueError("Invalid retained stock power state")
     if observed is not None:
@@ -210,12 +211,16 @@ class HostView:
                 version = row[OBSERVED]
                 if retired.get(actor, 0) >= version or retained.get(actor, {}).get(OBSERVED, 0) > version:
                     del self.terminal[actor]
-        for actor, row in game.get(KEY, {}).items():
+        live = game.get(KEY, {})
+        for actor, row in chain(retained.items(), live.items()):
             if row.get("lamp") not in _TERMINAL_LAMP_STATES:
-                self.terminal.pop(actor, None)
+                if actor in live:
+                    self.terminal.pop(actor, None)
                 continue
             version = row.get(OBSERVED)
             if not _version(version) or not version or not (package := actor_package(actor)) or package == area:
+                continue
+            if retired.get(actor, 0) >= version or self.terminal.get(actor, {}).get(OBSERVED, 0) > version:
                 continue
             if self.terminal.get(actor) == row:
                 continue

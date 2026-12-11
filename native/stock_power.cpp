@@ -783,7 +783,7 @@ namespace
         std::optional<Power::State> published;
         Clock::time_point media_sample_at{};
         bool retain_power{};
-        bool break_confirmed{}, restore_break{};
+        bool break_confirmed{}, restore_break{}, removal_pending{};
         std::optional<MediaPlayback> restoring_media;
     };
 
@@ -1451,9 +1451,10 @@ namespace silverfish::native_stock_power
             previous->actor.Reset();
             previous->level = level;
             previous->break_confirmed = previous->restore_break = false;
+            previous->removal_pending = true;
         }
         else if (host.entries.size() < max_actors)
-            host.entries.push_back({{}, level, kind, std::move(name), {}});
+            host.entries.push_back({.level = level, .profile = kind, .name = std::move(name), .removal_pending = true});
     }
 
     std::optional<bool> capture_press(const Seat& seat, U::UObject* hit)
@@ -1594,7 +1595,9 @@ namespace silverfish::native_stock_power
                 if (entry.break_confirmed) entry.restore_break = true;
                 entry.restoring_media.reset();
             }
-            if (visible)
+            if (entry.removal_pending)
+                current = State{false, Lamp::removed};
+            else if (visible)
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
@@ -1644,15 +1647,18 @@ namespace silverfish::native_stock_power
                     current = State{false, Lamp::removed};
                 }
             }
-            const bool retain_device = !visible && entry.retain_power && entry.published && entry.published->lamp < Lamp::broken;
+            const bool retain_device = !visible && entry.published &&
+                (entry.retain_power || entry.published->lamp >= Lamp::broken);
             if (current != entry.published && publish(entry.name, current, retain_device))
                 entry.published = std::move(current);
+            if (entry.removal_pending && entry.published && entry.published->lamp == Lamp::removed)
+                entry.removal_pending = false;
             prune |= !live(level) || (!entry.profile->breakable_lamp() && !live(actor));
         }
         if (prune)
         {
             std::erase_if(host.entries, [](const auto& entry) {
-                return !entry.published && !entry.break_confirmed && (!live(entry.level.Get()) ||
+                return !entry.published && !entry.break_confirmed && !entry.removal_pending && (!live(entry.level.Get()) ||
                     (!entry.profile->breakable_lamp() && !live(entry.actor.Get())));
             });
             host.next_entry = host.entries.empty() ? 0 : host.next_entry % host.entries.size();
