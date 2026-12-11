@@ -2501,6 +2501,58 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rejoin.call_count, 2)
                 self.assertEqual(host.transport.lobby, LOBBY)
 
+    async def test_host_departure_during_guest_retry_backoff_releases_only_the_verified_route(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        await guest.title_join.public_lobbies()
+        route = await guest.title_join.open_lobby(LOBBY)
+        original = guest.transport._guest
+        replacement = LOBBY + 1
+        roster = ()
+        stock_join = guest_api.join_lobby
+
+        def join_after_backoff(lobby):
+            return 0 if join.call_count == 1 else stock_join(lobby)
+
+        async with guest.playing(route.host, route.port, role="guest"):
+            with (patch.object(guest_api, "join_lobby", side_effect=join_after_backoff) as join,
+                  patch("tools.silverfish.steam_transport._LOBBY_RETRY_INTERVAL", .35),
+                  patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", 1.0)):
+                self.platform.members.remove(GUEST)
+                guest_api.callbacks.append(
+                    (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 4), 0),
+                )
+                await self.ready(lambda: join.call_count == 1 and guest.transport.lobby is None)
+                self.assertIs(guest.transport._guest, original)
+                # Empty and malformed rosters cannot confirm a closure.
+                with (patch.object(guest_api, "lobby_owner",
+                                   side_effect=lambda _: 0 if roster == (GUEST, OUTSIDER) else HOST),
+                      patch.object(guest_api, "lobby_members", side_effect=lambda _: roster)):
+                    guest_api.callbacks.extend([
+                        (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0),
+                        (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", replacement, HOST, HOST, 1), 0),
+                        (_CALLBACK_INVITE, struct.pack("<QQ", replacement, HOST), 0),
+                    ])
+                    await self.ready(lambda: not guest.transport.pending_invites.empty())
+                    self.assertEqual(join.call_count, 1)
+                    await self.ready(lambda: join.call_count == 2 and guest.transport.lobby == LOBBY)
+                    await self.ready(lambda: guest_api.lobby_members.call_count >= 1)
+                    self.assertFalse(guest.guest_relay_closed(route))
+                    self.assertIs(guest.transport._guest, original)
+                    reads = guest_api.lobby_members.call_count
+                    roster = (GUEST, 0)
+                    await self.ready(lambda: guest_api.lobby_members.call_count > reads)
+                    self.assertFalse(guest.guest_relay_closed(route))
+                    # The owner lookup has gone away, but membership now confirms the host left.
+                    roster = (GUEST, OUTSIDER)
+                    await self.ready(lambda: guest.guest_relay_closed(route), timeout=.8)
+                    self.assertIsNone(guest.transport._guest)
+                    self.assertEqual(join.call_count, 2)
+
+        self.assertTrue(guest.title_join.poll_invite())
+        self.assertEqual(guest.title_join._invite[0], replacement)
+
     async def test_confirmed_steam_lobby_closure_releases_the_running_guest(self):
         await self._verify_steam_lobby_closure(first_arrival=False)
 

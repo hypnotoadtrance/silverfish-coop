@@ -190,7 +190,7 @@ class SteamTransport:
         self._running_guest_departure = asyncio.Event()
         self._local_lobby_exit: tuple[int, float] | None = None
         self._local_absent_since: float | None = None
-        self._peer_lobby_exits: dict[int, float] = {}
+        self._peer_lobby_exits: dict[tuple[int, int], float] = {}
         self._owner_absent_since: float | None = None
         self._guest_roster_incomplete_since: float | None = None
         self._host: tuple[str, int] | None = None
@@ -299,7 +299,8 @@ class SteamTransport:
         pending = self._reusable_lobby_call()
         if pending is not None and (requested is None or pending.lobby != requested or not pending.result.done()):
             raise SteamLobbyUnavailable("Steam is still finishing a previous lobby request.")
-        self._peer_lobby_exits.clear()
+        if requested is None or requested != self._guest_lobby_left:
+            self._peer_lobby_exits.clear()
         future = asyncio.get_running_loop().create_future()
         if pending is not None:
             # Steam gives the user one regular lobby membership. A retry for
@@ -528,11 +529,9 @@ class SteamTransport:
             return SteamRoute(lobby, owner, _LOOPBACK, transport.get_extra_info("sockname")[1], fingerprint)
         except (SteamLobbyUnavailable, asyncio.CancelledError):
             if generation == self._generation:
-                self._release_lobby(retain_guest=retained)
                 # A title draft can retry its verified lobby even though it
                 # no longer owns a UDP socket from the previous membership.
-                if recovering is not None:
-                    self._guest_lobby_left = lobby
+                self._release_lobby(retain_guest=retained, retry_lobby=lobby if recovering is not None else None)
             raise
         except BaseException:
             if generation == self._generation:
@@ -603,12 +602,14 @@ class SteamTransport:
     def leave(self) -> None:
         self._release_lobby()
 
-    def _release_lobby(self, *, retain_guest: bool = False) -> None:
+    def _release_lobby(self, *, retain_guest: bool = False, retry_lobby: int | None = None) -> None:
         self._generation += 1
-        self._guest_lobby_left = None
+        self._guest_lobby_left = retry_lobby
         self._local_lobby_exit = None
         self._local_absent_since = None
-        self._peer_lobby_exits.clear()
+        self._peer_lobby_exits = {
+            key: expires for key, expires in self._peer_lobby_exits.items() if key[0] == retry_lobby
+        }
         self._owner_absent_since = None
         self._guest_roster_incomplete_since = None
         self._joining_guest = None
@@ -676,17 +677,17 @@ class SteamTransport:
         lobby = self.lobby if allow_retry and self._guest is not None else None
         keep_endpoint = (lobby is not None and self._running_guest_route is not None
                          and self._running_guest_route.lobby == lobby)
-        self._release_lobby(retain_guest=keep_endpoint)
-        self._guest_lobby_left = lobby
+        self._release_lobby(retain_guest=keep_endpoint, retry_lobby=lobby)
         if keep_endpoint:
             self._running_guest_departure.set()
 
     def _owner_exit_confirmed(self, lobby: int, expected_owner: int, members: set[int] | None = None) -> bool:
-        expires = self._peer_lobby_exits.get(expected_owner)
+        key = lobby, expected_owner
+        expires = self._peer_lobby_exits.get(key)
         if expires is None:
             return False
         if time.monotonic() >= expires:
-            del self._peer_lobby_exits[expected_owner]
+            del self._peer_lobby_exits[key]
             return False
         # Steam's owner lookup can go empty before the membership list settles.
         observed = members if members is not None else set(self.api.lobby_members(lobby))
@@ -1015,15 +1016,21 @@ class SteamTransport:
                 # metadata and loopback endpoint are still being prepared.
                 self.leave()
                 return
+            retrying = (lobby == self._guest_lobby_left and self.lobby in (None, lobby)
+                        and (self._opening is None or opening))
             if (change & (_ROSTER_ENTERED | _ROSTER_EXIT) and peer != self.api.local_id and _steam_id(peer)
-                    and (opening or lobby == self._joining_guest or (lobby == self.lobby and peer == self._owner))):
+                    and (opening or retrying or lobby == self._joining_guest
+                         or (lobby == self.lobby and peer == self._owner))):
                 # Entry and exit callbacks can be drained together before join()
                 # receives the lobby or knows the advertised host's identity.
-                self._peer_lobby_exits.pop(peer, None)
+                key = lobby, peer
+                self._peer_lobby_exits.pop(key, None)
                 if change & _ROSTER_EXIT:
                     if len(self._peer_lobby_exits) >= _MAX_MEMBERS:
                         del self._peer_lobby_exits[next(iter(self._peer_lobby_exits))]
-                    self._peer_lobby_exits[peer] = time.monotonic() + _RELAY_ABSENCE_GRACE
+                    # Keep a retry notice through backoff, SDK entry, and membership readback.
+                    grace = (_LOBBY_RETRY_MAX_INTERVAL + 2 * _LOBBY_TIMEOUT if retrying else _RELAY_ABSENCE_GRACE)
+                    self._peer_lobby_exits[key] = time.monotonic() + grace
             if lobby == self.lobby:
                 if change & _ROSTER_ENTERED:
                     if peer == self.api.local_id:
