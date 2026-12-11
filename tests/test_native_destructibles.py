@@ -14,13 +14,18 @@ from tools.silverfish.travel import OBSERVATORY
 class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
     def test_stream_actor_needs_its_exact_scope_marker(self):
         level = "/Coop-Pack/Maps/Dock-Instance.Red-Dock:PersistentLevel"
-        actor = level + ".Plank_C_1"
+        persistent = "Mod-Plank_C_1"
+        actor = level + "." + persistent
         self.assertTrue(valid_roster(["Plank_C_1"]))
-        self.assertTrue(valid_roster([level, actor, "Plank_C_1"]))
+        self.assertTrue(valid_roster([level, actor, persistent]))
         self.assertTrue(valid_roster([level, "Plank_C_1"]))
         self.assertFalse(valid_roster([actor, "Plank_C_1"]))
         self.assertFalse(valid_roster([level, level.replace("Red-Dock", "Other-Dock") + ".Plank_C_1"]))
         self.assertFalse(valid_roster([level, level]))
+        self.assertFalse(valid_roster(["-"]))
+        self.assertFalse(valid_roster([level, level + ".-"]))
+        self.assertFalse(valid_roster([level, level + "." + "x" * 97]))
+        self.assertFalse(valid_roster([persistent, persistent + ".Other-Plank"]))
 
     async def test_resident_guest_projects_a_covered_empty_level_once(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32

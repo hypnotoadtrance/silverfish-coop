@@ -336,13 +336,15 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         client = Mock(last_game={"save_scope": save}, gameplay_seen=30,
                       stock_interaction_scope=lambda: visit)
         client.bridge.command = AsyncMock(return_value={MOBILE_CANISTER_VIEW: {"map": area, "epoch": epoch}})
-        rooms = [f"/CoopPack/Maps/{room}.{room}:PersistentLevel.Prop_FuelDrum_C_2" for room in ("Depot-A", "Depot-B")]
-        states = [f"{rooms[0]}:1", f"{rooms[1]}:2", "Prop_FuelDrum_C_2:0", "Prop_PropaneTank_Small_C_1:2"]
+        name = "Prop-FuelDrum_C_2"
+        rooms = [f"/CoopPack/Maps/{room}.{room}:PersistentLevel.{name}" for room in ("Depot-A", "Depot-B")]
+        states = [f"{rooms[0]}:1", f"{rooms[1]}:2", f"{name}:0", "Prop_PropaneTank_Small_C_1:2"]
         self.assertTrue(valid_mobile_canisters(states))
         self.assertFalse(valid_mobile_canisters(states[::-1]))
         self.assertFalse(valid_mobile_canisters([f"{rooms[0]}:0", *states]))
         self.assertFalse(valid_mobile_canisters(states + ["Prop_PropaneTank_Small_C_1:0"]))
         self.assertFalse(valid_mobile_canisters([states[0].replace("PersistentLevel", "UnboundLevel")]))
+        self.assertFalse(valid_mobile_canisters(["-:2"]))
         playback = MobileCanisterPlayback()
         frame = {"map": area, "epoch": epoch, "actors": states}
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
@@ -393,8 +395,8 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         game = {"state": "connected", "map": area, ACID_POOL_VIEW: {"map": area, "epoch": "-"}}
         acknowledged = {**game, ACID_POOL_VIEW: {"map": area, "epoch": epoch}}
         bridge = Mock(command=AsyncMock(return_value=acknowledged))
-        frame = {"map": area, "epoch": epoch, "actors": ["AcidPool_BP_C_1:f", "AcidPool_BP_C_9:a"]}
-        for actors in (["acid:e", "acid:f"], ["z:a", "a:f"], ["acid:x"], [".acid:a"], ["acid:a"] * 65):
+        frame = {"map": area, "epoch": epoch, "actors": ["Acid-Pool_BP_C_1:f", "AcidPool_BP_C_9:a"]}
+        for actors in (["acid:e", "acid:f"], ["z:a", "a:f"], ["acid:x"], [".acid:a"], ["-:a"], ["acid:a"] * 65):
             self.assertFalse(valid_acid_pools(actors))
             self.assertIs(await playback.project(bridge, game, {**frame, "actors": actors}, epoch), game)
         self.assertIs(await playback.project(bridge, game, frame, "8" * 32), game)
@@ -570,7 +572,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_fixed_prop_census_keeps_confirmed_persistent_changes(self):
         area, session, epoch, save = "/CommunityMaps/Shelter", "a" * 32, "b" * 32, "c" * 32
         persistent = area + ".Shelter:PersistentLevel."
-        box = persistent + "Prop_Explosive_PowerBox_C_2"
+        box = persistent + "Prop-Explosive_PowerBox_C_2"
         tank = persistent + "Prop_Standing_FuelTank_C_3"
         other = persistent + "Prop_Explosive_PowerBox_C_4"
         wreck = {"destroyed": True, "damaged_mesh": True}
@@ -594,7 +596,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
             await playback.project_resident(client, late, visit)
         client.bridge.command.assert_awaited_once_with(RESIDENT_FIXED, area, session, epoch, save, "Guest",
-            "Prop_Explosive_PowerBox_C_2:1:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:1",
+            "Prop-Explosive_PowerBox_C_2:1:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:1",
             timeout=.35, update_status=False, skip_if_busy=True)
 
         roster.observe({**host, FIXED_EXPLOSIVES: {box: intact, tank: cold}}, epoch)
@@ -604,7 +606,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
             await playback.project_resident(client, updated, visit)
         self.assertEqual(client.bridge.command.await_args.args[-1],
-            "Prop_Explosive_PowerBox_C_2:0:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:0")
+            "Prop-Explosive_PowerBox_C_2:0:-|Prop_Explosive_PowerBox_C_4:0:-|Prop_Standing_FuelTank_C_3:0:0")
         self.assertIsNone(roster.snapshot({**host, "save_scope": "d" * 32}, epoch))
 
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):

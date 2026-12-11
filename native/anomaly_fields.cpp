@@ -1161,12 +1161,10 @@ namespace
         return breakable_object(actor) && destroying && !destroying->GetPropertyValueInContainer(actor);
     }
 
-    bool breakable_token(std::string_view id, bool dash = false)
+    constexpr bool placed_prop_name(std::string_view id)
     {
-        return !id.empty() && std::ranges::all_of(id, [dash](char value) {
-            return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
-                (value >= '0' && value <= '9') || value == '_' || (dash && value == '-');
-        });
+        return !id.empty() && id != "-" && id.size() <= 96 &&
+            std::ranges::all_of(id, silverfish::content_paths::asset_token<char>);
     }
 
     bool breakable_level_id(std::string_view id)
@@ -1176,7 +1174,8 @@ namespace
         if (dot == id.npos || !id.ends_with(suffix) || id.size() > 384 || dot + 1 + suffix.size() >= id.size())
             return false;
         return silverfish::world_path::package(id.substr(0, dot)) &&
-            breakable_token(id.substr(dot + 1, id.size() - dot - 1 - suffix.size()), true);
+            std::ranges::all_of(id.substr(dot + 1, id.size() - dot - 1 - suffix.size()),
+                silverfish::content_paths::asset_token<char>);
     }
 
     bool read_breakable_roster(std::string_view raw, std::vector<std::string>& intact)
@@ -1190,8 +1189,8 @@ namespace
             const auto dot = id.rfind('.');
             if (id.empty() || id.size() > 384 || intact.size() == breakable_roster_count ||
                 (!intact.empty() && intact.back() >= id)) return false;
-            if (!breakable_level_id(id) && !(id.size() <= 96 && breakable_token(id)) &&
-                !(dot != id.npos && breakable_token(id.substr(dot + 1), true) &&
+            if (!breakable_level_id(id) && !placed_prop_name(id) &&
+                !(dot != id.npos && placed_prop_name(id.substr(dot + 1)) && breakable_level_id(id.substr(0, dot)) &&
                   std::ranges::binary_search(intact, id.substr(0, dot)))) return false;
             intact.emplace_back(id);
             if (pipe == raw.npos) return true;
@@ -1315,7 +1314,7 @@ namespace
                     if (!breakable_level_id(scope)) continue;
                 }
                 auto id = RC::to_utf8_string(actor->GetName());
-                if (id.size() > 96 || !breakable_token(id, !scope.empty())) continue;
+                if (!placed_prop_name(id)) continue;
                 if (!scope.empty()) id = scope + '.' + id;
                 if (id.size() > 384 || actors.size() + levels->size() - 1 >= breakable_roster_count) return false;
                 const auto old = std::ranges::find_if(view.actors,

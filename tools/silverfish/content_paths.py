@@ -12,6 +12,7 @@ _ITEM = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1_C")
 _ASSET = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1")
 _TABLE = re.compile(rf"{_ASSET_DIRECTORY}{_ASSET_NAME}\.{_ASSET_NAME}")
 _QUEST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
+_PLACED_PROP_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _LEVEL_ACTOR = re.compile(r"(/[A-Za-z0-9_/-]+)\.([A-Za-z0-9_-]+):PersistentLevel\.[A-Za-z0-9_-]+")
 TABLE_OBJECT_PATH_LIMIT = 180
 
@@ -45,6 +46,10 @@ def _actor_source_map(source: str) -> str | None:
 
 def quest_id(value: object) -> bool:
     return isinstance(value, str) and _QUEST.fullmatch(value) is not None and value.lower() != "none"
+
+
+def placed_prop_name(value: object) -> bool:
+    return isinstance(value, str) and value != "-" and _PLACED_PROP_NAME.fullmatch(value) is not None
 
 
 def table_object_path(path: object) -> bool:

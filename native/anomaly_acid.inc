@@ -144,7 +144,7 @@
         std::erase_if(actors, [world](const AcidActor& row) { return !acid_actor(row.actor, world); });
         if (std::ranges::any_of(actors, [actor](const AcidActor& row) { return row.actor.Get() == actor; })) return;
         auto id = (placed ? std::string{} : "spawned_") + RC::to_utf8_string(actor->GetFName().ToString());
-        if (id.size() > 96 || !breakable_token(id) || id.starts_with("spawned_") == placed ||
+        if (!placed_prop_name(id) || id.starts_with("spawned_") == placed ||
             actors.size() == (placed ? placed_acid_limit : dynamic_acid_limit) ||
             std::ranges::find(actors, id, &AcidActor::id) != actors.end())
         {
@@ -221,7 +221,7 @@
                 result.size() == placed_acid_limit) return false;
             const auto id = row.substr(0, colon);
             const auto phase = row[colon + 1];
-            if (!breakable_token(id) || (!result.empty() && result.back().id >= id) ||
+            if (!placed_prop_name(id) || (!result.empty() && result.back().id >= id) ||
                 (phase != 'a' && phase != 'f' && phase != 'e')) return false;
             AcidState state{std::string{id}, phase};
             if (id.starts_with("spawned_"))

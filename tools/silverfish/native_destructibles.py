@@ -1,6 +1,7 @@
 import re
 import time
 
+from .content_paths import placed_prop_name
 from .local_bridge import LocalCommandDeferred
 from .native_guest_drop_record import valid_id
 from .native_map_preflight import valid_campaign_package
@@ -14,8 +15,7 @@ MAX_ROSTER_BYTES = 30 * 1024
 MAX_BODY_BYTES = 2 * (MAX_ROSTER_BYTES + 1)
 _MAX_ACTORS = 512
 _MAX_ACTOR_ID = 384
-_ACTOR_ID = re.compile(r"[A-Za-z0-9_]{1,96}")
-_STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
+_STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.([A-Za-z0-9_-]{1,96}))?")
 
 
 def valid_roster(ids):
@@ -26,16 +26,16 @@ def valid_roster(ids):
         return False
     scopes = set()
     for actor in ids:
-        if _ACTOR_ID.fullmatch(actor):
+        if placed_prop_name(actor):
             continue
         match = _STREAM_ID.fullmatch(actor)
         if not match:
             return False
-        if actor.endswith(":PersistentLevel"):
+        if match[2] is None:
             if not valid_campaign_package(match[1]):
                 return False
             scopes.add(actor)
-        elif actor.rsplit(".", 1)[0] not in scopes:
+        elif not placed_prop_name(match[2]) or actor.rsplit(".", 1)[0] not in scopes:
             return False
     return True
 
@@ -48,7 +48,7 @@ def parse_streamed_retirements(raw):
         return None
     for actor in ids:
         match = _STREAM_ID.fullmatch(actor) if len(actor) <= _MAX_ACTOR_ID else None
-        if not match or actor.endswith(":PersistentLevel") or not valid_campaign_package(match[1]):
+        if not match or not placed_prop_name(match[2]) or not valid_campaign_package(match[1]):
             return None
     return ids
 

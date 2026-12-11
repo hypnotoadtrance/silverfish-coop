@@ -40,10 +40,9 @@
 
     bool placed_prop_identity(std::string_view id)
     {
-        if (id.size() <= 96 && breakable_token(id)) return true;
-        const auto dot = id.rfind('.');
-        return id.size() <= 384 && dot != id.npos && breakable_level_id(id.substr(0, dot)) &&
-            id.size() - dot - 1 <= 96 && breakable_token(id.substr(dot + 1), true);
+        if (placed_prop_name(id)) return true;
+        const auto path = silverfish::world_path::level_actor(id);
+        return path && placed_prop_name(path->leaf);
     }
 
     bool qualifying_fixed(U::UObject* object_actor, U::UWorld* world)

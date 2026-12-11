@@ -6,7 +6,7 @@ import math
 import re
 import time
 
-from .content_paths import actor_package, asset_name
+from .content_paths import actor_package, asset_name, placed_prop_name
 from .local_bridge import LocalCommandDeferred, SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
@@ -78,10 +78,8 @@ MAX_SENSORS = 256
 MAX_ANGLER_LAMPS = 32
 _MAX_ACID_POOLS = 64
 _MAX_DYNAMIC_ACID_SIZE = 4
-_ACID_STATE = re.compile(r"([A-Za-z0-9_]{1,96}):[afe]((?::[-.0-9,]+){3}(?::[0-9]{1,2}\.[0-9]{3})?)?")
+_ACID_STATE = re.compile(r"([^:]{1,96}):[afe]((?::[-.0-9,]+){3}(?::[0-9]{1,2}\.[0-9]{3})?)?")
 _ACID_VECTOR = re.compile(r"-?[0-9]{1,8}\.[0-9]{3}(?:,-?[0-9]{1,8}\.[0-9]{3}){2}")
-_PLACED_PROP_NAME = re.compile(r"[A-Za-z0-9_]{1,96}")
-_STREAMED_PROP_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}")
 
 
 def valid_acid_pools(states):
@@ -90,7 +88,7 @@ def valid_acid_pools(states):
     previous = ""
     for state in states:
         match = _ACID_STATE.fullmatch(state) if isinstance(state, str) else None
-        if not match or match[1] <= previous:
+        if not match or match[1] <= previous or not placed_prop_name(match[1]):
             return False
         identity, transform = match.groups()
         if identity.startswith("spawned_") != (transform is not None):
@@ -179,8 +177,8 @@ def valid_mobile_canisters(states):
             return False
         identity, _, phase = row.rpartition(":")
         if identity <= previous or phase not in ("0", "1", "2") or not (
-                _PLACED_PROP_NAME.fullmatch(identity) or
-                (actor_package(identity) and _STREAMED_PROP_NAME.fullmatch(identity.rsplit(".", 1)[-1]))):
+                placed_prop_name(identity) or
+                (actor_package(identity) and placed_prop_name(identity.rsplit(".", 1)[-1]))):
             return False
         size += len(row)
         previous = identity
@@ -579,9 +577,11 @@ def fixed_explosive_identity(area, path):
         return None
     level, _, leaf = path.rpartition(".")
     prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
-    if level == prefix and _PLACED_PROP_NAME.fullmatch(leaf):
+    if not placed_prop_name(leaf):
+        return None
+    if level == prefix:
         return leaf
-    if actor_package(path) not in (None, area) and _STREAMED_PROP_NAME.fullmatch(leaf):
+    if actor_package(path) not in (None, area):
         return path
     return None
 
