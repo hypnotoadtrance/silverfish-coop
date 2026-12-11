@@ -182,15 +182,15 @@ class MultiHost(Host):
         observation = self.members.match_pawns(self.last_game).get(role)
         return (observation.alias, observation.binding) if observation else ("", None)
 
-    def native_recipients(self, *, participants=None) -> dict[str, dict]:
-        return self.members.native_recipients(self.last_game, participants=participants)
+    def native_recipients(self) -> dict[str, dict]:
+        return self.members.native_recipients(self.last_game)
 
     def _public_roster(self):
-        participants = self.members.match_pawns(self.last_game)
-        names = {role: entry.binding.pawn for role, entry in participants.items()}
+        names = {}
+        recipients = self.members.native_recipients(self.last_game, pawn_names=names)
         if lead := self.last_game.get("pawns", {}).get("local", {}).get("name"):
             names["host"] = lead
-        return names, self.native_recipients(participants=participants)
+        return names, recipients
 
     def authoritative_pawns(self, roles: dict[str, str]) -> dict[str, dict]:
         if time.monotonic() - self.last_seen > POSITION_MAX_AGE:

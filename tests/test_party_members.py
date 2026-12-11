@@ -126,13 +126,25 @@ class PartyMembersTests(unittest.TestCase):
             second.member.character_id: {"role": "guest2", "alias": "guest", "pawn": self.two["pawn"], "connected": True},
         }
         self.assertEqual(self.party.native_recipients(reordered), expected)
-        self.assertEqual(self.party.native_recipients(reordered, participants=matched), expected)
+        pawn_names = {}
+        self.assertEqual(self.party.native_recipients(reordered, pawn_names=pawn_names), expected)
+        self.assertEqual(pawn_names, {"guest": self.one["pawn"], "guest2": self.two["pawn"]})
+        reordered["native_guest_save_members"][self.two["pawn"]]["state"] = "pending"
+        pawn_names = {}
+        self.assertEqual(self.party.native_recipients(reordered, pawn_names=pawn_names),
+                         {first.member.character_id: expected[first.member.character_id]})
+        self.assertEqual(pawn_names, {"guest": self.one["pawn"], "guest2": self.two["pawn"]})
+        reordered["native_guest_save_members"][self.two["pawn"]]["state"] = "bound"
         self.party.disconnect(second.member.guest_id)
         expected[second.member.character_id]["connected"] = False
-        self.assertEqual(self.party.native_recipients(reordered), expected)
+        pawn_names = {}
+        self.assertEqual(self.party.native_recipients(reordered, pawn_names=pawn_names), expected)
+        self.assertEqual(pawn_names, {"guest": self.one["pawn"], "guest2": self.two["pawn"]})
         reordered["pawns"]["guest2"]["location"][0] = float("nan")
         del expected[first.member.character_id]
-        self.assertEqual(self.party.native_recipients(reordered), expected)
+        pawn_names = {}
+        self.assertEqual(self.party.native_recipients(reordered, pawn_names=pawn_names), expected)
+        self.assertEqual(pawn_names, {"guest2": self.two["pawn"]})
         self.assertEqual(self.party.roles(), {"host": "host", "guest": self.first["character_id"],
                                               "guest2": self.second["character_id"]})
 

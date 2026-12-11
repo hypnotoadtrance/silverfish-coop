@@ -278,21 +278,19 @@ class PartyMembers:
             result[member.role] = PawnObservation(member.role, alias, binding, pawn)
         return result
 
-    def native_recipients(self, game: dict, *, participants=None) -> dict[str, dict]:
-        """Return bound recipient identities without copying unused pawn telemetry."""
-        if participants is None:
-            matches = ((member, alias, binding.pawn)
-                       for member, binding, alias, _, _, _ in self._matched_pawns(game, False))
-        else:
-            matches = ((member, observed.alias, observed.binding.pawn) for member in self.members
-                       if (observed := participants.get(member.role)) is not None)
+    def native_recipients(self, game: dict, *, pawn_names: dict[str, str] | None = None) -> dict[str, dict]:
+        """Return bound recipients and optionally collect all matched pawn names."""
         scopes = game.get("native_guest_save_members", {})
-        return {
-            member.character_id: {"role": member.role, "alias": alias, "pawn": pawn,
-                                  "connected": member.disconnected_at is None}
-            for member, alias, pawn in matches
-            if member.ready and scopes.get(pawn, {}).get("state") == "bound"
-        }
+        recipients = {}
+        for member, binding, alias, _, _, _ in self._matched_pawns(game, False):
+            pawn = binding.pawn
+            if pawn_names is not None:
+                pawn_names[member.role] = pawn
+            if member.ready and scopes.get(pawn, {}).get("state") == "bound":
+                recipients[member.character_id] = {
+                    "role": member.role, "alias": alias, "pawn": pawn, "connected": member.disconnected_at is None,
+                }
+        return recipients
 
     def _matched_pawns(self, game, include_expired):
         if not isinstance(game, dict):
