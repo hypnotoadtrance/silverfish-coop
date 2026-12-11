@@ -7,6 +7,7 @@ import uuid
 
 from . import party
 from .local_bridge import LocalCommandNotSubmitted
+from .resident_projection_retry import projection_binding
 
 
 PENDING = "native_quest_xp_pending"
@@ -147,7 +148,7 @@ class ResidentRewards:
 
 class GuestRewards:
     def __init__(self):
-        self.scope = None
+        self.binding = None
         self.task = None
         self.earned = None
         self.retry_after = 0
@@ -161,9 +162,10 @@ class GuestRewards:
 
     async def sync(self, client, active):
         scope = client.stock_interaction_scope() if active else None
-        if self.scope != scope:
+        binding = projection_binding(client, scope)
+        if self.binding != binding:
             await self.close()
-            self.scope = scope
+            self.binding = binding
         if self.task is not None:
             if not self.task.done():
                 return
@@ -171,21 +173,26 @@ class GuestRewards:
             self.task = None
             if self.earned is None:
                 self.retry_after = time.monotonic() + .75
-        if not scope or time.monotonic() < self.retry_after:
+        if binding is None or time.monotonic() < self.retry_after:
             return
-        session, visit, area, pawn = scope
+        session, visit, area, _ = scope
         character = client.invite["character_id"]
         frame = client.gameplay.get(FRAME)
-        if (not isinstance(frame, dict) or tuple(frame.get(key) for key in ("session", "visit", "map", "character")) !=
+        if (binding[1] != uuid.UUID(character).hex or not isinstance(frame, dict)
+                or tuple(frame.get(key) for key in ("session", "visit", "map", "character")) !=
                 (session, visit, area, character) or time.monotonic() - client.gameplay_seen >= 3):
             return
         earned = frame.get("earned")
         if type(earned) is not int or not 0 <= earned <= MAX_XP or (self.earned is not None and earned <= self.earned):
             return
-        self.task = asyncio.create_task(self._apply(client, session, visit, area, uuid.UUID(character).hex, pawn, earned))
+        self.task = asyncio.create_task(self._apply(client, binding, earned))
 
     @staticmethod
-    async def _apply(client, session, visit, area, save, pawn, earned):
+    async def _apply(client, binding, earned):
+        scope, save, _ = binding
+        if projection_binding(client, scope) != binding:
+            return None
+        session, visit, area, pawn = scope
         try:
             return await client.bridge.command(PROJECT, session, visit, area, save, pawn, str(earned),
                                                update_status=False, timeout=2)

@@ -199,6 +199,35 @@ class ResidentPackageJournalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([args[4] for args in commands], ["e" * 32, "f" * 32])
         self.assertEqual([args[7] for args in commands], [GUID, GUID])
 
+    async def test_guest_reapplies_pending_delivery_when_the_stock_connection_changes(self):
+        operation = "d" * 32
+        scope = ("b" * 32, "a" * 32, BLACK_MARKET, self.second_pawn)
+        frame = dict(zip(("session", "epoch", "map", "pawn"), scope),
+                     character=SECOND, operation=operation, item=self.item)
+        client = SimpleNamespace(stock_join_generation=1, stock_interaction_scope=lambda: scope,
+                                 invite={"character_id": SECOND}, last_game={"save_scope": "e" * 32},
+                                 gameplay_seen=time.monotonic(), gameplay={journal.FRAME: frame}, bridge=self.bridge)
+        view = journal.GuestDelivery()
+        await view.poll(client, True)
+        self.assertEqual(view.acknowledge(client), [self.second_pawn, operation])
+
+        client.stock_join_generation += 1
+        self.assertIsNone(view.acknowledge(client))
+
+        async def finish_on_old_connection(*args, **options):
+            client.stock_join_generation += 1
+            self.bridge.command.side_effect = None
+
+        self.bridge.command.side_effect = finish_on_old_connection
+        await view.poll(client, True)
+        self.assertIsNone(view.acknowledge(client))
+        await view.poll(client, True)
+        await view.poll(client, True)
+
+        self.assertEqual(view.acknowledge(client), [self.second_pawn, operation])
+        requests = self.bridge.command.await_args_list
+        self.assertEqual(requests, [requests[0]] * 3)
+
     def test_native_receipt_rejects_a_different_recipient_or_typed_class(self):
         token = "d" * 32
         command = ("f" * 32, journal.RESIDENT, "c" * 32, BLACK_MARKET, HOST, "1", "transfer",

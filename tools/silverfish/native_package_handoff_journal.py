@@ -10,6 +10,7 @@ from . import native_finite_shop, native_host_dig_live as dig, native_inventory,
 from .native_computer_board import MISSING_CONTACT
 from .native_downed_markers import character_id
 from .native_gold import valid_guid
+from .resident_projection_retry import projection_binding
 
 
 JOURNAL = "native_package_handoff_journal"
@@ -426,9 +427,10 @@ class GuestDelivery:
     def acknowledge(self, client):
         if self.applied is None:
             return None
-        scope, save, operation = self.applied
+        binding, operation = self.applied
+        scope = binding[0]
         frame = client.gameplay.get(FRAME)
-        if (client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == save
+        if (projection_binding(client, scope) == binding
                 and isinstance(frame, dict) and frame.get("operation") == operation):
             return [scope[-1], operation]
         return None
@@ -437,13 +439,14 @@ class GuestDelivery:
         if not active or time.monotonic() - client.gameplay_seen >= 3:
             return
         scope = client.stock_interaction_scope()
-        save = client.last_game.get("save_scope")
+        binding = projection_binding(client, scope)
         frame = client.gameplay.get(FRAME)
-        if not scope or not _token(save) or not isinstance(frame, dict):
+        if binding is None or not _token(binding[1]) or not isinstance(frame, dict):
             return
         session, epoch, area, pawn = scope
+        save = binding[1]
         operation, item = frame.get("operation"), frame.get("item")
-        delivery = scope, save, operation
+        delivery = binding, operation
         if (tuple(frame.get(key) for key in ("session", "epoch", "map", "pawn", "character")) !=
                 (session, epoch, area, pawn, client.invite.get("character_id")) or not _token(operation)
                 or not isinstance(item, dict) or self.applied == delivery
@@ -457,7 +460,7 @@ class GuestDelivery:
         except (OSError, RuntimeError, ValueError):
             self.retry = delivery, time.monotonic() + .5
             return
-        if client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == save:
+        if projection_binding(client, scope) == binding:
             self.applied = delivery
 
 

@@ -1,4 +1,6 @@
+import asyncio
 import tempfile
+import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -11,6 +13,38 @@ from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.party_members import PartyMembers
 from tools.silverfish.travel import CROSSROADS
+
+
+class GuestRewardRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_visit_rejoin_cannot_reuse_a_completed_quest_xp_reply(self):
+        owner = "96d75fab-3f2f-5e77-a484-0fa4bbbcc941"
+        save = owner.replace("-", "")
+        scope = ("1" * 32, "2" * 32, CROSSROADS, "exact pawn")
+        client = SimpleNamespace(
+            stock_join_generation=1, stock_interaction_scope=lambda: scope,
+            invite={"character_id": owner}, last_game={"save_scope": save}, gameplay_seen=time.monotonic(),
+            gameplay={native_rewards.FRAME: dict(zip(("session", "visit", "map"), scope[:3]),
+                                                 character=owner, earned=40)},
+            bridge=SimpleNamespace(command=AsyncMock(return_value=40)), control=Mock(),
+        )
+        rewards = native_rewards.GuestRewards()
+        self.addAsyncCleanup(rewards.close)
+        await rewards.sync(client, True)
+        await rewards.task
+
+        # The receipt is ready when the worker first sees the new connection.
+        client.stock_join_generation += 1
+        await rewards.sync(client, True)
+        self.assertIsNone(rewards.earned)
+        await asyncio.wait_for(rewards.task, .5)
+        await rewards.sync(client, True)
+        await rewards.sync(client, True)
+
+        commands = client.bridge.command.await_args_list
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertEqual(commands[1].args, (native_rewards.PROJECT, *scope[:3], save, scope[-1], "40"))
+        self.assertEqual(rewards.earned, 40)
 
 
 class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):

@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from . import party
 from .local_bridge import LocalCommandDeferred
+from .resident_projection_retry import projection_binding
 
 
 REPORT = "wallet-guest-report"
@@ -135,6 +136,11 @@ class _Projection(NamedTuple):
     sequence: int
     total: int
     debt: int | None
+    generation: int
+
+    @property
+    def binding(self):
+        return self.scope, self.save, self.generation
 
     @property
     def amounts(self):
@@ -170,6 +176,8 @@ class GuestWallet:
         self.projection_retry_after = 0.0
 
     async def _project_resident(self, client, projection):
+        if projection_binding(client, projection.scope) != projection.binding:
+            return .05
         try:
             await client.bridge.command(RESIDENT_SYNC, *projection.scope, projection.save, self.stream,
                                         *map(str, projection.amounts), timeout=2, update_status=False,
@@ -196,10 +204,10 @@ class GuestWallet:
             self.report = None
         scope = client.stock_interaction_scope()
         resident = client.last_game.get("native_resident_guest_status") is True
-        save = client.last_game.get("save_scope") if resident else None
+        binding = projection_binding(client, scope) if resident else (scope, None, 0)
         if self.projection_job is not None:
             pending, task = self.projection_job
-            if (pending.scope, pending.save) != (scope, save):
+            if pending.binding != binding:
                 await self._cancel_projection()
             elif task.done():
                 self.projection_job = None
@@ -209,10 +217,12 @@ class GuestWallet:
                 else:
                     self.projection = pending
         balance = client.gameplay.get("shared_wallet")
-        if (not scope or client.bridge.local_bridge is None or ACK not in client.gameplay
-                or resident and (not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save))
+        if (not scope or binding is None or client.bridge.local_bridge is None or ACK not in client.gameplay
                 or type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
                 or time.monotonic() - client.gameplay_seen >= 3):
+            return
+        _, save, generation = binding
+        if resident and (not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return
         session = scope[0]
         ack = client.gameplay[ACK]
@@ -227,14 +237,14 @@ class GuestWallet:
         debt = client.gameplay.get(DEBT)
         if type(debt) is not int or not MIN_CASH <= debt <= MAX_CASH:
             debt = None
-        projection = _Projection(scope, save, balance, sequence, total, debt)
+        projection = _Projection(scope, save, balance, sequence, total, debt, generation)
         if projection != self.projection:
             if resident:
                 if self.projection_job is None and time.monotonic() >= self.projection_retry_after:
                     task = asyncio.create_task(self._project_resident(client, projection))
                     self.projection_job = projection, task
-                # A new save must receive its first baseline before we read its local edits.
-                if self.projection is None or (self.projection.scope, self.projection.save) != (scope, save):
+                # A replacement stock connection needs its baseline before we read local edits.
+                if self.projection is None or self.projection.binding != binding:
                     return
             else:
                 try:
@@ -244,7 +254,8 @@ class GuestWallet:
                     client.control.event("native_guest_wallet_projection_deferred", reason=str(error))
                     return
                 self.projection = projection
-        if client.stock_interaction_scope() != scope:
+        if (client.stock_interaction_scope() != scope
+                or resident and projection_binding(client, scope) != binding):
             return
 
         game = client.bridge.snapshot() or client.last_game

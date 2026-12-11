@@ -176,6 +176,38 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wallet.projection.save, second)
         client.gameplay_action.assert_not_awaited()
 
+    async def test_same_visit_wallet_rejoin_applies_baseline_before_reporting_local_cash(self):
+        wallet = native_wallet.GuestWallet()
+        self.addAsyncCleanup(wallet.close)
+        scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
+        save = CHARACTER.replace("-", "")
+        game = {"native_resident_guest_status": True, "save_scope": save}
+        client = SimpleNamespace(
+            bridge=SimpleNamespace(local_bridge=object(), command=AsyncMock(), snapshot=lambda: game),
+            stock_interaction_scope=lambda: scope, stock_join_generation=1,
+            gameplay={"shared_wallet": 75, native_wallet.ACK: [wallet.stream, 1, 12],
+                      native_wallet.DEBT: 2_000_000},
+            gameplay_seen=time.monotonic(), last_game=game, gameplay_action=AsyncMock(), control=Mock(),
+        )
+        await wallet.sync(client)
+        await wallet.projection_job[1]
+        await wallet.sync(client)
+
+        client.stock_join_generation += 1
+        game[native_wallet.CHANGE] = (SESSION, wallet.stream, 2, 19)
+        await wallet.sync(client)
+        self.assertIsNone(wallet.report)
+        await wallet.projection_job[1]
+        game.pop(native_wallet.CHANGE)
+        await wallet.sync(client)
+        await wallet.sync(client)
+
+        commands = client.bridge.command.await_args_list
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertEqual(commands[1].args[-5:], (wallet.stream, "75", "1", "12", "2000000"))
+        client.gameplay_action.assert_not_awaited()
+
     async def test_resident_projection_is_bound_to_the_private_save_and_visit(self):
         wallet = native_wallet.GuestWallet()
         self.addAsyncCleanup(wallet.close)
