@@ -1,3 +1,4 @@
+import asyncio
 import time
 import unittest
 from pathlib import Path
@@ -84,9 +85,100 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
         await native_wallet.settle(host, bridge, CHARACTER, f"{SESSION}@{stream}@2@0", OPERATION)
         self.assertEqual(snapshot("guest"), (228, [stream, 2, 0]))
         self.assertIsNone(bridge._local_wallet)
+        self.assertEqual(host.party["economy"]["wallet"], 228)
+
+    async def test_delayed_resident_wallet_projection_leaves_other_guest_work_running(self):
+        wallet = native_wallet.GuestWallet()
+        self.addAsyncCleanup(wallet.close)
+        scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
+        save = CHARACTER.replace("-", "")
+        client = SimpleNamespace(
+            bridge=SimpleNamespace(local_bridge=object(), command=AsyncMock(), snapshot=dict),
+            stock_interaction_scope=lambda: scope, gameplay={"shared_wallet": 60, native_wallet.ACK: []},
+            gameplay_seen=time.monotonic(), last_game={"native_resident_guest_status": True, "save_scope": save},
+            gameplay_action=AsyncMock(), control=Mock(),
+        )
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def command(*_args, **_options):
+            started.set()
+            await release.wait()
+
+        client.bridge.command.side_effect = command
+        tick = asyncio.create_task(wallet.sync(client))
+        try:
+            await asyncio.wait_for(started.wait(), .5)
+            self.assertTrue(tick.done(), "The gameplay pass is waiting on a wallet receipt")
+            client.gameplay = {"shared_wallet": 65, native_wallet.ACK: []}
+            for _ in range(3):
+                await asyncio.wait_for(wallet.sync(client), .2)
+            client.bridge.command.assert_awaited_once()
+        finally:
+            release.set()
+            await tick
+
+        await wallet.projection_job[1]
+        await wallet.sync(client)
+        await wallet.projection_job[1]
+        await wallet.sync(client)
+        self.assertEqual([call.args[6:8] for call in client.bridge.command.await_args_list],
+                         [(wallet.stream, "60"), (wallet.stream, "65")])
+
+    async def test_unchanged_resident_wallet_rebinds_when_the_private_save_changes(self):
+        wallet = native_wallet.GuestWallet()
+        self.addAsyncCleanup(wallet.close)
+        scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
+        first, second = "d" * 32, "e" * 32
+        client = SimpleNamespace(
+            bridge=SimpleNamespace(local_bridge=object(), command=AsyncMock(), snapshot=dict),
+            stock_interaction_scope=lambda: scope, gameplay={"shared_wallet": 75, native_wallet.ACK: []},
+            gameplay_seen=time.monotonic(), last_game={"native_resident_guest_status": True, "save_scope": first},
+            gameplay_action=AsyncMock(), control=Mock(),
+        )
+
+        for save in (first, second):
+            client.last_game = {**client.last_game, "save_scope": save}
+            await wallet.sync(client)
+            await asyncio.sleep(0)
+            await wallet.sync(client)
+
+        self.assertEqual([call.args[5] for call in client.bridge.command.await_args_list], [first, second])
+
+    async def test_replaced_save_cancels_pending_wallet_projection_and_ignores_its_stock_report(self):
+        wallet = native_wallet.GuestWallet()
+        self.addAsyncCleanup(wallet.close)
+        scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
+        first, second = "d" * 32, "e" * 32
+        old = {"native_resident_guest_status": True, "save_scope": first,
+               native_wallet.CHANGE: (SESSION, wallet.stream, 1, 7)}
+        client = SimpleNamespace(
+            bridge=SimpleNamespace(local_bridge=object(), command=AsyncMock(), snapshot=lambda: old),
+            stock_interaction_scope=lambda: scope, gameplay={"shared_wallet": 75, native_wallet.ACK: []},
+            gameplay_seen=time.monotonic(), last_game={**old},
+            gameplay_action=AsyncMock(), control=Mock(),
+        )
+        entered = asyncio.Event()
+
+        async def apply(*args, **_options):
+            if args[5] == first:
+                entered.set()
+                await asyncio.Future()
+
+        client.bridge.command.side_effect = apply
+        await wallet.sync(client)
+        outgoing = wallet.projection_job[1]
+        await asyncio.wait_for(entered.wait(), .5)
+        client.last_game = {**old, "save_scope": second}
+        await wallet.sync(client)
+        self.assertTrue(outgoing.cancelled())
+        await wallet.projection_job[1]
+        await wallet.sync(client)
+        self.assertEqual(wallet.projection.save, second)
+        client.gameplay_action.assert_not_awaited()
 
     async def test_resident_projection_is_bound_to_the_private_save_and_visit(self):
         wallet = native_wallet.GuestWallet()
+        self.addAsyncCleanup(wallet.close)
         scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
         private_save = CHARACTER.replace("-", "")
         client = SimpleNamespace(
@@ -99,9 +191,10 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.command.assert_not_awaited()
         client.last_game["save_scope"] = private_save
         await wallet.sync(client)
+        await asyncio.sleep(0)
         client.bridge.command.assert_awaited_once_with(native_wallet.RESIDENT_SYNC, *scope, private_save,
                                                        wallet.stream, "60", "0", "0", "2000000",
-                                                       timeout=2, update_status=False)
+                                                       timeout=2, update_status=False, skip_if_busy=True)
 
     def test_resident_reply_refuses_another_pawn_or_scope(self):
         fields = (OPERATION, native_wallet.RESIDENT_REPORT, OBSERVATORY, "exact pawn", CHARACTER,

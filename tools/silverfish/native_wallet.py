@@ -5,8 +5,10 @@ import contextlib
 import re
 import time
 import uuid
+from typing import NamedTuple
 
 from . import party
+from .local_bridge import LocalCommandDeferred
 
 
 REPORT = "wallet-guest-report"
@@ -107,12 +109,17 @@ async def settle(host, bridge, character, target, operation):
     if (type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
             or accepted < sequence or accepted == sequence and applied != total):
         raise RuntimeError("The stock wallet did not verify its guest report")
-    if resident and host.last_game.get("sequence", 0) <= status_sequence:
-        # Publish the verified balance with the ACK until a later stock sample replaces it.
-        host.last_game = bridge.remember_local_wallet(host.last_game, {
-            "map": area, "native_wallet": balance, "sequence": status_sequence,
-        })
-    host.party["economy"].update(wallet=balance, native_wallet_active=True)
+    current_balance = balance
+    if resident:
+        if host.last_game.get("sequence", 0) <= status_sequence:
+            # Publish the verified balance with the ACK until a later stock sample replaces it.
+            host.last_game = bridge.remember_local_wallet(host.last_game, {
+                "map": area, "native_wallet": balance, "sequence": status_sequence,
+            })
+        else:
+            current_balance = host.last_game.get("native_wallet")
+    if type(current_balance) is int and MIN_CASH <= current_balance <= MAX_CASH:
+        host.party["economy"].update(wallet=current_balance, native_wallet_active=True)
     receipt = [stream, accepted, applied]
     if host.guest_wallet_receipts.get(character) != receipt:
         host.guest_wallet_receipts[character] = receipt
@@ -121,20 +128,58 @@ async def settle(host, bridge, character, target, operation):
     return {ACK: receipt}
 
 
+class _Projection(NamedTuple):
+    scope: tuple[str, str, str, str]
+    save: str | None
+    balance: int
+    sequence: int
+    total: int
+    debt: int | None
+
+    @property
+    def amounts(self):
+        values = self.balance, self.sequence, self.total
+        return values if self.debt is None else (*values, self.debt)
+
+
 class GuestWallet:
     def __init__(self):
         self.stream = uuid.uuid4().hex
         self.projection = None
+        self.projection_job = None
+        self.projection_retry_after = 0.0
         self.report = None
         self.last_report = None
         self.retry_after = 0.0
 
     async def close(self):
+        await self._cancel_projection()
         if self.report is not None:
             self.report.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.report
             self.report = None
+
+    async def _cancel_projection(self):
+        if self.projection_job is not None:
+            _, task = self.projection_job
+            self.projection_job = None
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self.projection_retry_after = 0.0
+
+    async def _project_resident(self, client, projection):
+        try:
+            await client.bridge.command(RESIDENT_SYNC, *projection.scope, projection.save, self.stream,
+                                        *map(str, projection.amounts), timeout=2, update_status=False,
+                                        skip_if_busy=True)
+        except LocalCommandDeferred:
+            return .05
+        except (OSError, RuntimeError, ValueError) as error:
+            client.control.event("native_guest_wallet_projection_deferred", reason=str(error))
+            return .5
+        return 0.0
 
     async def _send(self, client, change):
         session, _, sequence, _ = change
@@ -150,8 +195,22 @@ class GuestWallet:
             await self.report
             self.report = None
         scope = client.stock_interaction_scope()
+        resident = client.last_game.get("native_resident_guest_status") is True
+        save = client.last_game.get("save_scope") if resident else None
+        if self.projection_job is not None:
+            pending, task = self.projection_job
+            if (pending.scope, pending.save) != (scope, save):
+                await self._cancel_projection()
+            elif task.done():
+                self.projection_job = None
+                delay = await task
+                if delay:
+                    self.projection_retry_after = time.monotonic() + delay
+                else:
+                    self.projection = pending
         balance = client.gameplay.get("shared_wallet")
         if (not scope or client.bridge.local_bridge is None or ACK not in client.gameplay
+                or resident and (not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save))
                 or type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
                 or time.monotonic() - client.gameplay_seen >= 3):
             return
@@ -163,33 +222,34 @@ class GuestWallet:
             if (type(sequence) is not int or not 0 < sequence <= MAX_TOTAL
                     or type(total) is not int or abs(total) > MAX_TOTAL):
                 return
-        if self.projection and self.projection[0][0] == session and sequence < self.projection[2]:
+        if self.projection and self.projection.scope[0] == session and sequence < self.projection.sequence:
             return
         debt = client.gameplay.get(DEBT)
         if type(debt) is not int or not MIN_CASH <= debt <= MAX_CASH:
             debt = None
-        projection = scope, balance, sequence, total, debt
+        projection = _Projection(scope, save, balance, sequence, total, debt)
         if projection != self.projection:
-            amounts = (balance, sequence, total) if debt is None else (balance, sequence, total, debt)
-            try:
-                game = client.last_game
-                if game.get("native_resident_guest_status") is True:
-                    save = game.get("save_scope")
-                    if not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save):
-                        return
-                    await client.bridge.command(RESIDENT_SYNC, *scope, save, self.stream, *map(str, amounts),
+            if resident:
+                if self.projection_job is None and time.monotonic() >= self.projection_retry_after:
+                    task = asyncio.create_task(self._project_resident(client, projection))
+                    self.projection_job = projection, task
+                # A new save must receive its first baseline before we read its local edits.
+                if self.projection is None or (self.projection.scope, self.projection.save) != (scope, save):
+                    return
+            else:
+                try:
+                    await client.bridge.command(SYNC, session, self.stream, *map(str, projection.amounts),
                                                 timeout=2, update_status=False)
-                else:
-                    await client.bridge.command(SYNC, session, self.stream, *map(str, amounts),
-                                                timeout=2, update_status=False)
-            except (OSError, RuntimeError, ValueError) as error:
-                client.control.event("native_guest_wallet_projection_deferred", reason=str(error))
-                return
-            self.projection = projection
+                except (OSError, RuntimeError, ValueError) as error:
+                    client.control.event("native_guest_wallet_projection_deferred", reason=str(error))
+                    return
+                self.projection = projection
         if client.stock_interaction_scope() != scope:
             return
 
         game = client.bridge.snapshot() or client.last_game
+        if resident and game.get("save_scope") != save:
+            return
         if (change := game.get(CHANGE)) and change[:2] == (session, self.stream) and change[2] > sequence:
             if self.report is None and (change != self.last_report or time.monotonic() >= self.retry_after):
                 self.last_report = change
