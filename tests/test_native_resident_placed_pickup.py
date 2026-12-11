@@ -714,6 +714,56 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.last_seen -= 2
         self.assertIsNone(self.worker.quest_frame(self.host))
 
+    async def test_missing_quest_census_preserves_only_recent_unclaimed_sources_in_the_exact_visit(self):
+        area = SMUGGLER
+        alternate = HANDOFF_SOURCE.replace("_C_1", "_C_2")
+        key = native_loose_pickup.QUEST_SOURCES
+        game = self.host.last_game
+        game.update(map=area, pawns={"local": {"name": HANDOFF_PAWN}})
+        game[key] = {HANDOFF_STREAM: HANDOFF, alternate: HANDOFF}
+        self.host.last_seen = 100.
+        snapshots = gameplay_snapshot.HostSnapshots()
+
+        def snapshot(base, frame):
+            return snapshots.encode(OWNER, OWNER, base, {
+                "zone_epoch": EPOCH, "zone": area, "viewer_role": "guest", "travel_in_progress": False,
+                "gameplay": {native_loose_pickup.QUEST_FRAME: frame},
+            }, field_updates=gameplay_snapshot.DEVICE_STATE_LEVEL)
+
+        with patch.object(pickup.time, "monotonic", return_value=100.):
+            frame = self.worker.quest_frame(self.host)
+            self.assertEqual(frame["items"], game[key])
+            revision = snapshot("", frame)[gameplay_snapshot.REVISION]
+
+        del game[key]
+        self.host.last_seen = 100.4
+        with patch.object(pickup.time, "monotonic", return_value=100.4):
+            retained = self.worker.quest_frame(self.host)
+            self.assertEqual(retained, frame)
+            delta = snapshot(revision, retained)
+            self.assertEqual(delta[gameplay_snapshot.REVISION], revision)
+            self.assertEqual(delta[gameplay_snapshot.DELTA], {"changed": {}, "removed": []})
+            self.host.party[native_loose_pickup.STATE] = {HANDOFF_STREAM: {"mode": 2}}
+            self.assertEqual(self.worker.quest_frame(self.host),
+                             {"map": area, "epoch": EPOCH, "items": {alternate: HANDOFF}})
+            with patch.dict(game, save_scope="9" * 32):
+                self.assertIsNone(self.worker.quest_frame(self.host))
+            game[key] = {}
+            self.assertEqual(self.worker.quest_frame(self.host), {"map": area, "epoch": EPOCH, "items": {}})
+            del game[key]
+            self.assertEqual(self.worker.quest_frame(self.host), {"map": area, "epoch": EPOCH, "items": {}})
+
+        game[key] = {alternate: HANDOFF}
+        self.host.last_seen = 101.
+        with patch.object(pickup.time, "monotonic", return_value=101.):
+            self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
+        del game[key]
+        self.host.last_seen = 102.6
+        with patch.object(pickup.time, "monotonic", return_value=102.6):
+            self.assertIsNone(self.worker.quest_frame(self.host))
+            self.host.zone_epoch = NEXT_EPOCH
+            self.assertIsNone(self.worker.quest_frame(self.host))
+
     async def test_streamed_quest_pickup_retries_the_same_press_after_host_visibility_returns(self):
         guest = f"Player_FP_C {HANDOFF_LEVEL}.Player_FP_C_1"
         self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN},

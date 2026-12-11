@@ -330,6 +330,7 @@ class HostClaims:
         self._replays = OrderedDict()
         self._lock = asyncio.Lock()
         self._publication = None
+        self._quest_census = None
         self._stock_visit = None
         self._stock_revision = 0
         self._stock_respawns = {}
@@ -458,10 +459,21 @@ class HostClaims:
         if not visit or host.transitioning or host.native_checkpoint_unsafe:
             return None
         _, epoch, area, _ = visit
-        sources = host.last_game.get(native_loose_pickup.QUEST_SOURCES)
-        if (not isinstance(sources, dict) or len(sources) > native_loose_pickup.RESIDENT_QUEST_LIMIT
-                or time.monotonic() - host.last_seen >= _QUEST_MAX_AGE):
+        now = time.monotonic()
+        if now - host.last_seen >= _QUEST_MAX_AGE:
             return None
+        sources = host.last_game.get(native_loose_pickup.QUEST_SOURCES)
+        if sources is not None:
+            if not isinstance(sources, dict) or len(sources) > native_loose_pickup.RESIDENT_QUEST_LIMIT:
+                return None
+            self._quest_census = visit, host.last_seen, sources
+        else:
+            # A missing observation can mean the level actor index is still
+            # rebuilding. A complete empty census takes effect immediately.
+            census = self._quest_census
+            if census is None or census[0] != visit or now - census[1] >= _QUEST_MAX_AGE:
+                return None
+            sources = census[2]
         ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
         return {"map": area, "epoch": epoch, "items": {
             source: row for source, row in sources.items()
