@@ -10,6 +10,7 @@ from .content_paths import LEVEL_ACTOR_PATH_LIMIT, actor_package, asset_name, pl
 from .local_bridge import LocalCommandDeferred, SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import projection_binding
 
 
 KEY = "native_anomaly_cues"
@@ -198,10 +199,10 @@ async def _project_resident_roster(playback, client, visit, action, view, states
     if not isinstance(states, list) or len(states) > MAX_SENSORS:
         return
     session, epoch, area, pawn = visit
-    save_scope = client.last_game.get("save_scope")
-    if not valid_id(save_scope):
+    binding = projection_binding(client, visit)
+    if binding is None or not valid_id(save_scope := binding[1]):
         return
-    fingerprint = visit, save_scope, tuple(states)
+    fingerprint = binding, tuple(states)
     if playback.applied == fingerprint or (
             playback.retry and playback.retry[0] == fingerprint and time.monotonic() < playback.retry[1]):
         return
@@ -215,7 +216,7 @@ async def _project_resident_roster(playback, client, visit, action, view, states
         return
     except (OSError, ValueError, RuntimeError):
         updated = {}
-    if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
+    if projection_binding(client, visit) != binding:
         return
     if updated.get(view) == {"map": area, "epoch": epoch}:
         playback.applied = fingerprint

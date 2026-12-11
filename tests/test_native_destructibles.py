@@ -5,13 +5,92 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_destructibles, runtime, service
+from tools.silverfish import (
+    native_anomaly_effects, native_destructibles, native_drum_fire, native_exit_walls, native_loot, native_stock_switch,
+    runtime, service,
+)
 from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.native_destructibles import Playback, RESIDENT_COMMAND, resident_reply, valid_roster
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
 class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persistent_world_views_reapply_after_a_stock_rejoin_with_the_same_pawn_name(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        pawn = "Player_FP_C guest"
+        visit = session, epoch, CROSSROADS, pawn
+        room = "/Coop-Pack/Maps/Warehouse.Warehouse:PersistentLevel"
+        door = ("stream:BasicDoor_Master_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_Office."
+                "CrossRoads_Office:PersistentLevel.BasicDoor_Master_C_7")
+        actor = "Prop_TV_01_C " + room + ".Prop_TV_01_C_1"
+        device = {"powered": True, "media": "TV.mov", "angles": [0, 0, 0], "panel": "-", "lights": {},
+                  native_stock_switch.OBSERVED: 4, native_stock_switch.MEDIA_ORIGIN: 1000}
+        frame = {"map": CROSSROADS, "epoch": epoch}
+        connected = {**frame, "state": "connected", "sequence": 10, "save_scope": save}
+
+        def connected_client(ack):
+            bridge = SimpleNamespace(command=AsyncMock(return_value=ack))
+            client = service.Client(Mock(), SimpleNamespace(address=("127.0.0.1", 7780)),
+                                    {"native_zones": True}, bridge)
+            client.host_session, client.zone_epoch, client.expected_zone = visit[:3]
+            client.stock_interaction_scope = Mock(return_value=visit)
+            client.gameplay_seen = time.monotonic()
+            client._complete_game_link(connected)
+            return client, bridge.command
+
+        receipt = {"map": CROSSROADS, "epoch": epoch}
+        cases = (
+            (Playback().project_resident, {**frame, "actors": [], "retired": [room + ".Plank_C_1"]},
+             {"native_destructible_view": receipt}),
+            (native_anomaly_effects.AcidPoolPlayback().project_resident, {**frame, "actors": ["AcidPool_BP_C_1:f"]},
+             {native_anomaly_effects.ACID_POOL_VIEW: receipt}),
+            (native_drum_fire.ResidentPlayback().project, {**frame, "revision": 1, "fields": []},
+             {native_drum_fire.VIEW: receipt}),
+            (native_exit_walls.Playback().project, {**frame, "shapes": "0,0,0,100,100,100,0,0,0"},
+             {native_exit_walls.KEY: True}),
+            (native_loot.CrateUnlockView().project, {"visit": epoch, "actors": [door]},
+             {native_loot.CRATE_UNLOCKS: [door]}),
+        )
+        for project, data, ack in cases:
+            with self.subTest(view=type(project.__self__).__name__):
+                client, command = connected_client(ack)
+                await project(client, data, visit)
+                client.stock_interaction_scope.return_value = None
+                await project(client, data, visit)
+                client.stock_interaction_scope.return_value = visit
+                await project(client, data, visit)
+                self.assertEqual(command.await_count, 1)
+
+                client._complete_game_link({**connected, "sequence": 12})
+
+                def late_reply(*args, **options):
+                    client._complete_game_link({**connected, "sequence": 14})
+                    return ack
+
+                command.side_effect = late_reply
+                await project(client, data, visit)
+                self.assertEqual(command.await_count, 2)
+                command.side_effect = None
+                await project(client, data, visit)
+                await project(client, data, visit)
+                self.assertEqual(command.await_count, 3)
+
+        with self.subTest(view="media"):
+            switch = native_stock_switch.GuestView()
+            switch.note_media_clock({"zone": CROSSROADS, "zone_epoch": epoch, native_stock_switch.MEDIA_CLOCK: 1400},
+                                    time.monotonic())
+            before = {**connected, runtime.NATIVE_RESIDENT_GUEST_STATUS: True,
+                      native_stock_switch.KEY: {actor: device}, "pawns": {"local": {"name": pawn}}}
+            client, command = connected_client({**before, "sequence": 20, service.native_stock_door.LOCAL_SCOPE: pawn})
+            client._complete_game_link(before)
+            media_frame = {**frame, "switches": {actor: device}}
+            client.last_game = await switch.project_resident(client, media_frame)
+            await switch.project_resident(client, media_frame)
+            command.assert_awaited_once()
+            client._complete_game_link({**before, "sequence": 20})
+            await switch.project_resident(client, media_frame)
+            self.assertEqual(command.await_count, 2)
+
     def test_stream_actor_needs_its_exact_scope_marker(self):
         level = "/Coop-Pack/Maps/Dock-Instance.Red-Dock:PersistentLevel"
         persistent = "Mod-Plank_C_1"

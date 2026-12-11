@@ -7499,6 +7499,7 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
 class Client:
     departure_offer: tuple[str, str] | None = None
     departure_ready: tuple[str, str] | None = None
+    stock_join_generation = 0
 
     map_package_check: tuple[tuple[str, str, str], str, str, asyncio.Task] | None = None
 
@@ -7939,6 +7940,9 @@ class Client:
         self.source_fade = None
         self.game_visit = (self.host_session, self.zone_epoch, self.expected_zone) if self.invite.get("native_zones") else None
         if self.game_visit is not None:
+            # Native world views clear on a new stock connection, even when the
+            # destination, save scope, and pawn name all happen to be reused.
+            self.stock_join_generation += 1
             self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()
 

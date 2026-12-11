@@ -5,6 +5,7 @@ import time
 
 from .local_bridge import LocalCommandDeferred
 from .native_guest_drop_record import valid_id
+from .resident_projection_retry import projection_binding
 
 
 KEY = "native_drum_fire"
@@ -85,16 +86,16 @@ class ResidentPlayback:
         self.retry = None
 
     async def project(self, client, frame, visit):
-        if (visit is None or visit != client.stock_interaction_scope() or type(frame) is not dict
+        lease = projection_binding(client, visit)
+        if (lease is None or type(frame) is not dict
                 or time.monotonic() - client.gameplay_seen >= 3):
             return
         session, epoch, area, pawn = visit
         revision, fields = frame.get("revision"), frame.get("fields")
-        scope = client.last_game.get("save_scope")
+        scope = lease[1]
         if (not valid_id(scope) or (area, epoch) != (frame.get("map"), frame.get("epoch"))
                 or type(revision) is not int or not 0 < revision <= _MAX_REVISION or not _fields(fields)):
             return
-        lease = visit, scope
         if self.applied and self.applied[0] == lease and revision <= self.applied[1]:
             return
         key = lease, revision
@@ -108,7 +109,7 @@ class ResidentPlayback:
             return
         except (OSError, ValueError, RuntimeError):
             result = {}
-        if visit != client.stock_interaction_scope() or scope != client.last_game.get("save_scope"):
+        if projection_binding(client, visit) != lease:
             return
         if result.get(VIEW) == {"map": area, "epoch": epoch}:
             self.applied, self.retry = key, None

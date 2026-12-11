@@ -1,4 +1,9 @@
-"""Pace repeated local projection when a streamed actor is unavailable."""
+"""Bind local world projection to the current stock connection and save."""
+
+
+def projection_binding(client, visit):
+    if visit is not None and client.stock_interaction_scope() == visit:
+        return visit, client.last_game.get("save_scope"), getattr(client, "stock_join_generation", 0)
 
 
 class ProjectionRetry:

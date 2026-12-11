@@ -5,6 +5,7 @@ from .content_paths import placed_prop_name
 from .local_bridge import LocalCommandDeferred
 from .native_guest_drop_record import valid_id
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import projection_binding
 
 KEY = "native_destructible_roster"
 OVERFLOW_KEY = "native_destructible_overflow"
@@ -149,7 +150,8 @@ class Playback:
         self.retry = None
 
     async def project_resident(self, client, frame, visit, *, overflow=None):
-        if visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict):
+        binding = projection_binding(client, visit)
+        if binding is None or not isinstance(frame, dict):
             return
         session, epoch, area, pawn = visit
         ids = frame.get("actors")
@@ -161,13 +163,13 @@ class Playback:
             if (not isinstance(overflow, dict) or (overflow.get("map"), overflow.get("epoch")) != (area, epoch)
                     or not isinstance(extra := overflow.get("actors"), list) or not 0 < len(extra) <= _MAX_ACTORS):
                 return
-        save_scope = client.last_game.get("save_scope")
+        save_scope = binding[1]
         if not valid_id(save_scope):
             return
         retired = frame.get("retired", [])
         if not isinstance(retired, list) or len(retired) > _MAX_ACTORS:
             return
-        fingerprint = visit, save_scope, tuple(ids), tuple(extra), tuple(retired)
+        fingerprint = binding, tuple(ids), tuple(extra), tuple(retired)
         if (self.applied == fingerprint
                 or self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]
                 or not valid_roster(ids)):
@@ -196,7 +198,7 @@ class Playback:
         except (OSError, ValueError, RuntimeError):
             self.retry = fingerprint, time.monotonic() + .25
             raise
-        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
+        if projection_binding(client, visit) != binding:
             return
         if result.get("native_destructible_view") == {"map": area, "epoch": epoch}:
             self.applied, self.retry = fingerprint, None

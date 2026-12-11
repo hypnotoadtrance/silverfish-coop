@@ -11,6 +11,7 @@ from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_ar
                             runtime_crate, valid_lid_angle, valid_loot_trait_calls)
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
+from .resident_projection_retry import projection_binding
 
 
 CRATE = LEGACY_CRATE
@@ -1036,10 +1037,11 @@ class CrateUnlockView:
         self.stream_generation = 0
 
     async def project(self, client, frame, visit):
-        if visit is None or client.stock_interaction_scope() != visit or (frame is None and not self.applied):
+        scope = projection_binding(client, visit)
+        if scope is None or (frame is None and not self.applied):
             return
         session, epoch, area, pawn = visit
-        save = client.last_game.get("save_scope")
+        save = scope[1]
         if not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save):
             return
         if frame is None:
@@ -1047,7 +1049,6 @@ class CrateUnlockView:
         elif (not isinstance(frame, dict) or frame.get("visit") != epoch
                 or not isinstance(actors := frame.get("actors"), list) or len(actors) > 128):
             return
-        scope = visit, save
         if self.scope != scope:
             self.scope, self.applied, self.next_projection, self.next_actor = scope, set(), 0.0, 0
             self.stream_generation = 0
@@ -1081,7 +1082,7 @@ class CrateUnlockView:
             reply = await client.bridge.command(LOCKPICK_PROJECT, *prefix, *batch, timeout=2, update_status=False)
         except (OSError, RuntimeError, ValueError):
             return
-        if client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save:
+        if projection_binding(client, visit) == scope:
             self.applied.update(reply[CRATE_UNLOCKS])
 
 

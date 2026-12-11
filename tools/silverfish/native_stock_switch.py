@@ -8,7 +8,7 @@ from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
 from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_map_preflight import valid_campaign_package
-from .resident_projection_retry import ProjectionRetry
+from .resident_projection_retry import ProjectionRetry, projection_binding
 
 
 TAG = "native-stock-switch"
@@ -321,20 +321,20 @@ class GuestView:
     async def project_resident(self, client, frame, *, sequence=None, exact_actor=None, receipt_clock=None):
         game = client.last_game
         visit = client.stock_interaction_scope()
-        if visit is None or not isinstance(frame, dict) or game.get("native_resident_guest_status") is not True:
+        scope = projection_binding(client, visit)
+        if scope is None or not isinstance(frame, dict) or game.get("native_resident_guest_status") is not True:
             return game
         session, epoch, area, pawn = visit
-        save = game.get("save_scope")
+        save = scope[1]
         if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
                 # The host roster and immediate receipts each have their own bound.
                 or not isinstance(rows := frame.get("switches"), dict) or len(rows) > 2 * _MAX_POWER_ROWS
                 or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return game
         self._visit(area, epoch)
-        projection_scope = visit, save
-        if self.projection_retry.scope != projection_scope:
+        if self.projection_retry.scope != scope:
             self.media_with_playhead.clear()
-        self.projection_retry.bind(projection_scope)
+        self.projection_retry.bind(scope)
         now = time.monotonic()
         acknowledgement = sequence if isinstance(sequence, str) and sequence.isdecimal() else "-"
         context = "@".join((session, epoch, save, pawn))
@@ -407,12 +407,12 @@ class GuestView:
             reply = await client.bridge.command(RESIDENT_PROJECT, *args, update_status=False, **options)
         except LocalCommandDeferred:
             return client.last_game
-        if client.last_game is not game or client.stock_interaction_scope() != visit:
+        if client.last_game is not game or projection_binding(client, visit) != scope:
             return client.last_game
         if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
             return game
         retired = reply.get("retired_switches", ())
-        if self.projection_retry.scope == projection_scope:
+        if self.projection_retry.scope == scope:
             if next_cursor is not None:
                 self.project_cursor = next_cursor
             unavailable = reply.get("unavailable_switches", ())
