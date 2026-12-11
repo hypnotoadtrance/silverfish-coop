@@ -341,20 +341,20 @@ namespace
         return true;
     }
 
-    bool named_object(RC::StringViewType name, bool allow_hyphens = false)
+    constexpr bool named_object(RC::StringViewType name)
     {
-        return !name.empty() && name.size() <= 96 && std::ranges::all_of(name, [allow_hyphens](auto c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                (c >= '0' && c <= '9') || c == '_' || (allow_hyphens && c == '-');
-        });
+        return !name.empty() && name.size() <= 96 && name != STR("-") &&
+            std::ranges::all_of(name, silverfish::content_paths::asset_token<RC::StringViewType::value_type>);
     }
 
-    std::optional<RC::StringViewType> saved_bed_name(RC::StringViewType bed, RC::StringViewType level)
+    constexpr std::optional<RC::StringViewType> saved_bed_name(RC::StringViewType bed, RC::StringViewType level)
     {
-        const auto split = bed.find(STR('-'));
-        if (bed.size() > 160 || split == bed.npos || split + 1 >= bed.size() || !bed.ends_with(STR('-')) ||
-            bed.substr(split + 1, bed.size() - split - 2) != level || !named_object(bed.substr(0, split))) return {};
-        return bed.substr(0, split);
+        if (level.empty() || bed.size() > 160 || bed.size() <= level.size() + 2 || !bed.ends_with(STR('-')))
+            return {};
+        const auto split = bed.size() - level.size() - 2;
+        const auto name = bed.substr(0, split);
+        if (bed[split] != STR('-') || bed.substr(split + 1, level.size()) != level || !named_object(name)) return {};
+        return name;
     }
 
     bool streamed_bed_path(RC::StringViewType path, RC::StringViewType map)
@@ -366,7 +366,7 @@ namespace
         if (path.size() > 256 || level == path.npos || dot == owner.npos) return false;
         const auto package = owner.substr(0, dot);
         return package != map && silverfish::world_path::package(package) &&
-            named_object(owner.substr(dot + 1), true) && named_object(path.substr(level + separator.size()));
+            named_object(owner.substr(dot + 1)) && named_object(path.substr(level + separator.size()));
     }
 
     bool visible_level_actor(Unreal::UObject* actor, Unreal::UObject* world)

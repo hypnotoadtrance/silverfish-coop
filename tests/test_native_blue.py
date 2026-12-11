@@ -58,35 +58,37 @@ class BlueCubeTests(unittest.TestCase):
         self.assertEqual(native_blue.ledger(restored)["spent"], {guid: "arrived"})
 
     def test_mounted_bed_uses_full_package_and_exact_persistent_actor(self):
-        destination = "/CoopPack/Maps/Shelter"
-        actor = f"BP_CustomSavePoint_C {destination}.Shelter:PersistentLevel.CampBed_2"
-        bed = "CampBed_2-Shelter-"
-        self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter", bed, actor))
+        destination = "/CoopPack/Maps/Shelter-West"
+        actor = f"BP_CustomSavePoint_C {destination}.Shelter-West:PersistentLevel.Camp-Bed_2"
+        bed = "Camp-Bed_2-Shelter-West-"
+        self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter-West", bed, actor))
         self.assertEqual(native_blue.saved_rest(destination, bed), {"destination": destination, "bed": bed})
         self.assertTrue(native_blue.valid_rest(destination, OBSERVATORY, native_blue.BED_IDS[OBSERVATORY]))
-        self.assertIsNone(native_blue.saved_rest("Shelter", bed))
-        self.assertIsNone(native_blue.bed_actor(destination, "BP_CustomSavePoint_C CampBed_2"))
+        self.assertIsNone(native_blue.saved_rest("Shelter-West", bed))
+        self.assertIsNone(native_blue.bed_actor(destination, "BP_CustomSavePoint_C Camp-Bed_2"))
         self.assertIsNone(native_blue.bed_actor(destination, actor.replace("PersistentLevel", "StreamedLevel")))
-        self.assertIsNone(native_blue.bed_actor(destination, actor.replace(".Shelter:", ".WrongExport:")))
+        self.assertIsNone(native_blue.bed_actor(destination, actor.replace(".Shelter-West:", ".WrongExport:")))
+        self.assertIsNone(native_blue.saved_rest(destination, bed.replace("Shelter-West-", "Other-West-")))
+        self.assertIsNone(native_blue.saved_rest(destination, bed.replace("Camp-Bed_2", "Camp.Bed_2")))
 
     def test_streamed_beds_with_identical_stock_ids_keep_distinct_checkpoints(self):
-        destination = "/CoopPack/Maps/Shelter"
-        paths = [f"/CoopPack/Maps/{wing}.{wing}:PersistentLevel.CampBed_2" for wing in ("North", "South")]
+        destination = "/CoopPack/Maps/Shelter-West"
+        paths = [f"/CoopPack/Maps/{wing}.{wing}:PersistentLevel.Camp-Bed_2" for wing in ("North", "South")]
         for path in paths:
             actor = f"BP_CustomSavePoint_C {path}"
-            self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter", path, actor))
+            self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter-West", path, actor))
             self.assertEqual(native_blue.saved_rest(destination, path), {"destination": destination, "bed": path})
         self.assertIsNone(native_blue.saved_rest(destination, paths[0] + ".Arrow"))
-        self.assertIsNone(native_blue.saved_rest(destination, paths[0].replace("/CoopPack/Maps/North.North", destination + ".Shelter")))
+        self.assertIsNone(native_blue.saved_rest(destination, paths[0].replace("/CoopPack/Maps/North.North", destination + ".Shelter-West")))
 
     def test_runtime_rest_requires_its_exact_persistent_start(self):
-        destination = "/CoopPack/Maps/Shelter"
-        marker = "start:CampEntry_1"
-        actor = f"PlayerStart {destination}.Shelter:PersistentLevel.CampEntry_1"
+        destination = "/CoopPack/Maps/Shelter-West"
+        marker = "start:Camp-Entry_1"
+        actor = f"PlayerStart {destination}.Shelter-West:PersistentLevel.Camp-Entry_1"
         self.assertEqual(native_blue.saved_rest(destination, marker), {"destination": destination, "bed": marker})
         self.assertTrue(native_blue.valid_rest(CROSSROADS, destination, marker))
         self.assertTrue(native_blue.fallback_start_actor(marker, actor, destination=destination))
-        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("CampEntry_1", "CampEntry_2")))
-        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("Shelter:", "OtherExport:")))
+        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("Camp-Entry_1", "Camp-Entry_2")))
+        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("Shelter-West:", "OtherExport:")))
         self.assertFalse(native_blue.fallback_start_actor(marker, actor, destination=OBSERVATORY))
-        self.assertIsNone(native_blue.saved_rest(destination, "start:CampEntry_1.Component"))
+        self.assertIsNone(native_blue.saved_rest(destination, "start:Camp-Entry_1.Component"))

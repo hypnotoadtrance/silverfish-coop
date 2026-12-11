@@ -1,14 +1,11 @@
 """Commit a Blue Cube use and the host's resolved stock rest destination."""
 
-import re
-
 from . import native_map_preflight, party
 from .content_paths import actor_package, placed_prop_name
 from .native_gold import valid_guid
 from .travel import BOROUGH, CITY, DEAD_BRIDGE, LAKE, OBSERVATORY, PLAYTEST_MAPS, RUIN_FIELDS, SCAV_BAR
 
 
-_OBJECT_NAME = re.compile(r"[A-Za-z0-9_]{1,96}")
 BED_IDS = {
     BOROUGH: "SavePoint_BP_C_1-Borough-",
     CITY: "SavePoint_BP_C_1-City_01_P-",
@@ -34,7 +31,7 @@ def _placed_actor_path(path):
     if package := actor_package(path):
         owner, _, name = path.partition(":PersistentLevel.")
         export = owner.split(".", 1)[1]
-        if not placed_prop_name(export) or not _OBJECT_NAME.fullmatch(name):
+        if not placed_prop_name(export) or not placed_prop_name(name):
             return None
         return package, export, name
     return None
@@ -44,7 +41,7 @@ def rest_start_name(bed):
     if not isinstance(bed, str):
         return None
     prefix, separator, name = bed.partition(":")
-    return name if prefix == "start" and separator and _OBJECT_NAME.fullmatch(name) else None
+    return name if prefix == "start" and separator and placed_prop_name(name) else None
 
 
 def bed_name(destination, bed):
@@ -56,11 +53,11 @@ def bed_name(destination, bed):
         return placed[2] if placed and placed[0] != destination else None
     if start := rest_start_name(bed):
         return start
-    level = destination.rsplit("/", 1)[1]
-    name, suffix, tail = bed.partition("-")
-    if len(bed) <= 160 and suffix and tail == level + "-" and _OBJECT_NAME.fullmatch(name):
-        return name
-    return None
+    suffix = f"-{destination.rsplit('/', 1)[1]}-"
+    if len(bed) > 160 or not bed.endswith(suffix):
+        return None
+    name = bed[:-len(suffix)]
+    return name if placed_prop_name(name) else None
 
 
 def bed_actor(destination, actor):

@@ -36,7 +36,7 @@ class ResidentDreamReceipts(unittest.TestCase):
     def test_mounted_return_retains_the_exact_hyphenated_rest_marker(self):
         sent = request("route", "fruiting-stardust")
         area = "/CoopPack/Maps/Shelter-West"
-        bed = "/CoopPack/Maps/Upper-Floor.Upper-Floor:PersistentLevel.CampBed_2"
+        bed = "/CoopPack/Maps/Upper-Floor.Upper-Floor:PersistentLevel.Camp-Bed_2"
         route = dream.parse_reply(reply(sent, "ready", SLATE, "Tarot_Night", area, bed), sent)
         self.assertEqual((route["return_map"], route["return_bed"]), (area, bed))
         proof = {"destination": area, "placement": "arrow", "location": [1, 2, 3],

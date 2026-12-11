@@ -67,11 +67,11 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.host.stopping)
 
     async def test_mounted_stock_bed_uses_its_interaction_receipt_for_the_checkpoint(self):
-        area = "/CustomCamp/Maps/Shelter"
-        actor = f"CustomSavePoint_C {area}.Shelter:PersistentLevel.CampBed_2"
+        area = "/CustomCamp/Maps/Shelter-West"
+        actor = f"Custom-SavePoint_C {area}.Shelter-West:PersistentLevel.Camp-Bed_2"
         self.host.last_game["map"] = area
         self.host.allowed_maps.add(area)
-        proof = {**self.proof, "map": area, "actor": actor, "bed": "CampBed_2-Shelter-", "level": "Shelter"}
+        proof = {**self.proof, "map": area, "actor": actor, "bed": "Camp-Bed_2-Shelter-West-", "level": "Shelter-West"}
         bridge = SimpleNamespace(command=AsyncMock(return_value=proof))
         result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, actor=actor)
         self.assertEqual(result["native_rest"], proof)
@@ -81,7 +81,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
 
     async def test_mounted_stock_rest_preserves_a_hyphenated_streaming_level(self):
         area = "/CustomCamp/Maps/Shelter-West"
-        bed = "/CustomCamp/Maps/Bunk-House.Bunk-House:PersistentLevel.CampBed_2"
+        bed = "/CustomCamp/Maps/Bunk-House.Bunk-House:PersistentLevel.Camp-Bed_2"
         actor = f"Custom-SavePoint_C {bed}"
         self.host.last_game["map"] = area
         self.host.allowed_maps.add(area)
