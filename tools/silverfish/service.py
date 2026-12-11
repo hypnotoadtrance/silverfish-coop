@@ -7859,8 +7859,7 @@ class Client:
                     and native_zone_rejoin.preserves_private_scope(self, state))
 
         def returned_to_title(state):
-            # Reserved returns have their own route renewal when the game wait expires.
-            return (self.native_return_reservation is None and state is not None and state.get("map") == MENU
+            return (state is not None and state.get("map") == MENU
                     and (state.get("mode"), state.get("state")) in {("idle", "ready"), ("client", "disconnected")}
                     and state.get("server_connection") is False and state.get("remote_clients") == 0
                     and self._matches_pending_game_join(visit, state))
@@ -7868,10 +7867,16 @@ class Client:
         def note_title_return(state):
             self.last_game = state
             self.control.event("native_guest_join_returned_to_title", zone_epoch=visit[1], map=visit[2])
+            if (self.game_visit is not None and self.native_return_reservation is not None
+                    and self.native_return_retry_allowed):
+                raise native_zone_rejoin.ReservedReturnToTitle("The reserved stock join returned to title")
+
+        def current():
+            return (native_zone_rejoin.may_join(self, visit)
+                    and (self.host_route_closed is None or not self.check_host_unreachable()))
 
         def finished(state):
-            if (not native_zone_rejoin.may_join(self, visit)
-                    or self.host_route_closed is not None and self.check_host_unreachable()):
+            if not current():
                 return True
             if (state.get(NATIVE_RESIDENT_GUEST_STATUS) is True
                     and (after_sequence is None or state.get("sequence", -1) >= after_sequence)):
@@ -7879,23 +7884,35 @@ class Client:
             return joined(state) or returned_to_title(state)
 
         async def follow_host():
-            while native_zone_rejoin.may_join(self, visit):
+            while current():
                 await self.refresh_gameplay(project=False, wait=False)
+                if not current():
+                    return
                 await asyncio.sleep(.15)
 
-        # The main session loop is parked in Unreal travel. Keep reading the
-        # host's control state so another travel can supersede this attempt.
-        watcher = asyncio.create_task(follow_host()) if getattr(self.transport, "connected", False) else None
+        tasks = ()
         try:
-            observed = await self.bridge.wait_for(finished, timeout=timeout)
-            if not native_zone_rejoin.may_join(self, visit):
+            if getattr(self.transport, "connected", False):
+                # Loading can suspend native frames. An authenticated host change
+                # must be able to end the wait even without another game sample.
+                observation = asyncio.create_task(self.bridge.wait_for(finished, timeout=timeout))
+                watcher = asyncio.create_task(follow_host())
+                tasks = observation, watcher
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if watcher in done:
+                    watcher.result()
+                    return
+                observed = observation.result()
+            else:
+                observed = await self.bridge.wait_for(finished, timeout=timeout)
+            if not current():
                 return
             if joined(observed):
                 self._complete_game_link(observed)
             elif returned_to_title(observed):
                 note_title_return(observed)
         except TimeoutError:
-            if not native_zone_rejoin.may_join(self, visit):
+            if not current():
                 return
             snapshot = self.bridge.snapshot()
             if self.pending_game_join and self._finish_pending_game_join(visit, snapshot):
@@ -7911,10 +7928,10 @@ class Client:
                                local_datagrams=self.transport.game_local_datagrams)
             raise
         finally:
-            if watcher is not None:
-                watcher.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watcher
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     def _matches_pending_game_join(self, visit, snapshot: dict | None) -> bool:
         pending = self.pending_game_join
@@ -8098,7 +8115,7 @@ class Client:
         try:
             await self.open_game_link(timeout=10 if early_retry else native_zone_rejoin.JOIN_WAIT,
                                       renew_endpoint=reservation is not None)
-        except TimeoutError:
+        except (TimeoutError, native_zone_rejoin.ReservedReturnToTitle):
             if not early_retry:
                 raise
             await self.refresh_gameplay()
@@ -8111,7 +8128,9 @@ class Client:
             elif current.get("state") == "connected" and current.get("map") == return_visit[2]:
                 self._complete_game_link(current)
                 return
-            if self.native_return_reservation != reservation or not self.native_return_retry_allowed:
+            if self.native_return_reservation != reservation:
+                return
+            if not self.native_return_retry_allowed:
                 # A visible stock connection may still be waiting for its exact pawn.
                 await self.wait_game_link(8)
                 return

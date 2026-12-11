@@ -97,6 +97,10 @@ class InitialEntryFailed(RuntimeError):
     pass
 
 
+class ReservedReturnToTitle(RuntimeError):
+    """A confirmed stock return can use the reserved route's retry immediately."""
+
+
 class InitialEntryRetry:
     """Bound repeated stock join attempts before the first hosted inventory arrives."""
 
