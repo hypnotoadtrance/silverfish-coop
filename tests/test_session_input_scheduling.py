@@ -4676,6 +4676,53 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         observe(3, **{breakables: ["LandMine_C_2"], acid: []})
         observe(4, **{breakables: [], acid: []})
         self.assertEqual(transport.send_gameplay_change.call_args.args, (host.zone_epoch,))
+        mobile = service.native_anomaly_effects.MOBILE_CANISTERS
+        barrel = "/Game/Maps/Depot-Room.Depot_Room:PersistentLevel.Prop_FuelDrum_C_1"
+        observe(5, **{mobile: [barrel + ":1"]})
+        observe(5, **{mobile: [barrel + ":1"]})
+        observe(5)
+        observe(6, **{mobile: [barrel + ":2"]})
+        observe(6, **{mobile: [barrel + ":2"]})
+
+    def test_host_notifies_only_observers_of_new_stock_cues(self):
+        store = Mock(status=Mock(return_value={"world": {}}), character_names=Mock(return_value={}))
+        host = service.Host(store, Mock(generation="a" * 32), "build", None, "127.0.0.1", 0, False, None,
+                            native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+        identities = {"source": ("guest", "first"), "nearby": ("guest2", "second"),
+                      "third": ("guest3", "third")}
+        host.authenticated_guest = identities.get
+        host.native_recipients = lambda: {"first": {"pawn": "Player_FP_C actor"}, "second": {"pawn": "Player_FP_C listener"}}
+        host.game_link_connected = Mock(return_value=True)
+        stock = {"state": "hosting", "map": OBSERVATORY}
+        transport = Mock(spec=service.link.HostLink)
+        cues = service.native_anomaly_effects.KEY
+        origins = service.native_anomaly_effects.CUE_ORIGINS
+        blast = [31, "projectilefrag", [1, 2, 3], 1, 1]
+
+        def observe(**sample):
+            host.last_game = stock | sample
+            host.publish_gameplay_change(transport)
+
+        observe()
+        observe(**{cues: [blast], origins: {31: "Player_FP_C actor"}})
+        transport.send_gameplay_change.assert_called_once()
+        args = transport.send_gameplay_change.call_args
+        self.assertEqual(args.args, (host.zone_epoch,))
+        self.assertEqual({peer for peer in (*identities, "unknown") if args.kwargs["allowed"](peer)}, {"nearby", "third"})
+
+        transport.reset_mock()
+        observe()
+        observe(**{cues: [blast], origins: {31: "Player_FP_C actor"}})
+        transport.send_gameplay_change.assert_not_called()
+        observe(**{cues: [[32, "bottle", [1, 2, 3], 1, 1]], "native_wallet": 25})
+        transport.send_gameplay_change.assert_called_once_with(host.zone_epoch)
+        transport.reset_mock()
+        observe(native_wallet=25)
+        transport.send_gameplay_change.assert_not_called()
+        host.zone_epoch = "b" * 32
+        observe(native_wallet=25)
+        observe(**{cues: [blast], "native_wallet": 25})
+        transport.send_gameplay_change.assert_called_once_with(host.zone_epoch)
 
     def test_host_notifies_for_loose_pickups_and_quest_visibility_edges(self):
         host = service.Host.__new__(service.Host)

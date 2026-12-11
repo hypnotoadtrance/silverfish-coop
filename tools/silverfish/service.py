@@ -6636,6 +6636,7 @@ class Host:
         if scope != self.gameplay_change_scope:
             self.gameplay_change_quest_sources = frozenset()
             self.gameplay_change_world_rosters: dict[str, tuple[str, ...]] = {}
+            self.gameplay_change_cue_serial = 0
         if (placements := game.get(native_loose_pickup.QUEST_SOURCES)) is not None:
             self.gameplay_change_quest_sources = placements.keys()
         breakables = (self.destructible_roster.observe(game, epoch) if self.resident_native_host
@@ -6646,7 +6647,8 @@ class Host:
                 self.gameplay_change_world_rosters[native_destructibles.OVERFLOW_KEY] = tuple(
                     self.destructible_roster.overflow or ())
         for key, rows in ((native_destructibles.KEY, breakables),
-                          (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS))):
+                          (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS)),
+                          (native_anomaly_effects.MOBILE_CANISTERS, game.get(native_anomaly_effects.MOBILE_CANISTERS))):
             # A missing observation leaves the last roster in place.
             if rows is not None:
                 self.gameplay_change_world_rosters[key] = tuple(rows)
@@ -6672,11 +6674,18 @@ class Host:
                         self.guest_pickup_revisions.get(character), earned.get(character))
             for character in self.guest_wallet_receipts.keys() | self.guest_pickup_revisions.keys() | earned.keys()
         }
+        # Recent cues are repeated in status until expiry. Only a new serial
+        # needs an early snapshot.
+        new_cues = [cue[0] for cue in game.get(native_anomaly_effects.KEY, ())
+                    if cue[0] > self.gameplay_change_cue_serial]
+        origins = game.get(native_anomaly_effects.CUE_ORIGINS, {})
+        cue_pawns = {origins.get(serial) for serial in new_cues}
         shared_changed = state != self.gameplay_change_state
         if scope == self.gameplay_change_scope and (
-                shared_changed or receipts != self.gameplay_change_receipts or avatar_rows != self.gameplay_change_avatar_rows):
+                shared_changed or new_cues
+                or receipts != self.gameplay_change_receipts or avatar_rows != self.gameplay_change_avatar_rows):
             # Guests still fetch the authorized snapshot. A lost notice only delays that fetch.
-            if shared_changed:
+            if shared_changed or None in cue_pawns:
                 transport.send_gameplay_change(epoch)
             else:
                 previous_receipts = self.gameplay_change_receipts
@@ -6685,18 +6694,21 @@ class Host:
                 previous_looks = self.gameplay_change_avatar_rows
                 changed_looks = {seat for seat in avatar_rows.keys() | previous_looks.keys()
                                  if avatar_rows.get(seat) != previous_looks.get(seat)}
+                recipients = self.native_recipients() if cue_pawns and self.native_guest else {}
 
                 def affected_guest(guest_id: str) -> bool:
                     if (identity := self.authenticated_guest(guest_id)) is None:
                         return False
                     character = identity[1]
                     # The viewer's own appearance is absent from their snapshot.
-                    return character in changed_receipts or bool(changed_looks - {character})
+                    pawn = recipients.get(character, {}).get("pawn")
+                    return character in changed_receipts or bool(changed_looks - {character} or cue_pawns - {pawn})
 
                 transport.send_gameplay_change(epoch, allowed=affected_guest)
         self.gameplay_change_scope, self.gameplay_change_state = scope, state
         self.gameplay_change_avatar_rows = avatar_rows
         self.gameplay_change_receipts = receipts
+        self.gameplay_change_cue_serial = max(new_cues, default=self.gameplay_change_cue_serial)
 
     def publish_host_status(self, transport, bridge):
         linked = self.game_link_connected(transport)
