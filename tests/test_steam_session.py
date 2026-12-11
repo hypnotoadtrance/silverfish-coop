@@ -33,7 +33,7 @@ from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSessio
 from tools.silverfish.travel import OBSERVATORY
 
 from tests.test_party_members import connection as native_connection, snapshot as native_census
-from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, VERSION, Inbox, Platform
+from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, OUTSIDER, VERSION, Inbox, Platform
 from tests.test_title_handoff import ready as stock_title
 
 
@@ -2871,6 +2871,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(api.presence, LOBBY)
 
     async def test_confirmed_host_lobby_loss_republishes_the_running_campaign(self):
+        await self.check_host_lobby_republish(departure_callback=True)
+
+    async def test_silent_host_lobby_loss_republishes_the_running_campaign(self):
+        await self.check_host_lobby_republish(departure_callback=False)
+
+    async def check_host_lobby_republish(self, *, departure_callback):
         self.enterContext(patch.object(steam_session, "_HOST_LOBBY_RETRY_DELAY", .1))
         host_api, host, mailbox = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
@@ -2929,11 +2935,17 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 return 25
 
             with patch.object(host_api, "create_lobby", side_effect=create_lobby) as attempts:
-                host_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE,
-                                           struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
-                await self.ready(lambda: not host_api.callbacks)
-                self.assertEqual(host.transport.lobby, LOBBY)
-                self.assertEqual(attempts.call_count, 0)
+                if departure_callback:
+                    host_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE,
+                                               struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
+                    await self.ready(lambda: not host_api.callbacks)
+                    self.assertEqual(host.transport.lobby, LOBBY)
+                    self.assertEqual(attempts.call_count, 0)
+                else:
+                    # The SDK still reports the old owner, but the populated
+                    # roster consistently omits that account.
+                    self.enterContext(patch.object(host_api, "lobby_owner", return_value=HOST))
+                    self.platform.members.add(OUTSIDER)
                 self.platform.members.remove(HOST)
                 await self.ready(lambda: host_api.presence == replacement_lobby, timeout=3)
 

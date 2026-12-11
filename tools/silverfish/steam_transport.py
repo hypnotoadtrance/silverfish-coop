@@ -188,7 +188,7 @@ class SteamTransport:
         self._running_guest_route: SteamRoute | None = None
         self._running_guest_departure = asyncio.Event()
         self._local_lobby_exit: tuple[int, float] | None = None
-        self._guest_absent_since: float | None = None
+        self._local_absent_since: float | None = None
         self._owner_lobby_exit: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
@@ -600,7 +600,7 @@ class SteamTransport:
         self._generation += 1
         self._guest_lobby_left = None
         self._local_lobby_exit = None
-        self._guest_absent_since = None
+        self._local_absent_since = None
         self._owner_lobby_exit = None
         self._joining_guest = None
         lobby, self.lobby = self.lobby, None
@@ -708,18 +708,21 @@ class SteamTransport:
                 # confirms their departure. The campaign cannot follow a new owner.
                 self.leave()
                 return
-        # A populated roster that continuously omits this guest can confirm
-        # membership loss without a chat callback. Empty or conflicting samples
-        # only suspend forwarding, since they can occur during an SDK outage.
-        owner_present = owner in members and len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
-        if owner_present and local not in members and self._guest is not None:
-            if self._guest_absent_since is None:
-                self._guest_absent_since = now
-            elif now - self._guest_absent_since >= _RELAY_ABSENCE_GRACE:
-                self._depart_local(allow_retry=True)
+        # Confirm silent membership loss using consecutive populated, valid
+        # rosters. A host can still be reported as owner after it disappears
+        # from the roster. An empty read only suspends the existing relay.
+        roster_valid = 0 < len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
+        owner_present = roster_valid and owner in members
+        guest_departure = owner_present and self._guest is not None
+        host_departure = roster_valid and self._host is not None
+        if local not in members and (guest_departure or host_departure):
+            if self._local_absent_since is None:
+                self._local_absent_since = now
+            elif now - self._local_absent_since >= _RELAY_ABSENCE_GRACE:
+                self._depart_local(allow_retry=guest_departure)
                 return
         else:
-            self._guest_absent_since = None
+            self._local_absent_since = None
         if not owner_present or local not in members:
             # Suspend forwarding until Steam returns a complete roster. Keep the
             # UDP endpoints so QUIC can resume on the same route.
@@ -978,7 +981,7 @@ class SteamTransport:
                 if change & _ROSTER_ENTERED:
                     if peer == self.api.local_id:
                         self._local_lobby_exit = None
-                        self._guest_absent_since = None
+                        self._local_absent_since = None
                     if peer == self._owner:
                         self._owner_lobby_exit = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
