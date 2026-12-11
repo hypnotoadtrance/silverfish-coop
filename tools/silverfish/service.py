@@ -9290,13 +9290,17 @@ class Client:
         self._cancel_gameplay_change_wakeup()
         self.last_snapshot_started = now
         self.next_snapshot = now + 0.5
-        request = {"action": "snapshot"}
+        base = self.gameplay_snapshots.base
+        request = {"action": "snapshot", gameplay_snapshot.BASE: base or ""}
         if voting and voting[0] == self.zone_epoch:
             request.update({"zone_epoch": voting[0], native_map_preflight.VOTE: [voting[1], voting[2]]})
         if departure and departure[0] == self.zone_epoch:
             request.update({"zone_epoch": departure[0], _DEPARTURE_READY: departure[1]})
-        if self.gameplay_snapshots.base is not None:
-            request[gameplay_snapshot.BASE] = self.gameplay_snapshots.base
+        if not base:
+            # Let the first full reply supply an acknowledged base and advertise
+            # the delta formats the host can actually send.
+            request[gameplay_snapshot.FIELD_UPDATES] = gameplay_snapshot.DEVICE_STATE_LEVEL
+        else:
             if self.gameplay_snapshots.compact_deltas:
                 request[gameplay_snapshot.FIELD_UPDATES] = (gameplay_snapshot.DEVICE_STATE_LEVEL
                     if self.gameplay_snapshots.device_state_updates else gameplay_snapshot.CRATE_ITEM_LEVEL

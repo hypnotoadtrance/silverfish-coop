@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_footsteps, party_hud, resident_avatar as avatar, runtime, service
+from tools.silverfish import gameplay_snapshot, native_footsteps, party_hud, resident_avatar as avatar, runtime, service
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -411,7 +411,10 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(client.snapshot_request)
             await client.snapshot_request
             self.assertEqual(client.last_avatar_sent, expected)
-            request.assert_awaited_with({"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: row}, timeout=2)
+            request.assert_awaited_with({
+                "action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: row, gameplay_snapshot.BASE: "",
+                gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL,
+            }, timeout=2)
             await client.cancel_gameplay_snapshot()
         client.next_avatar_attempt = 0.
         client._schedule_gameplay_snapshot(edges_only=True)
@@ -466,7 +469,9 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
         client._schedule_gameplay_snapshot(edges_only=True)
         self.assertIsNotNone(client.snapshot_request)
         await client.snapshot_request
-        transport.request.assert_awaited_with(request, timeout=2)
+        transport.request.assert_awaited_with({
+            **request, gameplay_snapshot.BASE: "", gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL,
+        }, timeout=2)
         self.assertEqual(client.last_avatar_sent, (VISIT, row))
         self.assertEqual(host.avatar_looks.rows(host, host_look=False), (row,))
         self.assertNotIn(avatar.ACK, (await client._request_gameplay_snapshot(poll))[0])

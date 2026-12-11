@@ -16,6 +16,8 @@ from tools.silverfish.service import Client, Host
 
 CITY = "/Game/Classes/Maps/Maps_OverWorld/City_01_P"
 BOROUGH = "/Game/Classes/Maps/Maps_SafeZones/Borough"
+BASELINE_REQUEST = {"action": "snapshot", gameplay_snapshot.BASE: "",
+                    gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL}
 
 
 class InitialEntryRetryTests(IsolatedAsyncioTestCase):
@@ -1281,7 +1283,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         bridge.wait_for.side_effect = wait_for_world
         await client.wait_game_link(18, visit=(session, epoch, CITY), after_sequence=50)
 
-        transport.request.assert_awaited_once_with({"action": "snapshot"}, timeout=2)
+        transport.request.assert_awaited_once_with(BASELINE_REQUEST, timeout=2)
         self.assertEqual((client.zone_epoch, client.expected_zone), (successor, BOROUGH))
         self.assertIs(client.last_game, joining)
         self.assertTrue(client.needs_travel)
@@ -1572,7 +1574,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         self.assertEqual((client.host_session, client.zone_epoch, client.last_game["map"], client.needs_travel),
                          ("same-session", "city-epoch", CITY, False))
         transport.renew_game_endpoint.assert_awaited_once_with()
-        self.assertTrue(all(call.args == ({"action": "snapshot"},) for call in transport.request.await_args_list))
+        self.assertTrue(all(call.args == (BASELINE_REQUEST,) for call in transport.request.await_args_list))
         names = [call.args[0] for call in control.event.call_args_list]
         self.assertEqual(names, ["zone_rejoin_requested", "native_game_join_timeout", "native_zone_empty_join_retry"])
         self.assertTrue(control.event.call_args_list[1].kwargs["retain_fault"])

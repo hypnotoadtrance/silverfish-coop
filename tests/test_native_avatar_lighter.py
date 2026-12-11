@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_player_avatar as avatar, service
+from tools.silverfish import gameplay_snapshot, native_player_avatar as avatar, service
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -61,11 +61,11 @@ class LighterOutfitTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay = {avatar.KEY: {"lighter_modes": {}}}
         client._schedule_gameplay_snapshot(edges_only=True)
         await asyncio.sleep(0)
-        request.assert_awaited_once_with({"action": "snapshot", "zone_epoch": client.zone_epoch,
-                                         avatar.GUEST_LIGHTER: "lit"}, timeout=2)
+        baseline = {"action": "snapshot", "zone_epoch": client.zone_epoch, gameplay_snapshot.BASE: "",
+                    gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL}
+        request.assert_awaited_once_with({**baseline, avatar.GUEST_LIGHTER: "lit"}, timeout=2)
         await client.cancel_gameplay_snapshot()
         del client.last_game[avatar.LOCAL_LIGHTER]
         client._schedule_gameplay_snapshot(edges_only=True)
         await asyncio.sleep(0)
-        self.assertEqual(request.await_args.args[0], {"action": "snapshot", "zone_epoch": client.zone_epoch,
-                                                      avatar.GUEST_LIGHTER: "-"})
+        self.assertEqual(request.await_args.args[0], {**baseline, avatar.GUEST_LIGHTER: "-"})

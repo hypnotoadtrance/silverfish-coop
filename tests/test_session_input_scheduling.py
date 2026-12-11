@@ -23,6 +23,10 @@ from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY, PLAYTEST_MAPS
 
 
+BASELINE_REQUEST = {"action": "snapshot", gameplay_snapshot.BASE: "",
+                    gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL}
+
+
 class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     def guest(self, request):
         control = Mock()
@@ -740,7 +744,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False, wait=False)
         await asyncio.sleep(0)
-        transport_request.assert_awaited_once_with({"action": "snapshot"}, timeout=2)
+        transport_request.assert_awaited_once_with(BASELINE_REQUEST, timeout=2)
         self.assertFalse(client.gameplay_snapshot_ready())
         self.assertEqual(client.zone_epoch, "old")
         release.set()
@@ -763,7 +767,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         waiting, release = asyncio.Event(), asyncio.Event()
 
         async def request(payload, *, timeout):
-            self.assertEqual(payload, {"action": "snapshot"})
+            self.assertEqual(payload, BASELINE_REQUEST)
             waiting.set()
             await release.wait()
             return {"ok": True, "zone": area, "zone_epoch": epoch, "gameplay": view}
@@ -1066,8 +1070,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
 
         await refresh()
-        self.assertEqual(replies[-1][gameplay_snapshot.REVISION], "")
-        await refresh()
+        self.assertIn("gameplay", replies[-1])
+        self.assertRegex(replies[-1][gameplay_snapshot.REVISION], r"^[0-9a-f]{32}$")
         self.assertTrue(replies[-1][gameplay_snapshot.COMPACT_DELTAS])
         client.gameplay["actors"]["door"] = True  # Optimistic local projection.
         gameplay["host_world"]["clock"] = 9
@@ -1167,11 +1171,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
 
         await refresh()
-        self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
-        self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
-        await refresh()
-        self.assertIs(requests[-1][gameplay_snapshot.ROW_UPDATES], True)
-        self.assertIs(requests[-1][gameplay_snapshot.WORLD_UPDATES], True)
+        self.assertEqual(requests[-1], BASELINE_REQUEST)
         legacy = service.Host.guest_request(host, "legacy", {"action": "snapshot", gameplay_snapshot.BASE: ""})
         actor_only = service.Host.guest_request(host, "actor-only", {"action": "snapshot", gameplay_snapshot.BASE: ""})
         client.gameplay[native_stock_door.KEY]["doors"][changed]["yaw"] = 123
@@ -1433,9 +1433,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await guest.refresh_gameplay(project=False)
 
         await refresh()
-        self.assertNotIn(gameplay_snapshot.PLACEMENT_UPDATES, requests[-1])
-        await refresh()
-        self.assertTrue(requests[-1][gameplay_snapshot.PLACEMENT_UPDATES])
+        self.assertEqual(requests[-1], BASELINE_REQUEST)
         legacy_request = {"action": "snapshot", gameplay_snapshot.BASE: "", gameplay_snapshot.ROW_UPDATES: True,
                           gameplay_snapshot.WORLD_UPDATES: True}
         legacy_baseline = service.Host.guest_request(host, "old", legacy_request)
@@ -1590,9 +1588,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await guest.refresh_gameplay(project=False)
 
         await refresh()
-        self.assertNotIn(snapshot.DROP_UPDATES, requests[-1])
-        await refresh()
-        self.assertIs(requests[-1][snapshot.DROP_UPDATES], True)
+        self.assertEqual(requests[-1], BASELINE_REQUEST)
         reader = snapshot.ClientSnapshots()
         older_host_reply = replies[-1].copy()
         older_host_reply.pop(snapshot.DROP_UPDATES)
@@ -1633,8 +1629,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         guest.gameplay_snapshots.clear()
         await refresh()
-        self.assertNotIn(snapshot.BASE, requests[-1])
-        self.assertNotIn(snapshot.DROP_UPDATES, requests[-1])
+        self.assertEqual(requests[-1], BASELINE_REQUEST)
         self.assertEqual(replies[-1]["gameplay"][record.STATE], {})
 
     def test_snapshot_rejects_a_world_delta_without_the_host_advertising_it(self):
@@ -1679,9 +1674,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         client = self.guest(AsyncMock(side_effect=request))
         await client.refresh_gameplay(project=False)
-        self.assertNotIn(snapshot.FIELD_UPDATES, requests[-1])
-        client.next_snapshot = 0
-        await client.refresh_gameplay(project=False)
+        self.assertEqual(requests[-1], BASELINE_REQUEST)
         older = {"action": "snapshot", snapshot.BASE: "", snapshot.ROW_UPDATES: True, snapshot.WORLD_UPDATES: True}
         baseline = service.Host.guest_request(host, "old", older)
         health["food"] = 123.942
@@ -3530,7 +3523,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
 
         self.assertEqual(request.await_args_list, [
-            call({"action": "snapshot", "avatar_aim": held, "sprinting": False, "zone_epoch": "epoch"}, timeout=2)
+            call({**BASELINE_REQUEST, "avatar_aim": held, "sprinting": False, "zone_epoch": "epoch"}, timeout=2)
             for held in (False, True, False, False)
         ])
 
@@ -3574,7 +3567,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
 
         self.assertEqual(request.await_args_list, [
-            call({"action": "snapshot", "avatar_aim": aimed, "sprinting": sprinting, "zone_epoch": "epoch"}, timeout=2)
+            call({**BASELINE_REQUEST, "avatar_aim": aimed, "sprinting": sprinting, "zone_epoch": "epoch"}, timeout=2)
             for aimed, sprinting in ((False, False), (False, True), (False, True), (False, False))
         ])
 
@@ -3610,7 +3603,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(client.snapshot_request, first)
         await client.refresh_gameplay(project=False)
         self.assertEqual(transport_request.await_args_list, [
-            call({"action": "snapshot", "avatar_aim": aimed, "sprinting": sprinting, "zone_epoch": "epoch"}, timeout=2)
+            call({**BASELINE_REQUEST, "avatar_aim": aimed, "sprinting": sprinting, "zone_epoch": "epoch"}, timeout=2)
             for aimed, sprinting in ((True, False), (False, True))
         ])
         self.assertIsNone(client.snapshot_request)
@@ -3641,9 +3634,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
 
         self.assertEqual(request.await_args_list, [
-            call({"action": "snapshot", "avatar_aim": True, "zone_epoch": "old"}, timeout=2),
-            call({"action": "snapshot"}, timeout=2),
-            call({"action": "snapshot", "avatar_aim": False, "zone_epoch": "new"}, timeout=2),
+            call({**BASELINE_REQUEST, "avatar_aim": True, "zone_epoch": "old"}, timeout=2),
+            call(BASELINE_REQUEST, timeout=2),
+            call({**BASELINE_REQUEST, "avatar_aim": False, "zone_epoch": "new"}, timeout=2),
         ])
 
     async def test_cancellation_discards_a_completed_snapshot_from_old_session(self):
@@ -3689,7 +3682,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
                 client.next_snapshot = 0
                 await client.refresh_gameplay(project=False)
-                self.assertNotIn(gameplay_snapshot.BASE, request.await_args.args[0])
+                self.assertEqual(request.await_args.args[0], BASELINE_REQUEST)
                 self.assertEqual(client.gameplay, refreshed["gameplay"])
                 self.assertEqual((client.zone_epoch, client.expected_zone), (epoch, source))
                 self.assertFalse(client.needs_travel)

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_voice, runtime, service
+from tools.silverfish import gameplay_snapshot, native_voice, runtime, service
 from tools.silverfish.local_bridge import SPATIAL_CUE_RECEIPT_BYTES
 from tools.silverfish.native_voice import COMMAND, RESIDENT_PLAY, Playback, VoiceQueue
 from tools.silverfish.travel import OBSERVATORY
@@ -165,8 +165,10 @@ class NativeVoiceTests(unittest.IsolatedAsyncioTestCase):
         client._schedule_gameplay_snapshot(edges_only=True)
         self.assertIsNotNone(client.snapshot_request)
         await client.snapshot_request
-        request.assert_awaited_once_with({"action": "snapshot", "zone_epoch": epoch, "voice_events": [[11, "drown"]]},
-                                         timeout=2)
+        request.assert_awaited_once_with({
+            "action": "snapshot", "zone_epoch": epoch, "voice_events": [[11, "drown"]],
+            gameplay_snapshot.BASE: "", gameplay_snapshot.FIELD_UPDATES: gameplay_snapshot.DEVICE_STATE_LEVEL,
+        }, timeout=2)
         await client.cancel_gameplay_snapshot()
 
         client._schedule_gameplay_snapshot(edges_only=True)
