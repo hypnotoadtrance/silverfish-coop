@@ -1,7 +1,7 @@
 """Build the native title's authenticated Join pages in the embedded worker."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import time
 from typing import Protocol
 
@@ -56,6 +56,13 @@ def _bounded_text(value: str, limit: int) -> str:
     return value if len(text) <= limit else text[:limit - 3].decode("utf-8", "ignore") + "…"
 
 
+@dataclass(frozen=True)
+class _InterruptedCreation:
+    binding: tuple[int, str, str]
+    attempt: str
+    character: GuestCharacter
+
+
 class JoinForms:
     def __init__(self, settings: TitleJoinSettings, generation: Callable[[], str | None], *,
                  default_port: int = 7777, steam: TitleSteamJoin | None = None):
@@ -73,6 +80,7 @@ class JoinForms:
         self._character: tuple[str, str] | None = None
         self._creator_active = False
         self._retry_creation: tuple[str, GuestCharacter] | None = None
+        self._interrupted_creation: _InterruptedCreation | None = None
         self._lobbies: tuple[PublicLobby, ...] = ()
         self._lobbies_expires = 0.0
         self._index = 0
@@ -134,10 +142,14 @@ class JoinForms:
         self._catalogue = self._character = self._retry_creation = None
 
     async def _recover_closed_lobby(self):
+        retained = (self._interrupted_creation is not None
+                    and self._interrupted_creation.binding == self._creation_binding())
         closed = self._route.lobby
         self._discard_draft()
         await self._cancel_steam_route()
         note = "This Steam lobby is no longer available."
+        if retained:
+            note += " Your character draft is available when you reconnect to this campaign."
         if self._action == "steam-public":
             self._lobbies = tuple(row for row in self._lobbies if row.lobby != closed)
             self._lobbies_expires = 0.0
@@ -261,8 +273,16 @@ class JoinForms:
         self._route = replacement
         return True
 
+    def _creation_binding(self) -> tuple[int, str, str] | None:
+        if self._route is not None and self._catalogue is not None and self._catalogue.participant_id is not None:
+            # Direct enrollment gives each campaign and certificate its own participant ID.
+            return self._route.peer_id, self._route.fingerprint, self._catalogue.participant_id
+        return None
+
     async def _create_character(self, attempt, character):
         self._retry_creation = None
+        if (binding := self._creation_binding()) is not None:
+            self._interrupted_creation = _InterruptedCreation(binding, attempt, character)
         for replay in (False, True):
             try:
                 if self._steam_route_closed() and not await self._recover_steam_route():
@@ -282,9 +302,13 @@ class JoinForms:
                     self._retry_creation = (attempt, character)
                     return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
                                                 focus="retry-create")
+                if binding is not None:
+                    self._interrupted_creation = None
                 return self._catalogue_page("Could not create this character.", focus="new-character")
             else:
                 break
+        if binding is not None:
+            self._interrupted_creation = None
         self._index = 0
         note = "Character saved. Select a character to reconnect." if self._steam_route_closed() else ""
         return self._catalogue_page(note)
@@ -388,6 +412,12 @@ class JoinForms:
             if not self._steam_route_closed():
                 self._catalogue = catalogue
                 self._index = 0
+                retained = self._interrupted_creation
+                if (retained is not None and retained.binding == self._creation_binding()
+                        and len(catalogue.characters) < MAX_CHARACTERS):
+                    self._retry_creation = (retained.attempt, retained.character)
+                    return self._catalogue_page("Character draft kept. Retry to check with the host.",
+                                                focus="retry-create")
                 return self._catalogue_page()
         return self._retry_steam_connection()
 

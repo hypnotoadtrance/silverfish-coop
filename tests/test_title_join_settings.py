@@ -127,7 +127,8 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 finished.set()
 
-        connection = Mock()
+        participant = str(uuid4())
+        connection = direct_ip.Connection({"guest_id": participant})
         photos = AsyncMock(side_effect=stalled_avatar)
         settings = TitleJoinSettings(self.work, self.bridge, direct_profile=self.bridge, native_title=True,
                                      profile_avatars=photos, timeout=.2)
@@ -143,6 +144,7 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(catalogue.avatar_loading)
             await asyncio.wait_for(finished.wait(), timeout=1)
         self.assertEqual(catalogue.characters, ((CHARACTER, "Àlex"),))
+        self.assertEqual(catalogue.participant_id, participant)
         self.assertEqual((catalogue.creator, catalogue.creator_image), ("Steam Test Guest", "-"))
         self.assertEqual(settings.native_creator_image(GEN, catalogue.import_id), "-")
         self.assertIs(settings.resolve(GEN, catalogue.import_id, CHARACTER), connection)

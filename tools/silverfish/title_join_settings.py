@@ -209,6 +209,7 @@ class NativeJoinCatalog:
     creator: str | None
     creator_image: str = field(repr=False)
     avatar_loading: bool = False
+    participant_id: str | None = field(default=None, repr=False)
 
 
 class TitleJoinSettings:
@@ -410,7 +411,8 @@ class TitleJoinSettings:
             self._avatar_work = key, asyncio.create_task(self._read_avatar(account))
         return NativeJoinCatalog(draft.identity, draft.characters, creator,
                                  self.native_creator_image(self._generation, draft.identity),
-                                 self._avatar_work is not None and not self._avatar_work[1].done())
+                                 self._avatar_work is not None and not self._avatar_work[1].done(),
+                                 draft.connection.session()["guest_id"])
 
     def native_creator_image(self, generation: str, import_id: str) -> str:
         work = self._avatar_work
@@ -488,6 +490,8 @@ class TitleJoinSettings:
             if not reply["ok"]:
                 if reply.get("reason") == "guest_already_connected":
                     raise _DraftError("guest_already_connected")
+                if isinstance(draft, _Direct) and name is not None and reply.get("error") == "host_stopping":
+                    raise _DraftError("catalog_unavailable")
                 raise _DraftError(refusal)
             return reply
 
