@@ -538,7 +538,8 @@ namespace
         bool indexed{}, overflow{};
     } resident_authored_quests;
     std::uint32_t resident_quest_lease_serial{};
-    constexpr std::size_t resident_authored_quest_candidates = 256;
+    constexpr std::size_t resident_authored_quest_source_limit = 1024;
+    constexpr std::size_t resident_authored_quest_row_limit = 256;
     constexpr std::size_t resident_authored_quest_renewal_batch = 32;
     constexpr auto resident_authored_quest_sampling = std::chrono::milliseconds(500);
     constexpr auto resident_authored_quest_lease = std::chrono::milliseconds(2500);
@@ -1589,7 +1590,7 @@ namespace
             // A reload can replace a streamed level instance within the same visit.
             if (!source.contains('|') || resident_quest_identity(world, entry)) return nullptr;
         }
-        else if (state.sources.size() >= resident_authored_quest_candidates)
+        else if (state.sources.size() >= resident_authored_quest_source_limit)
         {
             state.overflow = true;
             return nullptr;
@@ -1655,7 +1656,7 @@ namespace
     void defer_resident_quest_actor(U::UWorld* world, U::UObject* item)
     {
         auto& pending = resident_authored_quests.awaiting_level;
-        if (pending.size() >= resident_authored_quest_candidates || !authored_quest_level_pending(world, item) ||
+        if (pending.size() >= resident_authored_quest_source_limit || !authored_quest_level_pending(world, item) ||
             std::ranges::any_of(pending, [item](const U::FWeakObjectPtr& actor) { return actor.Get() == item; })) return;
         // BeginPlay can precede the parent's streaming-level registration.
         pending.emplace_back(item);
@@ -1689,7 +1690,7 @@ namespace
                     if (owner != level && (!live(owner) || object(owner, STR("OwningWorld")) != world)) return;
                     auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
                     if (!quest || quest->GetPropertyValueInContainer(item).IsNone()) return;
-                    if (state.candidates.size() < resident_authored_quest_candidates) state.candidates.emplace_back(item);
+                    if (state.candidates.size() < resident_authored_quest_source_limit) state.candidates.emplace_back(item);
                     else state.overflow = true;
                 });
             state.indexed = true;
@@ -4560,16 +4561,23 @@ namespace silverfish::native_authored_pickup
         if (now < state.next_sample) return state.rows;
         state.next_sample = now + resident_authored_quest_sampling;
         state.rows = "native-authored-quest-sources\t1\n";
-        std::array<ResidentAuthoredQuestActor*, resident_authored_quest_candidates> published{};
+        std::array<ResidentAuthoredQuestActor*, resident_authored_quest_row_limit> published{};
         std::size_t count = 0;
         std::size_t captures = 0;
         const auto world_utf8 = RC::to_utf8_string(state.world_path);
+        std::string_view last_room;
+        bool visible = true;
         for (auto& [source, entry] : state.sources)
         {
             if (entry.retired) continue;
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            if (!actor && !entry.stock) continue;
             const auto room = streamed_quest_room(source);
-            const bool visible = room.empty() || silverfish::native_zone::streamed_level_visible(world, room);
+            if (room != last_room)
+            {
+                last_room = room;
+                visible = room.empty() || silverfish::native_zone::streamed_level_visible(world, room);
+            }
             DropPose pose{};
             if (visible)
             {
@@ -4600,6 +4608,12 @@ namespace silverfish::native_authored_pickup
             {
                 if (!retained_quest_objective(world, entry)) continue;
                 pose = entry.stock->pose;
+            }
+            if (count == published.size())
+            {
+                // An incomplete census could retire still-active placements on guests.
+                state.rows.clear();
+                return {};
             }
             std::format_to(std::back_inserter(state.rows), "native-authored-quest-placement\t{}\t{}\t{}\t{}",
                 world_utf8, source, entry.quest, entry.class_path);
