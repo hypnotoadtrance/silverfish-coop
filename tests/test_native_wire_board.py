@@ -14,6 +14,43 @@ from tools.silverfish import native_board_contract, native_rewards, native_turre
 
 
 class WireBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stock_board_refusal_leaves_a_replaced_save_screen_alone(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        scope = session, epoch, area, pawn
+        event = (2, 1, "stock-turnin", area, pawn, board, quest)
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                bridge = SimpleNamespace(input_namespace=uuid.uuid4(),
+                                         native_wire_board_requests=Mock(return_value=[event]),
+                                         command=AsyncMock(return_value={native_board_contract.MENU_REPLY: True}))
+                view = wire.WireBoardView(bridge, Mock())
+                self.addAsyncCleanup(view.close)
+                view.stock_open = wire.StockMenu((f"{session}:{epoch}", area, pawn, board, 1),
+                                                 frozenset(), frozenset({quest}))
+                frame = {"map": area, "save_scope": save, "native_resident_guest_status": True,
+                         "pawns": {"local": {"name": pawn}}, native_board_contract.MENU_KEY: {
+                             "map": area, "pawn": pawn, "board": board, "quest": quest,
+                             "state": "redeeming", "sequence": 2, "open": 1}}
+                client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=frame,
+                                         stock_interaction_scope=lambda: scope)
+
+                async def refuse(*_args):
+                    if replaced:
+                        client.last_game = {**frame, "save_scope": "f" * 32}
+                    raise ValueError("native_board_quest_not_ready")
+
+                client.gameplay_action = AsyncMock(side_effect=refuse)
+                await view.poll_guest(client, True)
+                await asyncio.wait_for(view.guest_job[2], 1)
+                client.gameplay_action.assert_awaited_once()
+                if replaced:
+                    bridge.command.assert_not_awaited()
+                else:
+                    bridge.command.assert_awaited_once_with(native_board_contract.MENU_RESULT, "2", area, pawn,
+                                                           quest, "unavailable", timeout=2)
+
     async def test_busy_host_queue_retries_mounted_board_catalogue_and_accept(self):
         area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
         board, quest = wire.BOARDS[area], "MountedContact"

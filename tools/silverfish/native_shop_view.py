@@ -169,8 +169,9 @@ class ShopView:
 
     async def _sync_stock(self, client, epoch, game, now):
         catalog = self.stock_catalog
+        save = client.last_game.get("save_scope")
         if (not catalog or not game.get("stock") or game.get("state") != "ready"
-                or catalog[0] != (*epoch, *(game.get(key) for key in ("sequence", "map", "pawn", "actor")))):
+                or catalog[0] != (*epoch, *(game.get(key) for key in ("sequence", "map", "pawn", "actor")), save)):
             self._clear_stock_poll()
             return
         if self.stock_poll and self.stock_poll.done():
@@ -238,9 +239,9 @@ class ShopView:
 
     def pending_window(self, client, visit):
         window = self.settling_window
-        if window is not None and window.visit == visit:
-            return window
         game = client.last_game
+        if window is not None and (window.visit, window.save) == (visit, game.get("save_scope")):
+            return window
         view = game.get("native_shop_view", {})
         sequence = view.get("sequence")
         if (view.get("stock") and view.get("state") in {"buying", "selling", "unloading"}
@@ -269,22 +270,24 @@ class ShopView:
             self._clear_stock_poll()
             return
         now = time.monotonic()
+        game = client.last_game
+        save = game.get("save_scope")
+        binding = (*epoch, save)
         if events:
-            self.pending = (epoch, now, events[-1])
-        if self.pending and (self.pending[0] != epoch or now - self.pending[1] > 2):
+            self.pending = (binding, now, events[-1])
+        if self.pending and (self.pending[0] != binding or now - self.pending[1] > 2):
             self.pending = None
         if not self.pending:
-            await self._sync_stock(client, epoch, client.last_game.get("native_shop_view", {}), now)
+            await self._sync_stock(client, epoch, game.get("native_shop_view", {}), now)
             return
         event, sequence, kind, area, pawn, actor, guid, price = self.pending[2]
-        scope = (*epoch, sequence, area, pawn, actor)
+        scope = (*epoch, sequence, area, pawn, actor, save)
         if kind == "close":
             self.pending = None
             if self.rendered and self.rendered[0] == scope:
                 self.rendered = None
             self._clear_stock_poll()
             return
-        game = client.last_game
         view = game.get("native_shop_view", {})
         resident = game.get("native_resident_guest_status") is True
         if (area != game.get("map") or not (stock_merchant if resident else merchant_in_map)(area, actor)
@@ -298,6 +301,8 @@ class ShopView:
             return
         self.pending = None
         identifier = f"{epoch[0]}:{epoch[1]}:{pawn}:shop:{sequence}:{event}"
+        if resident and save:
+            identifier += f":{save}"
         operation = uuid.uuid5(client.bridge.input_namespace, identifier).hex
         try:
             self._validate_selection(kind, scope, guid, price, view)
@@ -305,7 +310,7 @@ class ShopView:
                 self.loading_screen = scope
             visit = (*epoch, area, pawn)
             if kind != "open":
-                self.settling_window = native_trade_screen.Window(visit, "shop", sequence, game.get("save_scope"))
+                self.settling_window = native_trade_screen.Window(visit, "shop", sequence, save)
             if kind == "unload":
                 await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
                 return
@@ -322,7 +327,7 @@ class ShopView:
                 try:
                     if resident:
                         result = await native_menu_transaction.request(
-                            client, visit, game.get("save_scope"), send, pending=PENDING, keep_pending=True)
+                            client, visit, save, send, pending=PENDING, keep_pending=True)
                     else:
                         result = await send()
                 except ValueError as error:
@@ -351,10 +356,12 @@ class ShopView:
 
     @staticmethod
     def _screen_current(client, scope):
-        session, visit, sequence, area, pawn, actor = scope
-        view = client.last_game.get("native_shop_view", {})
-        return ((client.host_session, client.zone_epoch, client.last_game.get("map"),
-                 client.last_game.get("pawns", {}).get("local", {}).get("name")) == (session, visit, area, pawn)
+        session, visit, sequence, area, pawn, actor, save = scope
+        game = client.last_game
+        view = game.get("native_shop_view", {})
+        return ((client.host_session, client.zone_epoch, game.get("map"),
+                 game.get("pawns", {}).get("local", {}).get("name"), game.get("save_scope"))
+                == (session, visit, area, pawn, save)
                 and view.get("stock") and view.get("state") != "closed"
                 and tuple(view.get(key) for key in ("sequence", "map", "pawn", "actor"))
                 == (sequence, area, pawn, actor))
@@ -383,7 +390,7 @@ class ShopView:
             raise ValueError("The stock merchant selection did not match the displayed quote")
 
     async def _project_transfer(self, client, scope, kind, selected_guid, result):
-        _, _, _, area, _, actor = scope
+        _, _, _, area, _, actor, _ = scope
         sale = kind == "sell"
         report = result["native_finite_sale" if sale else "native_finite_purchase"]
         offers = report["offers"]
@@ -417,9 +424,8 @@ class ShopView:
                                  guid, item_class, quantity, str(ammo), *tail)
 
     async def _project_item(self, client, scope, kind, guid, item_class, quantity, *details):
-        session, visit, _, area, pawn, _ = scope
+        session, visit, _, area, pawn, _, private_save = scope
         expected = (session, visit, area, pawn)
-        private_save = client.last_game.get("save_scope")
 
         if not private_save:
             raise ValueError("The stock merchant item belongs to another visit")
@@ -439,15 +445,15 @@ class ShopView:
                 return
 
     async def _settle_unload(self, client, scope, operation, event, guid, rounds):
-        session, visit, sequence, area, pawn, actor = scope
+        session, visit, _, area, pawn, _, private_save = scope
         expected_scope = (session, visit, area, pawn)
         target = f"{guid}|{rounds}"
         resident = client.last_game.get("native_resident_guest_status") is True
         display_finished = False
         if resident:
-            private_save = client.last_game.get("save_scope")
-            if not private_save or client.stock_interaction_scope() != expected_scope:
+            if not private_save:
                 raise ValueError("The merchant Take Ammo action belongs to another visit")
+            await native_menu_transaction.wait_for_visit(client, expected_scope, private_save)
             local = await client.bridge.command(native_inventory.TAKE_AMMO_LOCAL, session, visit, area, private_save,
                                                 pawn, guid, str(rounds), timeout=3)
             await native_menu_transaction.wait_for_visit(client, expected_scope, private_save)
@@ -505,8 +511,10 @@ class ShopView:
             client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
 
     async def _finish_unload(self, client, scope, event, ammo):
-        _, _, sequence, area, pawn, actor = scope
+        _, _, sequence, area, pawn, actor, _ = scope
         resident = client.last_game.get("native_resident_guest_status") is True
+        if resident and not self._screen_current(client, scope):
+            return
         snapshot = await client.bridge.command(FINISH_UNLOAD, str(sequence), str(event), area, ammo, timeout=3)
         row = snapshot.get("native_shop_view", {})
         if tuple(row.get(key) for key in ("sequence", "map", "pawn", "actor", "state", "stock")) != (
@@ -516,7 +524,7 @@ class ShopView:
             adopt_menu_reply(client, snapshot)
 
     async def _listing(self, client, scope, operation, *, recover=False):
-        session, visit, sequence, area, pawn, actor = scope
+        session, visit, sequence, area, pawn, actor, save = scope
         resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
         options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
         if resident:
@@ -526,7 +534,7 @@ class ShopView:
             return client.gameplay_action("native-finite-shop-list", operation, None, **options)
 
         response = (await native_menu_transaction.request(client, (session, visit, area, pawn),
-                                                         client.last_game.get("save_scope"), send,
+                                                         save, send,
                                                          screen=lambda: self._screen_current(client, scope))
                     if recover else await send())
         return self._checked_listing(scope, response["native_finite_shop"])
@@ -544,7 +552,7 @@ class ShopView:
     def _trade_catalog(self, client, scope, listing):
         if not isinstance(listing, dict) or not valid_stock_revision(revision := listing.get("stock_revision")):
             return None
-        _, visit, _, area, _, actor = scope
+        _, visit, _, area, _, actor, _ = scope
         current = client.gameplay.get(STOCK_REVISION)
         if isinstance(current, dict) and (current.get("epoch"), current.get("map")) == (visit, area):
             revisions = current.get("revisions")
@@ -564,14 +572,13 @@ class ShopView:
             return
         listing = catalog
         if listing is None:
-            save = client.last_game.get("save_scope")
             try:
                 listing = await self._listing(client, scope, operation, recover=resident)
             except ValueError as error:
                 if not (resident and opening and str(error) == HOST_TRADING):
                     raise
                 await asyncio.sleep(native_trade_screen.HANDOFF_RECHECK_SECONDS)
-                if client.last_game.get("save_scope") != save or not self._screen_current(client, scope):
+                if not self._screen_current(client, scope):
                     return
                 # The first refusal can be cached. Recheck the same screen with a new read.
                 retry = uuid.uuid5(uuid.UUID(hex=operation), "trade-handoff").hex
@@ -584,7 +591,7 @@ class ShopView:
         await self._render_stock(client, scope, operation, event, listing["wallet_after"], listing["offers"], revision)
 
     async def _render_stock(self, client, scope, operation, event, wallet, offers, revision):
-        expected_host, expected_visit, sequence, area, pawn, actor = scope
+        expected_host, expected_visit, sequence, area, pawn, actor, _ = scope
         resident = client.last_game.get("native_resident_guest_status") is True
         lines, quotes = [], {}
         for offer in offers:

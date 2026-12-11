@@ -152,9 +152,10 @@ class WireBoardView:
         if not epoch:
             self.opened = self.stock_open = self.pending = None
             return None
+        binding = epoch, snapshot.get("save_scope")
         if events:
-            self.pending = (epoch, now, events[-1])
-        if self.pending and (self.pending[0] != epoch or now - self.pending[1] > 2):
+            self.pending = (binding, now, events[-1])
+        if self.pending and (self.pending[0] != binding or now - self.pending[1] > 2):
             self.pending = None
         if not active:
             self.opened = self.stock_open = None
@@ -198,36 +199,39 @@ class WireBoardView:
         """Keep host catalogue and quest requests off the resident guest loop."""
         scope = client.stock_interaction_scope()
         if self.guest_job is not None:
-            previous, event, task = self.guest_job
+            previous, event, task, save = self.guest_job
             if task.done():
                 await task
                 self.guest_job = None
             elif self.reading_catalog and (scope is not None and scope != previous
+                                           or client.last_game.get("save_scope") != save
                                            or not self._matches(client.last_game, event)):
                 await self.close()
             else:
                 return
         epoch = f"{client.host_session}:{client.zone_epoch}" if client.host_session and client.zone_epoch else None
         snapshot = client.last_game
+        save = snapshot.get("save_scope")
         event = self._take_request(snapshot, epoch, active and scope is not None)
         if event is None:
             return
 
         def current():
-            return client.stock_interaction_scope() == scope and self._matches(client.last_game, event)
+            return (client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == save
+                    and self._matches(client.last_game, event))
 
         def screen():
             return self._matches(client.last_game, event)
 
         async def send(verb, operation, target):
             return await native_menu_transaction.request(
-                client, scope, snapshot.get("save_scope"), lambda: client.gameplay_action(verb, operation, target),
+                client, scope, save, lambda: client.gameplay_action(verb, operation, target),
                 screen=screen if event[2] == "stock-view" else None, pending=native_board_contract.PENDING)
 
         if scope and current():
             action = send if event[2].startswith("stock-") else client.gameplay_action
             task = asyncio.create_task(self._handle(snapshot, epoch, event, action, visit=scope[1], current=current))
-            self.guest_job = scope, event, task
+            self.guest_job = scope, event, task, save
 
     async def _handle(self, snapshot, epoch, event, action, *, visit=None, current=None):
         sequence, opened, kind, area, pawn, board, quest = event

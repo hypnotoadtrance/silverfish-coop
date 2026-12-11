@@ -56,8 +56,9 @@ async def request(client, visit, save, send, *, screen=None, pending=None, keep_
                 elif reason == pending:
                     delay = .25
                 else:
-                    raise refusal
+                    delay = None
                 if delay is None:
+                    await wait_current()
                     raise refusal
                 await asyncio.sleep(delay)
                 try:

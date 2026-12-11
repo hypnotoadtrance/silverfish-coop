@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_finite_shop, native_shop_view, native_trade_screen, party, runtime
+from tools.silverfish import native_finite_shop, native_inventory, native_shop_view, native_trade_screen, party, runtime
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
 from tools.silverfish.link import ActionTimeout
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
@@ -68,7 +68,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         pawn = "stock guest"
-        scope = session, epoch, 1, area, pawn, actor
+        scope = session, epoch, 1, area, pawn, actor, save
         operation = "d" * 32
         catalog = dict(map=area, actor=actor, count=0, wallet_after=10, offers=[])
         for change in (None, "screen", "save"):
@@ -92,7 +92,11 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                          gameplay_action=send)
                 view = ShopView()
                 with patch.object(view, "_render_stock", new_callable=AsyncMock) as render:
-                    await view._render(client, scope, operation, 2, opening=True)
+                    if change:
+                        with self.assertRaisesRegex(RuntimeError, "belongs to another visit"):
+                            await view._render(client, scope, operation, 2, opening=True)
+                    else:
+                        await view._render(client, scope, operation, 2, opening=True)
                 if change:
                     send.assert_awaited_once()
                     render.assert_not_awaited()
@@ -391,7 +395,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         pawn, guid = "stock guest", "D" * 32
         visit = (session, epoch, area, pawn)
-        scope = (session, epoch, 1, area, pawn, actor)
+        scope = (session, epoch, 1, area, pawn, actor, save)
         command = AsyncMock()
         client = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
                                  stock_interaction_scope=Mock(return_value=visit))
@@ -433,12 +437,49 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result, receipt)
                     self.assertEqual(request.await_count, 2)
 
+    async def test_take_ammo_refusal_only_restores_rounds_in_the_original_save(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid, ammo_guid = "stock guest", "D" * 32, "E" * 32
+        visit = session, epoch, area, pawn
+        scope = session, epoch, 1, area, pawn, actor, save
+        event = (2, 1, "unload", area, pawn, actor, guid, "4")
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                game = {"map": area, "save_scope": save, "native_resident_guest_status": True,
+                        "pawns": {"local": {"name": pawn}},
+                        "native_shop_view": dict(stock=True, state="unloading", sequence=1, map=area,
+                                                 pawn=pawn, actor=actor, guid=guid, rounds=4),
+                        "native_shop_view_request": dict(sequence=1, map=area, pawn=pawn, actor=actor, pending_event=2)}
+                weapon = "/Game/Classes/Items/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
+                command = AsyncMock(return_value={"new_guid": ammo_guid, "weapon_class": weapon, "class_path": BALL_AMMO})
+                client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
+                                         bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID),
+                                         stock_interaction_scope=lambda: visit, control=Mock())
+
+                async def refuse(*_args):
+                    if replaced:
+                        client.last_game = {**game, "save_scope": "f" * 32}
+                    raise ValueError("native_take_ammo_row_changed")
+
+                client.gameplay_action = AsyncMock(side_effect=refuse)
+                view = ShopView()
+                view.rendered = (scope, {})
+                with patch.object(view, "_finish_unload", new_callable=AsyncMock):
+                    await view.sync(client, True, events=[event])
+                client.gameplay_action.assert_awaited_once()
+                expected = [(native_inventory.TAKE_AMMO_LOCAL, session, epoch, area, save, pawn, guid, "4")]
+                if not replaced:
+                    expected.append((native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
+                                     "restore-ammo", guid, weapon, "4", ammo_guid, BALL_AMMO))
+                self.assertEqual([call.args for call in command.await_args_list], expected)
+
     async def test_committed_purchase_recovers_when_the_link_drops_and_the_shop_closes(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         pawn, guid = "stock guest", "D" * 32
         visit = session, epoch, area, pawn
-        scope = session, epoch, 1, area, pawn, actor
+        scope = session, epoch, 1, area, pawn, actor, save
         event = (2, 1, "buy", area, pawn, actor, guid, "20")
         frame = {"map": area, "save_scope": save, "native_resident_guest_status": True,
                  "pawns": {"local": {"name": pawn}}}
@@ -493,7 +534,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         pawn, guid = "stock guest", "D" * 32
         visit = (session, epoch, area, pawn)
-        scope = (session, epoch, 1, area, pawn, actor)
+        scope = (session, epoch, 1, area, pawn, actor, save)
         event = (2, 1, "buy", area, pawn, actor, guid, "20")
         game = {"map": area, "save_scope": save, "native_resident_guest_status": True,
                 "pawns": {"local": {"name": pawn}},
@@ -527,7 +568,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         pawn, guid = "stock guest", "D" * 32
         visit = (session, epoch, area, pawn)
-        scope = (session, epoch, 1, area, pawn, actor)
+        scope = (session, epoch, 1, area, pawn, actor, save)
         game = {"save_scope": save}
 
         async def replace_save(*args, **kwargs):
@@ -593,7 +634,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         command = AsyncMock()
         client = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
                                  stock_interaction_scope=Mock(return_value=(session, epoch, area, pawn)))
-        scope = (session, epoch, 1, area, pawn, actor)
+        scope = (session, epoch, 1, area, pawn, actor, save)
         view = ShopView()
         await view._project_transfer(client, scope, "sell", guid, result)
         command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
@@ -655,11 +696,11 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             return {"native_finite_shop": {"map": GUNSMITH, "actor": actor, "wallet_after": 500,
                                            "count": 0, "offers": []}}
 
-        client = SimpleNamespace(bridge=bridge, gameplay={"shared_wallet": 500},
+        client = SimpleNamespace(bridge=bridge, last_game={}, gameplay={"shared_wallet": 500},
                                  gameplay_action=AsyncMock(side_effect=query))
         view = ShopView()
         epoch = ("host", "visit")
-        view.stock_catalog = ((*epoch, 1, GUNSMITH, pawn, actor), 500, [row])
+        view.stock_catalog = ((*epoch, 1, GUNSMITH, pawn, actor, None), 500, [row])
         await view._sync_stock(client, epoch, game, 10.0)
         self.assertFalse(view.stock_poll.done())
         await view._sync_stock(client, epoch, game, 10.1)
@@ -684,9 +725,9 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         key = native_finite_shop.STOCK_REVISION
         revision = {"map": area, "epoch": epoch[1], "revisions": {actor: 8, regular: 9}}
         gameplay = {"shared_wallet": 500, key: dict(revision, epoch="previous")}
-        client = SimpleNamespace(bridge=bridge, gameplay=gameplay, gameplay_action=AsyncMock())
+        client = SimpleNamespace(bridge=bridge, last_game={}, gameplay=gameplay, gameplay_action=AsyncMock())
         view = ShopView()
-        view.stock_catalog = ((*epoch, 1, area, pawn, actor), 500, [])
+        view.stock_catalog = ((*epoch, 1, area, pawn, actor, None), 500, [])
         view.stock_poll_after = 60
         view.stock_revision = 7
 
@@ -718,11 +759,11 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         key = native_finite_shop.STOCK_REVISION
         client = SimpleNamespace(
             bridge=SimpleNamespace(command=AsyncMock()),
-            gameplay={key: {"map": area, "epoch": epoch[1], "revisions": {actor: 3}}},
+            last_game={}, gameplay={key: {"map": area, "epoch": epoch[1], "revisions": {actor: 3}}},
             gameplay_action=AsyncMock(return_value={"native_finite_shop": listing}),
         )
         view = ShopView()
-        view.stock_catalog = ((*epoch, 1, area, pawn, actor), 500, [])
+        view.stock_catalog = ((*epoch, 1, area, pawn, actor, None), 500, [])
 
         await view._sync_stock(client, epoch, game, 10.0)
         await view.stock_poll
@@ -942,7 +983,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
 
     def test_quantity_popup_quote_is_bound_to_current_stock_card(self):
         guid = "A" * 32
-        scope = ("host", "visit", 1, GUNSMITH, "guest pawn", MERCHANTS[GUNSMITH])
+        scope = ("host", "visit", 1, GUNSMITH, "guest pawn", MERCHANTS[GUNSMITH], None)
         view = ShopView()
         view.rendered = (scope, {guid: 750})
         screen = {"stock": True, "guid": guid, "price": 4}
@@ -978,7 +1019,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         game["native_shop_view_request"]["pending_event"] = 2
         bridge.native_shop_view_requests.return_value = []
         await view.sync(client, True)
-        scope = ("server", "zone", 1, GUNSMITH, pawn, actor)
+        scope = ("server", "zone", 1, GUNSMITH, pawn, actor, None)
         operation = uuid.uuid5(bridge.input_namespace, f"server:zone:{pawn}:shop:1:2").hex
         client.gameplay_action.assert_awaited_once_with("native-finite-shop-list", operation, None)
         view._render_stock.assert_awaited_once_with(client, scope, operation, 2, 500, offers, None)
@@ -1045,7 +1086,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                  stock_interaction_scope=lambda: ("host", "visit", GUNSMITH, pawn))
         view = ShopView()
         self.addAsyncCleanup(view.close)
-        view.rendered = (("host", "visit", 1, GUNSMITH, pawn, actor), {})
+        view.rendered = (("host", "visit", 1, GUNSMITH, pawn, actor, None), {})
         view._project_transfer = AsyncMock()
         await view.poll(client, True)
         await asyncio.wait_for(sent.wait(), 1)
@@ -1071,7 +1112,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
         guid = "A" * 32
         base = {"sequence": 1, "map": GUNSMITH, "pawn": pawn, "actor": actor}
-        scope = ("host", "visit", 1, GUNSMITH, pawn, actor)
+        scope = ("host", "visit", 1, GUNSMITH, pawn, actor, None)
         catalog = {"map": GUNSMITH, "actor": actor, "wallet_after": 400, "count": 0,
                    "offers": [], "stock_revision": 10}
         for kind in ("buy", "sell"):
