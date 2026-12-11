@@ -3012,6 +3012,9 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     assert missing["status"] == "guest_missing_contact_package_refused_receipt_unavailable", missing
     assert_same_package_inventory(before, await read(*scope))
     xp = {seat: state.get("quest_xp", 0) for seat, state in host.party["players"].items()}
+    recipients = set(host.roles().values()) & xp.keys()
+    assert {"host", character} <= recipients
+    expected_xp = {seat: old + (seat in recipients) for seat, old in xp.items()}
     original = engine.bridge.command
     applied, recovered, requests = [], [], []
 
@@ -3034,8 +3037,10 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     assert len(applied) == 1 and recovered == applied, (applied, recovered)
     _, _, _, _, operation, _, count, confirmed = requests[0][0]
     assert guest["guid"] == guid and guest["outcome"]["operation_id"] == operation
-    assert confirmed == "0" and host.party["native_quests"][native_sealed_package.QUEST]["step"] == -7
-    assert all(host.party["players"][seat]["quest_xp"] == old + 1 for seat, old in xp.items())
+    quest = host.party["native_quests"][native_sealed_package.QUEST]
+    assert confirmed == "0" and quest["step"] == -7
+    assert set(quest["recipients"]) == recipients
+    assert {seat: host.party["players"][seat].get("quest_xp", 0) for seat in xp} == expected_xp
     payload = await read(*scope)
     rows = {parts[3].decode("ascii"): parts[4].decode("ascii") for line in payload.splitlines()
             if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
@@ -3048,7 +3053,7 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     target = f"{identity['session']}@{identity['visit']}@{sequence}@{guid}|{count}|{confirmed}"
     replay = await host.resident_sealed_packages.guest(host, engine.bridge, member.guest_id, character, operation, target)
     assert replay[native_sealed_package.RESULT]["awards"] == applied[0]["awards"]
-    assert all(host.party["players"][seat]["quest_xp"] == old + 1 for seat, old in xp.items())
+    assert {seat: host.party["players"][seat].get("quest_xp", 0) for seat in xp} == expected_xp
     clock_advanced = assert_same_package_inventory(payload, await read(*scope))
     return {"debit": guid, "operation_id": operation, "replay_unchanged": True, "read_only_recovery": True,
             "awards": applied[0]["awards"], "clock_advanced_during_replay": clock_advanced}
