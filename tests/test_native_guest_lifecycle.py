@@ -299,12 +299,14 @@ class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
             return first, second
 
         members = SimpleNamespace(expire=Mock(side_effect=expire), get=present.get)
-        host = SimpleNamespace(members=members, last_game={}, report_guest_runtime_retired=Mock())
+        host = SimpleNamespace(members=members, last_game={}, report_guest_runtime_retired=Mock(),
+                               released_trade_seats={"peer1": "retained", "peer2": "retired"})
         transport = SimpleNamespace(release_guest=AsyncMock())
         await MultiHost._retire_expired_guests(host, transport)
         members.expire.assert_called_once_with(host.last_game)
         transport.release_guest.assert_awaited_once_with("peer2")
         host.report_guest_runtime_retired.assert_called_once_with("peer2")
+        self.assertEqual(host.released_trade_seats, {"peer1": "retained"})
 
 
 class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):

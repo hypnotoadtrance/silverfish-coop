@@ -120,6 +120,19 @@ class PartyMembersTests(unittest.TestCase):
         self.assertEqual((matched["guest"].alias, matched["guest"].binding), ("guest2", first.member.binding))
         self.assertEqual((matched["guest2"].alias, matched["guest2"].binding), ("guest", second.member.binding))
         self.assertEqual(matched["guest2"].pawn["location"], [2.0, 10.0, 20.0])
+        reordered["native_guest_save_members"] = {row["pawn"]: {"state": "bound"} for row in (self.one, self.two)}
+        expected = {
+            first.member.character_id: {"role": "guest", "alias": "guest2", "pawn": self.one["pawn"], "connected": True},
+            second.member.character_id: {"role": "guest2", "alias": "guest", "pawn": self.two["pawn"], "connected": True},
+        }
+        self.assertEqual(self.party.native_recipients(reordered), expected)
+        self.assertEqual(self.party.native_recipients(reordered, participants=matched), expected)
+        self.party.disconnect(second.member.guest_id)
+        expected[second.member.character_id]["connected"] = False
+        self.assertEqual(self.party.native_recipients(reordered), expected)
+        reordered["pawns"]["guest2"]["location"][0] = float("nan")
+        del expected[first.member.character_id]
+        self.assertEqual(self.party.native_recipients(reordered), expected)
         self.assertEqual(self.party.roles(), {"host": "host", "guest": self.first["character_id"],
                                               "guest2": self.second["character_id"]})
 

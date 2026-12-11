@@ -271,11 +271,35 @@ class PartyMembers:
 
     def match_pawns(self, game: dict | None, *, include_expired: bool = False) -> dict[str, PawnObservation]:
         """Match public aliases to stable roles using this frame's complete native census."""
+        result = {}
+        for member, binding, alias, location, health, max_health in self._matched_pawns(game, include_expired):
+            pawn = PawnTelemetry(name=binding.pawn, controller=binding.controller, location=list(location),
+                                 health=health, max_health=max_health)
+            result[member.role] = PawnObservation(member.role, alias, binding, pawn)
+        return result
+
+    def native_recipients(self, game: dict, *, participants=None) -> dict[str, dict]:
+        """Return bound recipient identities without copying unused pawn telemetry."""
+        if participants is None:
+            matches = ((member, alias, binding.pawn)
+                       for member, binding, alias, _, _, _ in self._matched_pawns(game, False))
+        else:
+            matches = ((member, observed.alias, observed.binding.pawn) for member in self.members
+                       if (observed := participants.get(member.role)) is not None)
+        scopes = game.get("native_guest_save_members", {})
+        return {
+            member.character_id: {"role": member.role, "alias": alias, "pawn": pawn,
+                                  "connected": member.disconnected_at is None}
+            for member, alias, pawn in matches
+            if member.ready and scopes.get(pawn, {}).get("state") == "bound"
+        }
+
+    def _matched_pawns(self, game, include_expired):
         if not isinstance(game, dict):
-            return {}
+            return
         sequence = game.get("sequence")
         if type(sequence) is not int or sequence < 1:
-            return {}
+            return
         # Connection identities often stay the same across bridge frames. Keep
         # a separate copy so in-place census changes still go through validation.
         census_fields = (game.get("mode"), game.get("state"), game.get("server_connection"),
@@ -291,14 +315,14 @@ class PartyMembers:
                 census = _census(game)
                 self._matched_census = _copy_frame(census_fields), census
         except ValueError:
-            return {}
+            return
         previous = self._last_census
         if previous is not None:
             if census.sequence < previous.sequence or (census.sequence == previous.sequence and census != previous):
-                return {}
+                return
         rows = game.get("pawns")
         if not isinstance(rows, dict):
-            return {}
+            return
 
         remote_rows = {}
         for alias, raw in rows.items():
@@ -309,7 +333,6 @@ class PartyMembers:
                 key = name, controller
                 remote_rows[key] = None if key in remote_rows else (alias, raw)
 
-        result = {}
         now = self.clock()
         for member in self.members:
             binding = member.binding
@@ -324,10 +347,7 @@ class PartyMembers:
             health, max_health = raw.get("health"), raw.get("max_health")
             if not _valid_pawn_telemetry(location, health, max_health):
                 continue
-            pawn = PawnTelemetry(name=binding.pawn, controller=binding.controller, location=list(location),
-                                 health=health, max_health=max_health)
-            result[member.role] = PawnObservation(member.role, alias, binding, pawn)
-        return result
+            yield member, binding, alias, location, health, max_health
 
     def mark_ready(self, guest_id: str, binding: Assignment) -> None:
         """Commit that this exact pawn has completed restore and placement."""

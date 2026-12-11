@@ -183,18 +183,7 @@ class MultiHost(Host):
         return (observation.alias, observation.binding) if observation else ("", None)
 
     def native_recipients(self, *, participants=None) -> dict[str, dict]:
-        scopes = self.last_game.get("native_guest_save_members", {})
-        if participants is None:
-            participants = self.members.match_pawns(self.last_game)
-        result = {}
-        for member in self.members.members:
-            observed = participants.get(member.role)
-            if member.ready and observed and scopes.get(observed.binding.pawn, {}).get("state") == "bound":
-                result[member.character_id] = {
-                    "role": member.role, "alias": observed.alias, "pawn": observed.binding.pawn,
-                    "connected": member.disconnected_at is None,
-                }
-        return result
+        return self.members.native_recipients(self.last_game, participants=participants)
 
     def _public_roster(self):
         participants = self.members.match_pawns(self.last_game)
