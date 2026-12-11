@@ -696,6 +696,37 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         host.control.event.assert_called_once_with("native_weapon_shot_unverified", character_id=OWNER,
                                                    action=combat.MELEE, operation_id="4" * 32, reason=unverified)
 
+    async def test_unverified_dig_receipt_stays_exact_without_blocking_the_next_contact(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        rejected = "mutation_unverified_stock_guest_dig_contact"
+        first = f"{SESSION}@{EPOCH}@1@{DIG_CONTACT}"
+        elsewhere = DIG_CONTACT.replace("1.0000,2.0000", "120.0000,200.0000")
+        second = f"{SESSION}@{EPOCH}@2@{elsewhere}"
+        next_operation = "4" * 32
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=(
+                {"status": rejected},
+                {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "-"},
+            ))) as dispatch,
+        ):
+            with self.assertRaisesRegex(combat.party.RuleError, rejected):
+                await state.apply(host, bridge, "peer", OWNER, OP, first, combat.DIG)
+            result = await state.apply(host, bridge, "peer", OWNER, next_operation, second, combat.DIG)
+            self.assertEqual(result[combat.DigInput.result_key]["contact"], elsewhere)
+            with self.assertRaisesRegex(combat.party.RuleError, rejected):
+                await state.apply(host, bridge, "peer", OWNER, OP, first, combat.DIG)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, next_operation, second, combat.DIG), result)
+            self.assertEqual([call.args[1][-2] for call in dispatch.await_args_list], [DIG_CONTACT, elsewhere])
+        host.control.event.assert_called_once_with("native_weapon_shot_unverified", character_id=OWNER,
+                                                   action=combat.DIG, operation_id=OP, reason=rejected)
+
     async def test_unverified_ammo_debit_still_blocks_reload_and_projectile_contact(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},

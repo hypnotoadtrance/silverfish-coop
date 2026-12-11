@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <format>
 #include <limits>
 #include <memory>
@@ -482,10 +483,25 @@ namespace
         U::FWeakObjectPtr world, pawn, controller, save, server;
         std::string session, visit, map, scope, guid;
         std::uint64_t pending{};
+        std::deque<silverfish::native_host_dig::ResidentDig> completed;
     };
 
+    constexpr std::size_t resident_dig_limit = 8;
     thread_local ResidentGuestDig resident_dig;
     thread_local std::uint64_t resident_dig_sequence{};
+
+    void retain_resident_dig_contact(ResidentGuestDig& owner)
+    {
+        if (!owner.pending || local_guest_dig.frame || owner.completed.size() >= resident_dig_limit) return;
+        silverfish::native_host_dig::GuestContact contact;
+        const auto state = silverfish::native_host_dig::read_guest_contact(owner.pawn.Get(), owner.pending, contact);
+        if (state == silverfish::native_host_dig::GuestContactState::waiting) return;
+        // The swing window qualifies contact capture. Delivery of a completed
+        // contact can wait for the local bridge while this same visit is active.
+        if (state == silverfish::native_host_dig::GuestContactState::found)
+            owner.completed.push_back({owner.pending, std::move(owner.guid), std::move(contact)});
+        owner.pending = 0;
+    }
 
     struct HolePreview
     {
@@ -521,8 +537,9 @@ namespace
             object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
             object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
             !boolean(spade, STR("HeldByPlayer"), true) || !boolean(pawn, STR("Dead"), false)) return;
+        retain_resident_dig_contact(owner);
+        if (local_guest_dig.frame || owner.pending || owner.completed.size() >= resident_dig_limit) return;
         const auto now = Clock::now();
-        if (local_guest_dig.frame || (owner.pending && now < local_guest_dig.expires)) return;
         std::string guid;
         if (!loot_escrow::selected_tool_guid(save, spade->GetClassPrivate(), guid)) return;
         owner.guid = std::move(guid);
@@ -1046,21 +1063,21 @@ namespace
         const auto contact = local_contact(*local_guest_dig.frame);
         if (!contact || squared_distance(contact->point, location(actor)) > 25.0) return;
         local_guest_dig.contact = contact;
-        actor->SetActorEnableCollision(false);
         auto preview = std::ranges::find_if(hole_previews, [actor](const auto& entry) {
             return entry.actor.Get() == actor;
         });
         if (preview != hole_previews.end()) return;
         preview = std::ranges::find_if(hole_previews, [](const auto& entry) { return !entry.actor.Get(); });
-        if (preview == hole_previews.end()) return;
-        // An absent shared result must not leave a permanent guest-only hole.
+        // An absent shared result must not leave a permanent guest-only hole,
+        // including when the tracking array has no space for another one.
         auto* lifespan = find<U::UFunction>(STR("/Script/Engine.Actor:SetLifeSpan"));
         auto* seconds = field<U::FFloatProperty>(lifespan, STR("InLifespan"));
         if (!lifespan || lifespan->GetNumParms() != 1 || lifespan->GetParmsSize() != sizeof(float) ||
             !seconds || seconds->GetOffset_Internal() != 0 || !lifespan->HasAnyFunctionFlags(U::FUNC_Native)) return;
         float lifetime{4.0f};
         actor->ProcessEvent(lifespan, &lifetime);
-        *preview = {actor, contact->point};
+        actor->SetActorEnableCollision(false);
+        if (preview != hole_previews.end()) *preview = {actor, contact->point};
     }
 
     void sync_hole_begin_play(Iteration& call, U::UObject* receiver, U::UFunction* function)
@@ -1964,15 +1981,15 @@ namespace silverfish::native_host_dig
             owner = {snapshot.world, pawn, snapshot.controller, save, snapshot.server_connection,
                 std::string{visit->session}, std::string{visit->visit}, std::string{visit->map}, std::string{visit->scope}};
         }
-        GuestContact contact;
-        if (!owner.pending || Clock::now() >= local_guest_dig.expires ||
-            read_guest_contact(pawn, owner.pending, contact) != GuestContactState::found) return {};
-        return ResidentDig{owner.pending, owner.guid, std::move(contact)};
+        retain_resident_dig_contact(owner);
+        if (owner.completed.empty()) return {};
+        return owner.completed.front();
     }
 
     void consume_resident_dig(std::uint64_t sequence)
     {
-        if (U::IsInGameThreadRaw() && resident_dig.pending == sequence) resident_dig.pending = 0;
+        if (U::IsInGameThreadRaw() && !resident_dig.completed.empty() &&
+            resident_dig.completed.front().sequence == sequence) resident_dig.completed.pop_front();
     }
 
     void retire_resident_dig()

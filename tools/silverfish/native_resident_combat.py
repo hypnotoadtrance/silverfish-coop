@@ -469,9 +469,9 @@ class HostCombat:
             self.recoveries.pop(character, None)
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
-                if action in (CONTACT, MELEE):
-                    # Native settlement records an uncertain impact by operation.
-                    # Later contacts can settle without replaying that impact.
+                if action in (CONTACT, MELEE, DIG):
+                    # Native settlement records each uncertain contact by operation.
+                    # Later contacts can settle without repeating the same mutation.
                     self._remember(receipts, sequence, fingerprint, {"error": status})
                 else:
                     self.quarantined.setdefault(character, {})[lane] = visit
