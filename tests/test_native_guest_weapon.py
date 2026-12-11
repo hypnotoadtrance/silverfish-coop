@@ -694,6 +694,45 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.await_count, 2)
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_malformed_selection_receipt_recovers_without_stopping_host(self):
+        action, pawn, guid, operation = native_guest_weapon.SELECT_EQUIPMENT, "exact pawn", "1" * 32, "a" * 32
+        for malformed, failed in (("ticket", False), ("missing weapon", False),
+                                  ("generic", False), ("ticket", True)):
+            with self.subTest(malformed=malformed, failed=failed):
+                host = self.host()
+                host.native_zones, host.zone_epoch = True, "epoch"
+                host.last_game["native_guest_save_retention"] = True
+                host.pending_guest_saves = {"character": (pawn, {})}
+                bridge = runtime.Bridge(Path("."), None)
+
+                async def reply(payload, timeout):
+                    nonce, *arguments = payload.decode().strip().split("\t")
+                    self.assertEqual(arguments, [action, pawn, guid, "character", "op:" + operation])
+                    bad_reply = failed or command.await_count == 1
+                    ack = "0" * 32 if bad_reply and malformed == "ticket" else nonce
+                    prefix = "" if bad_reply and malformed == "generic" else native_guest_weapon.REPLY_HEADER
+                    raw = (prefix + "schema\t1\nseq\t10\nsession\thost\thosting\tzone\t1\t0\n"
+                           + f"ack\t{ack}\taccepted\tguest selection\n")
+                    if not bad_reply or malformed == "ticket":
+                        raw += f"native-guest-weapon\tzone\tselect\t{pawn}\t{guid}\t1\tequipped\t-\t-\t1\t1\t-\t-\t-\t-\n"
+                    return raw
+
+                command = AsyncMock(side_effect=reply)
+                bridge.local_bridge = SimpleNamespace(command=command)
+                selection = native_guest_weapon.select_equipment(
+                    host, bridge, "character", f"epoch@{guid}", operation, resident=True)
+                if failed:
+                    with self.assertRaisesRegex(party.RuleError, "^native_guest_weapon_reply_unavailable$"):
+                        await selection
+                else:
+                    result = await selection
+                    self.assertTrue(result[native_guest_weapon.REPLY_RECOVERED])
+                    self.assertEqual(result["native_guest_weapon"]["guid"], guid)
+                self.assertEqual(command.await_count, 2)
+                self.assertFalse(host.stopping)
+                self.assertFalse(host.native_checkpoint_unsafe)
+                host.checkpoint_native.assert_not_awaited()
+
     async def test_preflight_denies_weapon_request_without_stopping_host(self):
         for action, target, refusal in (
             ("fire", "1" * 32, "guest_weapon_refused_detached_save"),

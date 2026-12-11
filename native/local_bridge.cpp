@@ -4194,6 +4194,33 @@ namespace
     thread_local std::deque<ResidentEquipmentReceipt> resident_equipment;
     thread_local std::vector<ResidentEquipmentReceipt> resident_held;
 
+    void remember_resident_held(const silverfish::session_observation::HostRoster& roster,
+                                const ResidentEquipmentReceipt& selected)
+    {
+        namespace session = silverfish::session_observation;
+        const auto held = std::ranges::find_if(resident_held, [&](const auto& old) {
+            return old.world.Get() == roster.world && old.pawn.Get() == selected.pawn.Get();
+        });
+        if (held != resident_held.end())
+        {
+            *held = selected;
+            return;
+        }
+        if (resident_held.size() >= session::host_roster_limit)
+        {
+            // Dormant rows can survive a brief census gap. A new ready pawn
+            // can take one of those slots without displacing a live peer.
+            const auto dormant = std::ranges::find_if(resident_held, [&](const auto& old) {
+                return old.world.Get() != roster.world || std::ranges::none_of(roster.guests, [&](const auto& member) {
+                    return member.state == session::RosterMemberState::ready && member.pawn == old.pawn.Get();
+                });
+            });
+            if (dormant == resident_held.end()) return;
+            resident_held.erase(dormant);
+        }
+        resident_held.push_back(selected);
+    }
+
     struct ResidentReloadReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
@@ -4309,14 +4336,11 @@ namespace
         std::erase_if(resident_consumable_receipts, retired);
         std::erase_if(resident_guest_shots, retired);
         std::erase_if(resident_held, [&](const auto& held) {
-            return held.world.Get() != roster.world ||
-                !items::still_equipped(held.pawn.Get(), held.save.Get(), held.actor.Get()) ||
-                std::ranges::none_of(roster.guests, [&](const auto& member) {
-                    return member.state == session::RosterMemberState::ready && member.pawn == held.pawn.Get();
-                });
+            return retired(held) || !items::still_equipped(held.pawn.Get(), held.save.Get(), held.actor.Get());
         });
         for (const auto& member : roster.guests)
         {
+            if (member.state != session::RosterMemberState::ready) continue;
             const auto current = std::ranges::find_if(resident_held, [&](const auto& held) {
                 return held.pawn.Get() == member.pawn;
             });
@@ -7242,14 +7266,7 @@ namespace
                         {
                             if (resident_equipment.size() >= 64) resident_equipment.pop_front();
                             resident_equipment.push_back(selected);
-                            if (result.accepted)
-                            {
-                                const auto held = std::ranges::find_if(resident_held, [&](const auto& old) {
-                                    return old.pawn.Get() == member->pawn && old.world.Get() == world;
-                                });
-                                if (held == resident_held.end()) resident_held.push_back(selected);
-                                else *held = selected;
-                            }
+                            if (result.accepted) remember_resident_held(roster, selected);
                         }
                     }
                 }

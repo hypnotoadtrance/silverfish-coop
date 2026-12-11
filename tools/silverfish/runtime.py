@@ -5486,10 +5486,12 @@ class Bridge:
                 receipt = self._parse_status(raw.removeprefix(combat.REPLY_HEADER), cache=False)
                 if (not receipt or receipt.get("mode") != "host" or receipt.get("state") != "hosting"
                         or type(receipt.get("sequence")) is not int or receipt.get("ack", {}).get("id") != fields[0]):
-                    raise RuntimeError(f"The local {action} receipt did not match the request")
+                    raise LocalCommandReplyUnavailable(f"The local {action} receipt did not match the request")
                 ack = receipt["ack"]
                 if ack["result"] != "accepted":
                     raise RuntimeError(ack["message"] or f"The game declined the {action} command")
+                if combat is native_guest_weapon and "native_guest_weapon" not in receipt:
+                    raise LocalCommandReplyUnavailable(f"The local {action} receipt is missing its weapon result")
                 receipt[combat.REPLY_BYTES] = len(raw.encode("utf-8"))
                 return receipt
             if action == native_world_loot.FRAME and raw.startswith(native_world_loot.FRAME_REPLY + "\t"):
@@ -5592,7 +5594,7 @@ class Bridge:
             status = self._parse_status(raw)
             if not status or status.get("ack", {}).get("id") != fields[0]:
                 if action not in {"leave", "native-save-scope-release"}:
-                    if command_id is not None or action == "native-guest-save-retain":
+                    if command_id is not None or combat is not None or action == "native-guest-save-retain":
                         raise LocalCommandReplyUnavailable("The local co-op command receipt did not match the request")
                     raise RuntimeError("The local co-op command receipt did not match the request")
                 # A later title frame can confirm the same acknowledgement after an unusable reply.
@@ -5603,6 +5605,9 @@ class Bridge:
                                                  min(timeout, 1), interval=.025)
                 except TimeoutError as error:
                     raise RuntimeError(f"The local {action} receipt did not match the request ({failure})") from error
+            if (combat is native_guest_weapon and status["ack"]["result"] == "accepted"
+                    and "native_guest_weapon" not in status):
+                raise LocalCommandReplyUnavailable(f"The local {action} receipt is missing its weapon result")
             if update_status:
                 self._local_status = status
         ack = status["ack"]

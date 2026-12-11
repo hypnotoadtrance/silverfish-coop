@@ -89,10 +89,10 @@ async def combat_command(bridge, command, operation, *, timeout):
     operation = f"op:{operation}"
     try:
         return await bridge.command(*command, operation, timeout=min(timeout, COMBAT_REPLY_WAIT), update_status=False)
-    except TimeoutError:
+    except (TimeoutError, LocalCommandReplyUnavailable):
         try:
             receipt = await bridge.command(*command, operation, timeout=timeout, update_status=False)
-        except (TimeoutError, LocalCommandNotSubmitted) as error:
+        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
             raise LocalCommandReplyUnavailable("The game did not return the combat result") from error
     return {**receipt, REPLY_RECOVERED: True}
 
