@@ -53,6 +53,17 @@ class NativeStockReputationTests(unittest.IsolatedAsyncioTestCase):
             reputation.PROJECT, SESSION, VISIT, AREA, PAWN, SAVE, catalog_body=b"Rep_Loner:1100\n7:50\n",
             update_status=False, timeout=2, skip_if_busy=True,
         )
+        client.stock_join_generation = 1
+        await guest.sync(client, True)
+        self.assertIsNotNone(guest.task)
+        client.stock_join_generation = 2
+        await guest.task
+        self.assertEqual(client.bridge.command.await_count, 1)
+        await guest.sync(client, True)
+        await guest.task
+        await guest.sync(client, True)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        self.assertEqual(client.bridge.command.await_args_list[0], client.bridge.command.await_args_list[1])
         frame.update(flags="-", bonuses="-")
         await guest.sync(client, True)
         await guest.task

@@ -642,6 +642,17 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 1)
 
+            view.expect_note(client, 3)
+            client.stock_join_generation = 1
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 1)
+            frame["note_revision"] = 3
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 2)
+            self.assertEqual(client.bridge.command.await_args_list[0], client.bridge.command.await_args_list[1])
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 2)
+
     async def test_replacement_save_can_project_before_previous_save_note_arrives(self):
         view = journal.GuestView()
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}}
@@ -679,12 +690,20 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                                                        "9", SESSION, timeout=1, skip_if_busy=False)
             self.assertEqual(view.activation_receipts, {7: 3})
 
+            async def replace_connection(*args, **kwargs):
+                client.stock_join_generation = 1
+                return {}
+
             frame["activation_revision"] = 3
+            client.bridge.command.side_effect = replace_connection
+            await view.refresh(client)
+            self.assertEqual(view.activation_receipts, {7: 3})
+            client.bridge.command.side_effect = None
             await view.refresh(client)
             client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "-", NONCE, PHOTO_PAWN,
                                                        "7", SESSION, timeout=1, skip_if_busy=False)
             await view.refresh(client)
-            self.assertEqual(client.bridge.command.await_count, 3)
+            self.assertEqual(client.bridge.command.await_count, 4)
             self.assertFalse(view.activation_receipts)
 
     def test_photo_needs_an_exact_scoped_actor_and_objective(self):

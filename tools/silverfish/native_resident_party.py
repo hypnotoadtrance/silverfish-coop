@@ -10,6 +10,7 @@ import uuid
 from . import party
 from .content_paths import actor_package
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import projection_binding
 
 
 VISIT_ROW = "native-resident-party-visit"
@@ -306,7 +307,7 @@ class HostRecovery:
 class GuestRecovery:
     def __init__(self):
         self.applied = None
-        self.retry_at = 0.0
+        self.retry = None
         self.markers = None
         self.markers_retry_at = 0.0
         self.pending_revives = {}
@@ -361,18 +362,23 @@ class GuestRecovery:
         if local is None:
             return
         _, _, sequence, downed, health = local
-        key = session, epoch, area, pawn, save, sequence, downed
-        now = time.monotonic()
-        if self.applied == key or now < self.retry_at:
+        visit = session, epoch, area, pawn
+        binding = projection_binding(client, visit)
+        if binding is None:
             return
-        self.retry_at = now + RETRY_DELAY
+        key = binding, sequence, downed
+        now = time.monotonic()
+        if self.applied == key or (self.retry and self.retry[0] == binding and now < self.retry[1]):
+            return
+        self.retry = binding, now + RETRY_DELAY
         try:
             await client.bridge.command(GUEST_PROJECT, session, epoch, area, save, pawn, str(sequence),
                                         "downed" if downed else "standing", str(health), timeout=1, update_status=False)
         except (OSError, RuntimeError, ValueError) as error:
-            client.control.event("native_resident_party_projection_deferred", reason=str(error))
+            if projection_binding(client, visit) == binding:
+                client.control.event("native_resident_party_projection_deferred", reason=str(error))
             return
-        if client.stock_interaction_scope() == (session, epoch, area, pawn) and client.last_game.get("save_scope") == save:
+        if projection_binding(client, visit) == binding:
             self.applied = key
 
     async def observe_casualties(self, client):
@@ -387,13 +393,16 @@ class GuestRecovery:
                                if injured and owner in observers and owner != viewer))
         if len(players) > MARKER_LIMIT:
             return
-        key = visit, players
+        binding = projection_binding(client, visit[:4])
+        if binding is None:
+            return
+        key = binding, players
         now = time.monotonic()
         if self.markers is None and not players:
             return
         if self.markers == key and (not players or now < self.markers_retry_at):
             return
-        if self.markers is not None and self.markers[0] != visit and not players:
+        if self.markers is not None and self.markers[0] != binding and not players:
             self.markers = None
             return
         # Publish immediately on change and refresh the lease only while anyone is down.
@@ -405,7 +414,7 @@ class GuestRecovery:
                                         ",".join(f"{player}:{injury}" for player, injury in players) or "-", timeout=.18,
                                         update_status=False, skip_if_busy=True)
         except (OSError, RuntimeError, ValueError):
-            if not players:
+            if not players and self.markers == key:
                 # Native expiry will remove a marker if the clear was missed.
                 self.markers = None
 

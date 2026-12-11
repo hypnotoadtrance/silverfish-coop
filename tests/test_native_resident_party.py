@@ -324,6 +324,31 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
             timeout=1, update_status=False,
         )
 
+    async def test_same_visit_rejoin_reapplies_downing_and_teammate_markers(self):
+        self.frame([[NEAR, NEAR_PAWN, 11, True, 0], ["host", HOST_PAWN, 12, True, 0]])
+        self.client.gameplay[recovery.FRAME]["observers"] = {"host": 7}
+        await self.recovery.project(self.client)
+        await self.recovery.observe_casualties(self.client)
+        first = self.client.bridge.command.await_args_list[:]
+        self.assertEqual([call.args[0] for call in first], [recovery.GUEST_PROJECT, recovery.MARKERS])
+        self.client.stock_join_generation = 1
+        await self.recovery.project(self.client)
+        await self.recovery.observe_casualties(self.client)
+        self.assertEqual(self.client.bridge.command.await_args_list[2:], first)
+        await self.recovery.project(self.client)
+        await self.recovery.observe_casualties(self.client)
+        self.assertEqual(self.client.bridge.command.await_count, 4)
+
+        async def continue_rejoining(*args, **kwargs):
+            self.client.stock_join_generation = 3
+
+        self.client.stock_join_generation = 2
+        self.client.bridge.command.side_effect = continue_rejoining
+        await self.recovery.project(self.client)
+        self.client.bridge.command.side_effect = None
+        await self.recovery.project(self.client)
+        self.assertEqual(self.client.bridge.command.await_args_list[4:], [first[0], first[0]])
+
     async def test_guest_stock_press_requires_current_scope_and_a_downed_teammate(self):
         stock_press = press(LOCAL_GUEST_PAWN, "21", visit=EPOCH, injury="12")
         self.frame([[NEAR, NEAR_PAWN, 11, True, 0]])

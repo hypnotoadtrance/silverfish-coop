@@ -6,6 +6,7 @@ import time
 from . import native_guest_inventory, native_inventory_layout, party
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, asset_name, quest_id, table_object_path
 from .local_bridge import LocalCommandDeferred, LocalCommandInvalidPayload, LocalCommandNotSubmitted
+from .resident_projection_retry import projection_binding
 
 
 CAPTURE = "native-stock-quest-journal-capture"
@@ -617,9 +618,12 @@ class GuestView:
         scope, save = binding
         if scope is None or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save) or time.monotonic() - client.gameplay_seen >= 2:
             return
+        connection = projection_binding(client, scope)
+        if connection is None:
+            return
         session, visit, area, pawn = scope
-        if self.scope != binding:
-            self.scope, self.applied, self.retry_at, self.retry_projection = binding, None, 0., None
+        if self.scope != connection:
+            self.scope, self.applied, self.retry_at, self.retry_projection = connection, None, 0., None
         if self.activation_scope != binding:
             self.activation_receipts.clear()
         frame = client.gameplay.get("host_world", {}).get(KEY)
@@ -689,7 +693,7 @@ class GuestView:
         except LocalCommandDeferred:
             return
         except (OSError, RuntimeError, ValueError) as error:
-            if self.scope != binding or self._binding(client) != binding:
+            if self.scope != connection or projection_binding(client, scope) != connection:
                 return
             # An uncertain command may already have replaced the journal. Even
             # the last confirmed host frame must be reapplied if it returns.
@@ -699,7 +703,7 @@ class GuestView:
             self.retry_projection = projection
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
-        if self.scope == binding and self._binding(client) == binding:
+        if self.scope == connection and projection_binding(client, scope) == connection:
             if sequences and self.activation_scope == binding:
                 for sequence in sequences:
                     if self.activation_receipts.get(sequence) == settled[sequence]:

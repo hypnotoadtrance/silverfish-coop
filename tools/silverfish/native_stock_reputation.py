@@ -6,6 +6,7 @@ import re
 import time
 
 from .local_bridge import LocalCommandDeferred
+from .resident_projection_retry import projection_binding
 
 
 STATUS = "native-resident-reputation"
@@ -75,22 +76,22 @@ class GuestReputation:
 
     async def sync(self, client, active):
         visit_scope = client.stock_interaction_scope() if active else None
-        save = client.last_game.get("save_scope")
-        scope = None
-        if visit_scope and isinstance(save, str) and re.fullmatch(r"[0-9a-f]{32}", save):
-            scope = (*visit_scope, save)
-        if self.scope != scope:
+        binding = projection_binding(client, visit_scope)
+        if binding is not None and (not isinstance(binding[1], str) or not re.fullmatch(r"[0-9a-f]{32}", binding[1])):
+            binding = None
+        if self.scope != binding:
             await self.close()
-            self.scope = scope
+            self.scope = binding
         if self.task is not None:
             if not self.task.done():
                 return
             self.applied, delay = await self.task
             self.task = None
             self.retry_after = time.monotonic() + delay
-        if not scope or time.monotonic() < self.retry_after:
+        if (binding is None or projection_binding(client, visit_scope) != binding
+                or time.monotonic() < self.retry_after):
             return
-        session, visit, area = scope[:3]
+        session, visit, area, _ = visit_scope
         frame = client.gameplay.get(FRAME)
         if (not isinstance(frame, dict) or tuple(frame.get(key) for key in ("session", "visit", "map"))
                 != (session, visit, area) or time.monotonic() - client.gameplay_seen >= 3):
@@ -98,13 +99,16 @@ class GuestReputation:
         values = frame.get("flags"), frame.get("bonuses")
         if values == self.applied or parse_status(*values) is None:
             return
-        self.task = asyncio.create_task(self._apply(client, scope, values))
+        self.task = asyncio.create_task(self._apply(client, binding, values))
 
     @staticmethod
-    async def _apply(client, scope, values):
+    async def _apply(client, binding, values):
+        visit, save, _ = binding
+        if projection_binding(client, visit) != binding:
+            return None, 0
         body = ("\n".join(values) + "\n").encode("ascii")
         try:
-            await client.bridge.command(PROJECT, *scope, catalog_body=body,
+            await client.bridge.command(PROJECT, *visit, save, catalog_body=body,
                                         update_status=False, timeout=2, skip_if_busy=True)
         except LocalCommandDeferred:
             return None, .05
