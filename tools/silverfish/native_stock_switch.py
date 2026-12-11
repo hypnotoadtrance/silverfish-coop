@@ -201,6 +201,15 @@ class HostView:
             self.scope = scope
         if game.get("state") != "hosting":
             return
+        retired = game.get(RETIRED, {})
+        retained = game.get(RETAINED, {})
+        if retired or retained:
+            # The worker can miss a replacement actor's live frame before its room
+            # unloads. Keep the old break only until newer evidence covers it.
+            for actor, row in tuple(self.terminal.items()):
+                version = row[OBSERVED]
+                if retired.get(actor, 0) >= version or retained.get(actor, {}).get(OBSERVED, 0) > version:
+                    del self.terminal[actor]
         for actor, row in game.get(KEY, {}).items():
             if row.get("lamp") not in _TERMINAL_LAMP_STATES:
                 self.terminal.pop(actor, None)

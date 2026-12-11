@@ -233,6 +233,47 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         host.observe_host_frame(dict(base, sequence=11, **{switches.CENSUS: 11}))
         self.assertEqual(host.public_gameplay()[switches.KEY]["switches"], {})
 
+    def test_late_guest_does_not_receive_superseded_streamed_lamp_damage(self):
+        area, epoch = OBSERVATORY, "2" * 32
+        room = "/CommunityMaps/Outbuilding.Outbuilding:PersistentLevel."
+        lamp = f"Red-Lamp_C {room}Red-Lamp_C_1"
+        other_lamp = f"Red-Lamp_C {room}Red-Lamp_C_2"
+        bridge = runtime.Bridge(None, None)
+
+        def status(sequence, *rows):
+            report = f"schema\t1\nseq\t{sequence}\nsession\thost\thosting\t{area}\t1\t0\n"
+            report += "".join("\t".join(row) + "\n" for row in rows)
+            game = bridge._parse_status(report)
+            self.assertIsNotNone(game)
+            return game
+
+        def power(tag, actor, version, condition):
+            return tag, area, actor, "0", "0", "0", "0", "-", "-", condition, f"v={version}"
+
+        for evidence in (
+            (switches.RETIRED_TAG, area, lamp, "13"),
+            power(switches.RETAINED_TAG, lamp, 13, "intact"),
+        ):
+            with self.subTest(evidence=evidence[0]):
+                view = switches.HostView()
+                broken = status(11, power(switches.TAG, lamp, 10, "broken"),
+                                power(switches.TAG, other_lamp, 11, "removed"))
+                view.observe(broken, epoch)
+                earlier = status(12, (switches.RETIRED_TAG, area, lamp, "9"))
+                view.observe(earlier, epoch)
+                self.assertEqual(view.frame(earlier, epoch)["switches"], broken[switches.KEY])
+
+                changed = status(13, evidence)
+                view.observe(changed, epoch)
+                self.assertEqual(view.frame(changed, epoch)["switches"],
+                                 {other_lamp: broken[switches.KEY][other_lamp], **changed.get(switches.RETAINED, {})})
+
+                # Native history is bounded. Its eventual eviction must never
+                # make the original break become current again.
+                expired = status(14)
+                view.observe(expired, epoch)
+                self.assertEqual(view.frame(expired, epoch)["switches"], {other_lamp: broken[switches.KEY][other_lamp]})
+
     async def test_late_guest_gets_intact_lamp_state_after_host_unloads_its_room(self):
         area, session, save, epoch = OBSERVATORY, "a" * 32, "b" * 32, "c" * 32
         room = "/CommunityMaps/LoadedHarbor.Harbor:PersistentLevel."
