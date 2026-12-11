@@ -11,7 +11,7 @@ import time
 from . import native_dead_drop, native_inventory_grant, native_loose_pickup, native_loot, native_mushrooms, native_pickup_audio, party
 from .authored_loot import same_pose, valid_item_transform
 from .content_paths import actor_source_map, item_class_name, named_actor
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 
@@ -777,14 +777,17 @@ class GuestView:
         scope = client.stock_interaction_scope()
         if not self.observe_publication(client, scope, frame):
             return
+        binding = self.scope
         now = time.monotonic()
         ready = ((source, item) for source, item in self.pending.items() if now >= self.retry_at.get(source, 0))
         for source, class_path in tuple(islice(ready, _VIEW_BATCH)):
-            if not self._observe(client, scope):
+            if not self._observe(client, scope) or self.scope != binding:
                 break
+            if self.pending.get(source) != class_path:
+                continue
             try:
                 if self._replenished.get(source) == class_path:
-                    await self._command(client, scope, source, class_path, "replenish")
+                    await self._command(client, scope, source, class_path, "replenish", skip_if_busy=True)
                     if self._replenished.get(source) != class_path:
                         continue
                     self.confirmed.pop(source, None)
@@ -792,9 +795,11 @@ class GuestView:
                     self.pending.pop(source, None)
                     self.retry_at.pop(source, None)
                 else:
-                    await self.retire(client, scope, source, class_path)
+                    await self.retire(client, scope, source, class_path, skip_if_busy=True)
+            except LocalCommandDeferred:
+                break
             except (OSError, RuntimeError, ValueError):
-                if self._observe(client, scope) and source in self.pending:
+                if self._observe(client, scope) and self.scope == binding and source in self.pending:
                     self.retry_at[source] = time.monotonic() + _VIEW_RETRY_SECONDS
                     self.pending.move_to_end(source)
 
@@ -811,14 +816,18 @@ class GuestView:
         prior = self._quest_view
         if prior and now - prior[0] < native_dead_drop.REFRESH_SECONDS and same_pose(prior[1], transform):
             return
-        self._quest_view = now, transform
+        binding = self.scope
         axes = (*transform["position"], *transform["rotation"], *transform["scale"])
         try:
             await self._command(client, scope, drop.occurrence, drop.class_path, "place",
-                                ",".join(f"{axis:.6f}" for axis in axes))
+                                ",".join(f"{axis:.6f}" for axis in axes), skip_if_busy=True)
+        except LocalCommandDeferred:
+            return
         except (OSError, RuntimeError, ValueError):
             # A missing stock copy can still initialize while the visit is loading.
-            return
+            pass
+        if self._observe(client, scope) and self.scope == binding and drop.occurrence not in self.confirmed:
+            self._quest_view = now, transform
 
     @staticmethod
     def _authored_quest_items(frame, scope):
@@ -893,7 +902,10 @@ class GuestView:
             return latest_items
 
         if renewals:
-            await self._renew_authored_quests(client, scope, binding, renewals, current_items)
+            try:
+                await self._renew_authored_quests(client, scope, binding, renewals, current_items)
+            except LocalCommandDeferred:
+                return
         for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
             desired_items = current_items()
             if desired_items is None:
@@ -901,20 +913,26 @@ class GuestView:
             desired = None if source in self.confirmed else desired_items.get(source)
             if row != desired:
                 continue
-            self._quest_attempts[source] = time.monotonic()
             selected = row if row is not None else previous
             arguments = [selected["quest"]]
             if row is not None:
                 pose = row["transform"]
                 arguments.append(",".join(f"{axis:.6f}" for axis in (*pose["position"], *pose["rotation"], *pose["scale"])))
+            attempted_at = time.monotonic()
+            failure = None
             try:
                 lease = await self._command(client, scope, source, selected["class_path"],
                                             "place-quest" if row is not None else "clear-quest", *arguments,
                                             timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
-            except PickupRefused as error:
-                if not self._observe(client, scope) or self.scope != binding:
-                    break
-                reason = str(error)
+            except LocalCommandDeferred:
+                break
+            except (OSError, RuntimeError, ValueError) as error:
+                failure = error
+            if not self._observe(client, scope) or self.scope != binding:
+                break
+            self._quest_attempts[source] = attempted_at
+            if isinstance(failure, PickupRefused):
+                reason = str(failure)
                 recheck = reason in _QUEST_RECHECK_REFUSALS
                 if recheck or reason in _QUEST_TERMINAL_REFUSALS:
                     if row is None:
@@ -924,8 +942,7 @@ class GuestView:
                         # the host's placement remains unchanged.
                         until = time.monotonic() + _QUEST_QUALIFICATION_RETRY if recheck else float("inf")
                         self._quest_rejected[source] = row, until
-                continue
-            except (OSError, RuntimeError, ValueError):
+            if failure is not None:
                 continue
             self._quest_rejected.pop(source, None)
             if row is None:
@@ -951,6 +968,8 @@ class GuestView:
                 reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, "-", "-", QUEST_RENEW,
                                                     ",".join(map(str, batch)), timeout=_QUEST_COMMAND_TIMEOUT,
                                                     update_status=False, skip_if_busy=True)
+            except LocalCommandDeferred:
+                raise
             except (OSError, RuntimeError, ValueError):
                 return
             if not self._observe(client, scope) or self.scope != binding:
@@ -962,7 +981,7 @@ class GuestView:
                 self._quest_placements[source] = ((row, now, lease) if lease in renewed
                                                   else (row, -float("inf"), None))
 
-    async def retire(self, client, scope, source, class_path):
+    async def retire(self, client, scope, source, class_path, **bridge_options):
         if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:
             return False
         if self._replenished.get(source) == class_path:
@@ -970,7 +989,7 @@ class GuestView:
         self.confirmed[source] = class_path
         self.pending[source] = class_path
         if self.hidden.get(source) != class_path:
-            await self._command(client, scope, source, class_path, "retire")
+            await self._command(client, scope, source, class_path, "retire", **bridge_options)
             if self._replenished.get(source) == class_path:
                 return False
             self.hidden[source] = class_path
