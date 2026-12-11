@@ -7954,6 +7954,9 @@ class Client:
             self.stock_join_generation += 1
             if connected.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
                 self.world_loot.rebind_resident_connection()
+                self.resident_avatar_view = resident_avatar.View()
+                self.last_avatar_sent = None
+                self.next_avatar_attempt = 0.
             self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()
 
@@ -9223,8 +9226,13 @@ class Client:
         self.departure_ready = offer
         self._schedule_gameplay_snapshot(edges_only=True)
 
-    async def _request_gameplay_snapshot(self, request: dict, *, voice_report=None, notice=None) -> tuple[dict, float]:
+    async def _request_gameplay_snapshot(self, request: dict, *, voice_report=None, notice=None,
+                                         stock_connection=None) -> tuple[dict, float]:
         binding = self.stock_interaction_scope(), self.last_game.get("save_scope")
+        if stock_connection is None:
+            stock_connection = self.stock_join_generation
+        elif stock_connection != self.stock_join_generation:
+            request.pop(resident_avatar.REPORT, None)
         if voice_report is not None and voice_report[0] != binding:
             request.pop(native_voice.REPORT)
             voice_report = None
@@ -9234,7 +9242,7 @@ class Client:
                     and reply.get("ok") is False and reply.get("error") == "native_actions_busy"):
                 self.transport.retry_busy_gameplay_change(notice[1])
             row = request.get(resident_avatar.REPORT)
-            avatar_ack = reply.get(resident_avatar.ACK)
+            avatar_ack = reply.get(resident_avatar.ACK) if stock_connection == self.stock_join_generation else None
             voice_ack = reply.get(native_voice.ACK)
             if ((type(avatar_ack) is int or type(voice_ack) is int)
                     and reply.get("ok") is True and reply.get("zone_epoch") == self.zone_epoch
@@ -9390,7 +9398,7 @@ class Client:
         self.last_sprint_sent, self.last_aim_sent = sprint_update, aim_update
         self.snapshot_request = asyncio.create_task(
             self._request_gameplay_snapshot(request, voice_report=voice_report if voice_pending else None,
-                                            notice=notice))
+                                            notice=notice, stock_connection=self.stock_join_generation))
         if capture := interaction_timing.active.get():
             capture.snapshot_started(trigger)
 

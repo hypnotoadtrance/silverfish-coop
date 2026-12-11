@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -377,6 +378,96 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
         await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,), party)
         self.assertEqual(view.applied[1], ((row,), party))
         self.assertEqual(bridge.local_bridge.command.await_count, 7)
+
+    async def test_rejoining_stock_connection_republishes_the_unchanged_outfit_and_party(self):
+        peer = look_row(12, 3)
+        outfit = look_row(23, 5)
+        party = ((12, "Renée", 63, False),)
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE, "sequence": 4,
+                runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": GUEST_PAWN}},
+                avatar.LOCAL: {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, GUEST_PAWN), "row": outfit}}
+        staged = {"state": "connected", "map": OBSERVATORY, "pawn": GUEST_PAWN, "ack": {"message": "staged"}}
+        bridge = Mock(command=AsyncMock(return_value=staged))
+        request = AsyncMock(return_value={"ok": True, "zone_epoch": VISIT, avatar.ACK: 5})
+        transport = SimpleNamespace(address=("127.0.0.1", 7777), connected=True, request=request, session_end=None)
+        client = service.Client(Mock(), transport, {"character_id": "guest", "native_zones": True}, bridge)
+        self.addAsyncCleanup(client.cancel_gameplay_snapshot)
+        client.host_session, client.zone_epoch, client.expected_zone = SESSION, VISIT, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client._complete_game_link(game)
+
+        async def project():
+            await client.resident_avatar_view.sync(bridge, client.last_game, SESSION, VISIT, (peer,), party)
+
+        async def report():
+            client._schedule_gameplay_snapshot(edges_only=True)
+            self.assertIsNotNone(client.snapshot_request)
+            await client.snapshot_request
+            await client.cancel_gameplay_snapshot()
+
+        await project()
+        await report()
+        self.assertEqual(client.last_avatar_sent, (VISIT, outfit))
+        await project()
+        bridge.command.assert_awaited_once()
+
+        client._complete_game_link({**game, "sequence": 8})
+        await project()
+        self.assertEqual(bridge.command.await_count, 2)
+        await report()
+        self.assertEqual(client.last_avatar_sent, (VISIT, outfit))
+        self.assertEqual(bridge.command.await_args_list[0].kwargs, bridge.command.await_args_list[1].kwargs)
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(request.await_args.args[0][avatar.REPORT], outfit)
+        await project()
+        self.assertEqual(bridge.command.await_count, 2)
+
+        client._complete_game_link({**game, "sequence": 9})
+        client._schedule_gameplay_snapshot(edges_only=True)
+        self.assertIsNotNone(client.snapshot_request)
+        client._complete_game_link({**game, "sequence": 10})
+        await client.snapshot_request
+        self.assertNotIn(avatar.REPORT, request.await_args.args[0])
+        self.assertIsNone(client.last_avatar_sent)
+        await client.cancel_gameplay_snapshot()
+        await report()
+        self.assertEqual(request.await_args.args[0][avatar.REPORT], outfit)
+
+    async def test_stock_rejoin_ignores_staging_and_outfit_acknowledgement_from_old_connection(self):
+        row = look_row(23, 5)
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE, "sequence": 4,
+                runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": GUEST_PAWN}}}
+        bridge = Mock()
+        transport = Mock(address=("127.0.0.1", 7777))
+        client = service.Client(Mock(), transport, {"character_id": "guest", "native_zones": True}, bridge)
+        client.host_session, client.zone_epoch, client.expected_zone = SESSION, VISIT, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client._complete_game_link(game)
+        entered_bridge, entered_host, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stage(*args, **kwargs):
+            entered_bridge.set()
+            await release.wait()
+            return {"state": "connected", "map": OBSERVATORY, "pawn": GUEST_PAWN, "ack": {"message": "staged"}}
+
+        async def acknowledge(payload, *, timeout):
+            entered_host.set()
+            await release.wait()
+            return {"ok": True, "zone_epoch": VISIT, avatar.ACK: 5}
+
+        bridge.command = AsyncMock(side_effect=stage)
+        transport.request = AsyncMock(side_effect=acknowledge)
+        staging = asyncio.create_task(client.resident_avatar_view.sync(bridge, game, SESSION, VISIT, (look_row(12, 3),)))
+        sending = asyncio.create_task(client._request_gameplay_snapshot(
+            {"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: row}))
+        try:
+            await asyncio.wait_for(asyncio.gather(entered_bridge.wait(), entered_host.wait()), timeout=1)
+            client._complete_game_link({**game, "sequence": 9})
+        finally:
+            release.set()
+            await asyncio.gather(staging, sending)
+        self.assertIsNone(client.resident_avatar_view.applied)
+        self.assertIsNone(client.last_avatar_sent)
 
     async def test_bridge_requires_native_memory_and_a_framed_roster_body(self):
         bridge = runtime.Bridge(Path("unused"), None)
