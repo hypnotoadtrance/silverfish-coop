@@ -38,13 +38,6 @@
 
     thread_local FixedView host_fixed, guest_fixed;
 
-    bool placed_prop_identity(std::string_view id)
-    {
-        if (placed_prop_name(id)) return true;
-        const auto path = silverfish::world_path::level_actor(id);
-        return path && placed_prop_name(path->leaf);
-    }
-
     bool qualifying_fixed(U::UObject* object_actor, U::UWorld* world)
     {
         if (!breakable_object(object_actor) || !breakable_object(world) || !object_actor->HasAnyFlags(U::RF_WasLoaded))

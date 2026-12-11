@@ -38,7 +38,7 @@ FIXED_EXPLOSIVES = "native_fixed_explosives"
 ACID_POOLS = "native_acid_pools"
 ACID_POOL_VIEW = "native_acid_pool_view"
 RESIDENT_ACID = "native-resident-acid-pools-project"
-MAX_ACID_ROSTER_BYTES = 16 * 1024
+MAX_ACID_ROSTER_BYTES = 28 * 1024
 RESIDENT_FIXED = "native-resident-fixed-explosives-project"
 FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
 MAX_FIXED_ROSTER_BYTES = 28 * 1024
@@ -82,12 +82,22 @@ _ACID_STATE = re.compile(r"([^:]{1,96}):[afe]((?::[-.0-9,]+){3}(?::[0-9]{1,2}\.[
 _ACID_VECTOR = re.compile(r"-?[0-9]{1,8}\.[0-9]{3}(?:,-?[0-9]{1,8}\.[0-9]{3}){2}")
 
 
-def valid_acid_pools(states):
+def valid_acid_pools(states, area=None):
     if not isinstance(states, list) or len(states) > _MAX_ACID_POOLS:
         return False
     previous = ""
     for state in states:
-        match = _ACID_STATE.fullmatch(state) if isinstance(state, str) else None
+        if not isinstance(state, str):
+            return False
+        if state.startswith("/"):
+            identity, _, phase = state.partition(":")
+            if (len(state) > 384 or identity <= previous or phase not in ("a", "f", "e", "r")
+                    or actor_package(identity.replace("@", ":", 1)) in (None, area)
+                    or not placed_prop_name(identity.rsplit(".", 1)[-1])):
+                return False
+            previous = identity
+            continue
+        match = _ACID_STATE.fullmatch(state)
         if not match or match[1] <= previous or not placed_prop_name(match[1]):
             return False
         identity, transform = match.groups()
@@ -230,7 +240,8 @@ class AcidPoolPlayback:
         if not _current_roster(client, frame, visit):
             return
         await _project_resident_roster(
-            self, client, visit, RESIDENT_ACID, ACID_POOL_VIEW, frame.get("actors"), valid_acid_pools)
+            self, client, visit, RESIDENT_ACID, ACID_POOL_VIEW, frame.get("actors"),
+            lambda states: valid_acid_pools(states, visit[2]))
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")
@@ -249,7 +260,7 @@ class AcidPoolPlayback:
             return game
         if self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]:
             return game
-        if not valid_acid_pools(states):
+        if not valid_acid_pools(states, area) or any(state.startswith("/") for state in states):
             return game
         try:
             updated = await bridge.command("native-acid-pools-apply", area, epoch, *(states or ["-"]), timeout=1.5)

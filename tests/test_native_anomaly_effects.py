@@ -2,9 +2,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from tools.silverfish import gameplay_snapshot
 from tools.silverfish.local_bridge import LocalCommandDeferred
 from tools.silverfish.native_anomaly_effects import (
-    ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
+    ACID_POOLS, ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosiveHostView, FixedExplosivePlayback, fixed_resident_reply,
     MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
     STOCK_EXPLOSION_VIEW, RESIDENT_STOCK_EXPLOSION, ResidentStockExplosionPlayback,
@@ -431,8 +432,23 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         visit = session, epoch, ANGLER_MAP, "Guest"
         client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
                       stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock()))
-        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": []}
-        command = (RESIDENT_ACID, ANGLER_MAP, session, epoch, save, "Guest", "-")
+        name = "Acid-Pool_BP_C_1"
+        one, two = (f"/Workshop-Pack/Depot-{room}.Depot@PersistentLevel.{name}" for room in ("A", "B"))
+        rows = [f"{one}:f", f"{two}:r", f"{name}:a"]
+        self.assertTrue(valid_acid_pools(rows))
+        self.assertEqual(gameplay_snapshot._roster_members(rows, ACID_POOLS),
+                         dict(zip((one, two, name), rows)))
+        bridge = Bridge(Path("."), Mock())
+        status = bridge._parse_status(
+            f"schema\t1\nseq\t1\nsession\thost\thosting\t{ANGLER_MAP}\t0\t0\n"
+            f"native-acid-pool-roster\t{ANGLER_MAP}\t{'|'.join(rows)}\n", cache=False)
+        self.assertEqual(status[ACID_POOLS], rows)
+        self.assertFalse(valid_acid_pools([f"{one}:f", f"{one}:r"]))
+        self.assertFalse(valid_acid_pools([f"{name}:r"]))
+        self.assertFalse(valid_acid_pools([f"{one}:f:0.000,0.000,0.000"]))
+        self.assertFalse(valid_acid_pools([f"{ANGLER_MAP}.CrossRoads_P@PersistentLevel.{name}:a"], ANGLER_MAP))
+        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": rows}
+        command = (RESIDENT_ACID, ANGLER_MAP, session, epoch, save, "Guest", "|".join(rows))
         reply = {ACID_POOL_VIEW: {"map": ANGLER_MAP, "epoch": epoch}}
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
             await playback.project_resident(client, {**frame, "epoch": "different"}, visit)

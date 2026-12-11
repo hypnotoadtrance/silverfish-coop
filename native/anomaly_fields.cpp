@@ -1167,6 +1167,13 @@ namespace
             std::ranges::all_of(id, silverfish::content_paths::asset_token<char>);
     }
 
+    bool placed_prop_identity(std::string_view id)
+    {
+        if (placed_prop_name(id)) return true;
+        const auto path = silverfish::world_path::level_actor(id);
+        return path && placed_prop_name(path->leaf);
+    }
+
     bool breakable_level_id(std::string_view id)
     {
         constexpr std::string_view suffix = ":PersistentLevel";
@@ -1469,10 +1476,14 @@ namespace
         if (!type || type->GetFName() != acid_pool_name || type->GetPathName() != acid_pool_class ||
             actor->IsUnreachable()) return nullptr;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        auto* level = static_cast<U::AActor*>(actor)->GetLevel();
         auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
         auto* dot = object(actor, STR("DotVolume"));
         auto* dot_type = dot ? dot->GetClassPrivate() : nullptr;
-        if (!world || actor->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
+        if (!world || !level || actor->GetOuterPrivate() != level ||
+            (level != object(world, STR("PersistentLevel")) &&
+             (!actor->HasAnyFlags(U::RF_WasLoaded) || !breakable_level_visible(level, world) ||
+              !(silverfish::native_host_resume::ordinary_active() || silverfish::native_guest_join::ordinary_active()))) ||
             !replicates || replicates->GetPropertyValueInContainer(actor) || !dot_type ||
             dot_type->GetFName() != acid_dot_name || dot_type->GetPathName() != acid_dot_class ||
             dot->GetOuterPrivate() != actor) return nullptr;
@@ -2608,15 +2619,18 @@ namespace silverfish::native_anomaly_fields
         if (now < view.next_sample) return view.roster.empty() ? std::nullopt : std::optional<std::string_view>{view.roster};
         view.next_sample = now + std::chrono::milliseconds(100);
 
+        const auto sample = [world](U::AActor* actor) {
+            if (acid_reader.world.Get() != world || !acid_reader.destroying) remember_acid_pool(actor, world);
+            return acid_reader.world.Get() == world && acid_reader.destroying ? acid_sample_phase(acid_reader, actor) : '?';
+        };
         std::vector<AcidState> states;
         for (const auto* actors : {&view.placed, &view.spawned})
             for (const auto& entry : *actors)
             {
+                if (entry.id.starts_with('/')) continue;
                 auto* actor = acid_actor(entry.actor, world);
                 if (!actor) continue;
-                if (acid_reader.world.Get() != world || !acid_reader.destroying) remember_acid_pool(actor, world);
-                if (acid_reader.world.Get() != world || !acid_reader.destroying) return {};
-                const auto phase = acid_sample_phase(acid_reader, actor);
+                const auto phase = sample(actor);
                 if (phase == '-') continue;
                 if (phase == '?') return {};
                 auto pose = actors == &view.spawned ? read_acid_pose(actor) : std::nullopt;
@@ -2624,6 +2638,18 @@ namespace silverfish::native_anomaly_fields
                 if (states.size() == placed_acid_limit) return {};
                 states.push_back({entry.id, phase, std::move(pose)});
             }
+        for (auto& entry : view.placed)
+        {
+            if (!entry.id.starts_with('/')) continue;
+            if (auto* actor = acid_actor(entry.actor, world))
+            {
+                const auto phase = sample(actor);
+                if (phase != '?') entry.streamed_phase = phase == '-' ? 'r' : phase;
+            }
+            else if (entry.streamed_phase && breakable_level_visible(entry.level.Get(), world)) entry.streamed_phase = 'r';
+            if (entry.streamed_phase && states.size() < placed_acid_limit)
+                states.push_back({entry.id, entry.streamed_phase});
+        }
         std::ranges::sort(states, {}, &AcidState::id);
         std::string fresh;
         for (const auto& row : states)
@@ -2653,8 +2679,10 @@ namespace silverfish::native_anomaly_fields
 
     void maintain_ordinary_acid(U::UWorld* world)
     {
-        if (U::IsInGameThreadRaw() && silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
-            acid_census(resident_guest_acid, world, true);
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world)) return;
+        auto& view = resident_guest_acid;
+        acid_census(view, world, true);
+        project_streamed_acid(view, world);
     }
 
     bool apply_ordinary_acid(U::UWorld* world, std::string_view roster)
@@ -2666,8 +2694,14 @@ namespace silverfish::native_anomaly_fields
         auto& view = resident_guest_acid;
         acid_census(view, world, true);
         if (view.overflow) return false;
+        view.streamed_desired.clear();
+        for (const auto& desired : states)
+            if (desired.id.starts_with('/')) view.streamed_desired.emplace(desired.id, desired.phase);
+        view.next_projection = {};
+        project_streamed_acid(view, world);
         for (auto& entry : view.placed)
         {
+            if (entry.id.starts_with('/')) continue;
             auto* actor = acid_actor(entry.actor, world);
             if (!actor) continue;
             const auto desired = std::ranges::find(states, entry.id, &AcidState::id);

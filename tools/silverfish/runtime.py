@@ -4046,7 +4046,7 @@ class Bridge:
                 elif fields[0] == "native-acid-pool-roster" and len(fields) == 3 and data.get("state") == "hosting":
                     area, roster = fields[1:]
                     states = [] if roster == "-" else roster.split("|")
-                    if area == data.get("map") and native_anomaly_effects.valid_acid_pools(states):
+                    if area == data.get("map") and native_anomaly_effects.valid_acid_pools(states, area):
                         data[native_anomaly_effects.ACID_POOLS] = states
                 elif fields[0] == "native-acid-pool-view" and len(fields) == 3 and data.get("state") == "connected":
                     area, epoch = fields[1:]

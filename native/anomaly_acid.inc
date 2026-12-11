@@ -19,13 +19,17 @@
         std::optional<AcidPose> pose;
         bool retired{}, hidden{}, collision{}, playing{};
         bool awaiting_extinguished{};
+        U::FWeakObjectPtr level;
+        char streamed_phase{};
     };
 
     struct AcidView
     {
         U::FWeakObjectPtr world;
         std::vector<AcidActor> placed, spawned;
-        Clock::time_point next_sample;
+        std::vector<U::FWeakObjectPtr> levels;
+        std::unordered_map<std::string, char> streamed_desired;
+        Clock::time_point next_sample{}, next_levels{}, next_projection{};
         bool initialized{}, overflow{};
         std::string roster;
     };
@@ -141,17 +145,50 @@
             return;
         }
         auto& actors = placed ? view.placed : view.spawned;
-        std::erase_if(actors, [world](const AcidActor& row) { return !acid_actor(row.actor, world); });
+        std::erase_if(actors, [guest](const AcidActor& row) {
+            auto* tracked = row.actor.Get();
+            return !breakable_alive(tracked, property<U::FBoolProperty>(tracked, STR("bActorIsBeingDestroyed"))) &&
+                (guest || !row.streamed_phase);
+        });
         if (std::ranges::any_of(actors, [actor](const AcidActor& row) { return row.actor.Get() == actor; })) return;
-        auto id = (placed ? std::string{} : "spawned_") + RC::to_utf8_string(actor->GetFName().ToString());
-        if (!placed_prop_name(id) || id.starts_with("spawned_") == placed ||
-            actors.size() == (placed ? placed_acid_limit : dynamic_acid_limit) ||
-            std::ranges::find(actors, id, &AcidActor::id) != actors.end())
+        auto* level = actor->GetLevel();
+        const bool streamed = placed && level != object(world, STR("PersistentLevel"));
+        auto id = streamed ? RC::to_utf8_string(actor->GetPathName()) :
+            (placed ? std::string{} : "spawned_") + RC::to_utf8_string(actor->GetFName().ToString());
+        if (streamed)
         {
-            view.overflow = true;
-            return;
+            if (id.size() > 382 || !id.starts_with('/') || !placed_prop_identity(id)) return;
+            // Keep the first wire colon as the phase separator for sparse snapshots.
+            id[id.find(':')] = '@';
         }
-        actors.push_back({std::move(id), actor});
+        else if (!placed_prop_name(id) || id.starts_with("spawned_") == placed) return;
+        auto previous = std::ranges::find(actors, id, &AcidActor::id);
+        if (previous != actors.end())
+        {
+            if (acid_actor(previous->actor, world)) return;
+            const char confirmed = previous->streamed_phase;
+            *previous = AcidActor{std::move(id), actor};
+            previous->level = level;
+            previous->streamed_phase = guest ? 0 : confirmed;
+        }
+        else
+        {
+            const auto limit = placed ? placed_acid_limit : dynamic_acid_limit;
+            if (actors.size() == limit)
+            {
+                const auto unloaded = std::ranges::find_if(actors, [&](const AcidActor& row) {
+                    return !guest && row.streamed_phase && !breakable_level_visible(row.level.Get(), world);
+                });
+                if (unloaded == actors.end())
+                {
+                    view.overflow = true;
+                    return;
+                }
+                actors.erase(unloaded);
+            }
+            auto& entry = actors.emplace_back(AcidActor{std::move(id), actor});
+            entry.level = level;
+        }
         remember_acid_pool(actor, world);
     }
 
@@ -175,10 +212,19 @@
             else view = {};
             view.world = world;
         }
-        if (view.initialized) return;
-        view.initialized = true;
+        const auto now = Clock::now();
+        if (now < view.next_levels) return;
+        view.next_levels = now + std::chrono::milliseconds{250};
+        auto levels = breakable_levels(world);
+        if (!levels || (view.initialized && !view.overflow &&
+            std::ranges::equal(view.levels, *levels, [](const auto& before, const auto& after) {
+                return before.Get() == after.Get();
+            }))) return;
         auto* type = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, acid_pool_class);
         if (!type) return;
+        view.levels = std::move(*levels);
+        view.initialized = true;
+        view.overflow = false;
         std::vector<U::AActor*> actors;
         U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
         for (auto* actor : actors)
@@ -211,18 +257,28 @@
     bool read_acid_roster(std::string_view raw, std::vector<AcidState>& result)
     {
         if (raw == "-") return true;
-        if (raw.empty() || raw.size() > 16 * 1024) return false;
+        if (raw.empty() || raw.size() > 28 * 1024) return false;
         while (!raw.empty())
         {
             const auto end = raw.find('|');
             const auto row = raw.substr(0, end);
+            const bool streamed = row.starts_with('/');
             const auto colon = row.find(':');
-            if (colon == row.npos || colon == 0 || colon > 96 || colon + 1 >= row.size() ||
+            if (colon == row.npos || colon + 1 >= row.size() ||
                 result.size() == placed_acid_limit) return false;
             const auto id = row.substr(0, colon);
             const auto phase = row[colon + 1];
-            if (!placed_prop_name(id) || (!result.empty() && result.back().id >= id) ||
-                (phase != 'a' && phase != 'f' && phase != 'e')) return false;
+            if ((!result.empty() && result.back().id >= id) ||
+                (phase != 'a' && phase != 'f' && phase != 'e' && !(streamed && phase == 'r'))) return false;
+            if (streamed)
+            {
+                const auto separator = id.find('@');
+                if (row.size() > 384 || separator == id.npos) return false;
+                auto path = std::string{id};
+                path[separator] = ':';
+                if (!placed_prop_identity(path)) return false;
+            }
+            else if (!placed_prop_name(id)) return false;
             AcidState state{std::string{id}, phase};
             if (id.starts_with("spawned_"))
             {
@@ -338,4 +394,28 @@
         if (!acid_actor(binding, world)) return true;
         const auto after = acid_sample_phase(acid_reader, actor);
         return after == phase || after == 'e';
+    }
+
+    void project_streamed_acid(AcidView& view, U::UWorld* world)
+    {
+        const auto now = Clock::now();
+        if (view.streamed_desired.empty() || now < view.next_projection) return;
+        view.next_projection = now + std::chrono::milliseconds{100};
+        for (auto& entry : view.placed)
+        {
+            if (!entry.id.starts_with('/')) continue;
+            const auto desired = view.streamed_desired.find(entry.id);
+            if (desired == view.streamed_desired.end() || desired->second == entry.streamed_phase) continue;
+            auto* actor = acid_actor(entry.actor, world);
+            if (!actor) continue;
+            const auto phase = desired->second;
+            if (phase == 'r')
+            {
+                if (retire_acid(entry, actor)) entry.streamed_phase = phase;
+                continue;
+            }
+            restore_acid(entry, world);
+            if (acid_actor(entry.actor, world) == actor && advance_acid(actor, world, phase))
+                entry.streamed_phase = phase;
+        }
     }
