@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 
-from . import native_inventory, native_menu_transaction, native_trade_screen
+from . import native_inventory, native_menu_transaction, native_trade_screen, party
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
@@ -29,6 +29,7 @@ REPLY = "native-shop-view-reply"
 CATALOG_BODY_MAX_BYTES = 90_000
 CATALOG_HEADER_MAX_BYTES = 1_024
 STOCK_RECHECK_INTERVAL = 4
+_SAVE_WAIT_SECONDS = 2
 WAITING = {"open": "pending", "buy": "buying", "sell": "selling", "unload": "unloading"}
 _CARD = re.compile(r"stock:(shelf|limited|buyback|backpack):([0-9A-F]{32})\Z")
 _QUANTITY_CARD = re.compile(r"stock-(open|cancel|amount):(shelf|limited|buyback):([0-9A-F]{32})(?::([1-9][0-9]{0,9}))?\Z")
@@ -253,7 +254,11 @@ class ShopView:
 
     async def flush_mutation(self, client, visit):
         if self.task is not None and visit and self.mutation_pending(client, visit):
-            await asyncio.shield(self.task)
+            try:
+                async with asyncio.timeout(_SAVE_WAIT_SECONDS):
+                    await asyncio.shield(self.task)
+            except TimeoutError as error:
+                raise party.RuleError("native_session_leave_action_pending") from error
 
     async def sync(self, client, active, *, events=None):
         if events is None:
@@ -317,7 +322,7 @@ class ShopView:
                 try:
                     if resident:
                         result = await native_menu_transaction.request(
-                            client, visit, game.get("save_scope"), send, pending=PENDING)
+                            client, visit, game.get("save_scope"), send, pending=PENDING, keep_pending=True)
                     else:
                         result = await send()
                 except ValueError as error:

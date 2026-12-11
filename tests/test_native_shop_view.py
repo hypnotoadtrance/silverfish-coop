@@ -463,6 +463,10 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 client.last_game = frame
                 dropped.set()
                 raise ActionTimeout("purchase reply lost")
+            if request.await_count == 2:
+                raise ActionTimeout("first receipt replay reply lost")
+            if request.await_count == 3:
+                raise ValueError(native_finite_shop.PENDING)
             return receipt
 
         request.side_effect = purchase
@@ -478,8 +482,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.pending_window(client, visit), native_trade_screen.Window(visit, "shop", 1, save))
         self.assertTrue(view.mutation_pending(client, visit))
         client.stock_interaction_scope.return_value = visit
-        await asyncio.wait_for(view.task, 1)
-        self.assertEqual(request.await_args_list, [request.await_args] * 2)
+        await asyncio.wait_for(view.task, 2)
+        self.assertEqual(request.await_args_list, [request.await_args] * 4)
         command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save,
                                          pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)", timeout=3)
         self.assertFalse(view.mutation_pending(client, visit))
@@ -803,6 +807,62 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(host.native_checkpoint_unsafe)
                     self.assertEqual(host.checkpoint_native.await_args.kwargs["require_guest_frames"], frozenset({"guest"}))
 
+    async def test_unverified_resident_purchase_recovers_without_stopping_host(self):
+        epoch, save = "a" * 32, "b" * 32
+        guid, minted, pawn = "C" * 32, "D" * 32, "guest pawn"
+        actor = MERCHANTS[GUNSMITH]
+        game = {"state": "hosting", "map": GUNSMITH, "save_scope": save, "native_guest_save_retention": True}
+        item = {"guid": guid, "source": "shelf", "class_path": BALL_AMMO, "price": 20, "quantity": 4, "value": 12}
+        listing = {"map": GUNSMITH, "pawn": pawn, "actor": actor, "state": "listed",
+                   "wallet_before": 100, "wallet_after": 100, "merchant_cash_before": 25,
+                   "merchant_cash_after": 25, "count": 1, "offers": [item]}
+        purchased = dict(listing, state="purchased", wallet_after=80, merchant_cash_after=45,
+                         offers=[dict(item, guid=minted)],
+                         inventory_row={"guid": minted, "class_path": BALL_AMMO, "text": "(Exact=Four)"})
+        incomplete = dict(game, native_finite_shop=dict(purchased, wallet_after=79),
+                          native_wallet=80, **{native_finite_shop.REPLY: True})
+        recovered = dict(incomplete, native_wallet=125, native_finite_shop=purchased)
+        host = SimpleNamespace(native_guest=True, native_zones=True, native_profile=object(), resident_native_host=True,
+                               stopping=False, transitioning=False, native_checkpoint_unsafe=False,
+                               last_game=game, last_seen=time.monotonic(), zone_epoch=epoch, control=Mock(),
+                               checkpoint_native=AsyncMock(), pending_shop_trade=None,
+                               native_recipients=lambda: {"guest": {"pawn": pawn, "connected": True}},
+                               pending_guest_saves={"guest": (pawn,)}, party=party.load_party(None))
+        host.party["players"]["guest"] = {"downed": False}
+        host.party["economy"]["wallet"] = 100
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+            dict(game, native_finite_shop=listing), incomplete, incomplete, recovered,
+        ]))
+        args = host, bridge, "guest", "native-finite-shop-buy", f"{guid}@20"
+        for operation in ("e" * 32, "f" * 32):
+            with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+                await native_finite_shop.perform(*args, operation, merchant=actor, screen=1)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+        self.assertEqual(host.party["economy"]["wallet"], 100)
+        self.assertFalse(host.party["receipts"])
+        pending = host.pending_shop_trade
+        host.last_game = dict(game, save_scope="1" * 32)
+        await native_finite_shop.reconcile(host, bridge)
+        self.assertEqual(bridge.command.await_count, 2)
+        host.last_game = game
+        await native_finite_shop.reconcile(host, bridge)
+        self.assertIs(host.pending_shop_trade, pending)
+        self.assertFalse(host.stopping)
+        pending.retry_at = 0
+        await native_finite_shop.reconcile(host, bridge)
+        self.assertIsNone(host.pending_shop_trade)
+        result = await native_finite_shop.perform(*args, "e" * 32, merchant=actor, screen=1)
+        self.assertEqual(result["native_finite_purchase"]["inventory_row"]["guid"], minted)
+        self.assertEqual(host.party["economy"]["wallet"], 125)
+        _, apply, first_read, second_read = bridge.command.await_args_list
+        self.assertEqual(first_read.args, second_read.args)
+        self.assertEqual(first_read.args, (native_finite_shop.RECOVER, *apply.args))
+        self.assertEqual(first_read.kwargs["command_id"], apply.kwargs["command_id"])
+        self.assertEqual(second_read.kwargs["command_id"], apply.kwargs["command_id"])
+        self.assertEqual(len(host.party["receipts"]["guest"]), 1)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_exact_stock_quantity_is_charged_and_replayed_once(self):
         guid, moved, pawn = "A" * 32, "B" * 32, "guest pawn"
         actor = MERCHANTS[GUNSMITH]
@@ -951,6 +1011,10 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         await view.poll(client, True)
         visit = ("host", "visit", GUNSMITH, pawn)
         self.assertTrue(view.mutation_pending(client, visit))
+        with patch.object(native_shop_view, "_SAVE_WAIT_SECONDS", .025):
+            with self.assertRaisesRegex(party.RuleError, "native_session_leave_action_pending"):
+                await view.flush_mutation(client, visit)
+        self.assertFalse(view.task.done())
         leaving = asyncio.create_task(view.flush_mutation(client, visit))
         await asyncio.sleep(0)
         self.assertFalse(leaving.done())

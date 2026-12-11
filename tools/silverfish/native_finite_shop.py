@@ -256,7 +256,7 @@ async def reconcile(host, bridge):
             return
         try:
             await pending.finish(snapshot)
-        except (RuntimeError, ValueError) as error:
+        except (RuntimeError, ValueError, KeyError, TypeError) as error:
             reason = str(error)
             if pending.verdict_error != reason:
                 pending.verdict_error = reason
@@ -417,9 +417,9 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         receipts.append({"id": operation_id, "request": fingerprint, "result": result})
         del receipts[:-party.RECENT_ACTIONS]
 
-    async def finish_trade(snapshot):
-        proof = matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest, merchant=merchant,
-                                resident=resident)
+    def verify_trade(snapshot):
+        proof = dict(matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest,
+                                     merchant=merchant, resident=resident))
         if resident and not sale and (not snapshot.get(REPLY) or "inventory_row" not in proof):
             raise RuntimeError("The resident purchase omitted the verified inventory row")
         reported = proof["offers"]
@@ -455,6 +455,11 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if (not exact_offer or proof["wallet_before"] != wallet or proof["wallet_after"] != wallet + wallet_change
                 or proof["merchant_cash_before"] != merchant_cash or proof["merchant_cash_after"] != merchant_cash - wallet_change):
             raise RuntimeError("The finite merchant did not verify the exact transfer and wallet changes")
+        return proof
+
+    async def finish_trade(snapshot, *, proof=None):
+        if proof is None:
+            proof = verify_trade(snapshot)
         if not snapshot.get(REPLY):
             host.last_game, host.last_seen = snapshot, time.monotonic()
         candidate = party.load_party(host.party)
@@ -490,6 +495,14 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                                                       command_id=command_id)
             else:
                 snapshot = await bridge.command(invocation, *arguments, timeout=7)
+            try:
+                proof = verify_trade(snapshot)
+            except (RuntimeError, ValueError, KeyError, TypeError) as error:
+                if not resident:
+                    raise
+                # The native mutation may have committed. Only its original
+                # readback can settle it once the reply fails verification.
+                raise LocalCommandReplyUnavailable(str(error)) from error
         except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
             host.native_checkpoint_unsafe = False
             raise party.RuleError("finite_shop_refused_bridge_busy") from error
@@ -500,14 +513,15 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                 visit, command_id, read, finish_trade, lambda reason: record(host.party, {_REFUSAL: reason}),
             )
             host.native_checkpoint_unsafe = False
-            host.control.event(PENDING, character_id=character, operation_id=operation_id)
+            with contextlib.suppress(OSError):
+                host.control.event(PENDING, character_id=character, operation_id=operation_id, reason=str(error))
             raise party.RuleError(PENDING) from error
         except RuntimeError as error:
             if str(error).startswith("finite_shop_refused_"):
                 host.native_checkpoint_unsafe = False
                 raise party.RuleError(str(error)) from error
             raise
-        result = await finish_trade(snapshot)
+        result = await finish_trade(snapshot, proof=proof)
     except (OSError, RuntimeError, ValueError, asyncio.CancelledError):
         if host.native_checkpoint_unsafe:
             host.stopping = True
