@@ -338,7 +338,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(native_loose_pickup.STATE, self.host.party)
         self.assertFalse(self.host.party["receipts"].get(OWNER))
         self.assertEqual(self.worker.frame(self.host)["items"], {})
-        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1))
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_mushroom_yields_a_typed_merge_and_keeps_stock_regrowth_at_normal_save_boundaries(self):
@@ -360,7 +360,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_args_list[0].args[-2:], (source, item))
         self.assertTrue(self.host.pending_host_save)
         self.assertNotIn(native_loose_pickup.STATE, self.host.party)
-        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1))
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_competing_host_and_guest_claim_only_publish_winner_and_replay_same_revision(self):
@@ -395,7 +395,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "visit_unavailable"):
             await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
         self.bridge.command.assert_awaited_once()
-        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1))
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_auto_equip_request_is_replayed_only_with_the_original_route(self):
@@ -415,7 +415,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         outcome = await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
         self.assertEqual(outcome[native_loose_pickup.PROOF]["mode"], 2)
         self.assertTrue(self.host.pending_host_save)
-        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1))
         self.host.checkpoint_native.assert_not_awaited()
 
         self.host.zone_epoch = NEXT_EPOCH
@@ -787,6 +787,51 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.guest_inventory_view_revision, 2)
         self.assertFalse(self.host.native_checkpoint_unsafe)
         self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_late_placed_pickup_keeps_the_rebound_guests_save(self):
+        self.host.pending_guest_saves = {}
+        self.host.queue_guest_save = lambda *args, **kwargs: service.Host.queue_guest_save(self.host, *args, **kwargs)
+        game = self.host.last_game
+        game["pawns"]["guest"].update(location=[1., 2., 3.], health=99.)
+        target = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), {**ITEM, "mode": 2}]
+
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await self.worker.claim(self.host, self.bridge, OWNER, target, OPERATION)
+        self.assertTrue(self.worker.checkpoint_pending)
+        self.assertEqual(self.worker.frame(self.host)["items"], {})
+
+        self.host.last_game = dict(game, pawns={**game["pawns"], "guest":
+            {"name": pawn(3), "location": [4., 5., 6.], "health": 80.}})
+        self.host.native_recipients = lambda: {OWNER: {"pawn": pawn(3), "connected": True}}
+        self.host.queue_guest_save(OWNER, pawn(3))
+        rebound = self.host.pending_guest_saves[OWNER]
+        self.worker.pending[OWNER].retry_at = 0
+
+        await self.worker.reconcile(self.host, self.bridge)
+        self.assertEqual(self.host.pending_guest_saves[OWNER], rebound)
+        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+        self.assertFalse(self.worker.checkpoint_pending)
+        self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[1])
+        self.assertEqual(len(self.host.party["receipts"][OWNER]), 1)
+        self.host.checkpoint_native.assert_not_awaited()
+
+        # An explicit checkpoint must be able to capture the same detached
+        # save against the replacement pawn, using that pawn's current state.
+        slot = "SFCoop_" + "A" * 32
+        self.host.native_profile = object()
+        self.bridge.command.side_effect = None
+        self.bridge.command.return_value = {
+            **self.host.last_game, "native_guest_save_retained_frames": {
+                OWNER: {"map": OBSERVATORY, "pawn": pawn(3), "slot": slot, "health": 80.},
+            },
+        }
+        with (patch.object(service.native_host_save, "new_slot", return_value=slot),
+              patch.object(service.native_host_save, "record", return_value={"slot": slot}) as record):
+            save = await service.Host.capture_retained_guest_save(self.host, self.bridge, OWNER, OBSERVATORY)
+        record.assert_called_once_with(self.host.native_profile, slot, OBSERVATORY, flush=True)
+        self.assertEqual(save, {"map": OBSERVATORY, "location": [4., 5., 6.], "health": 80.,
+                                "native_guest_save": {"slot": slot, "character_id": OWNER}})
 
     async def test_retry_rotates_between_pending_owners(self):
         self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), LocalCommandReplyUnavailable(),

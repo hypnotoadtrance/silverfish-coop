@@ -624,7 +624,7 @@ class HostClaims:
         if owner == "host" or mushroom or row["mode"] != 0:
             host.pending_host_save = True
         if owner != "host" and credit is None:
-            host.queue_guest_save(owner, claim.pawn, game=claim.game)
+            native_loot.queue_guest_pickup_save(host, owner, claim.pawn, claim.game)
         if candidate is not None:
             host.party = candidate
         if row["mode"] == 1 and "|" in claim.source:

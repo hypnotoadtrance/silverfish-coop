@@ -704,13 +704,7 @@ class HostDrops:
         receipts.append({"id": operation, "request": action_key, "result": result})
         del receipts[:-party.RECENT_ACTIONS]
         if character != "host":
-            current_pawn = native_loot._scope(host, character)
-            if current_pawn:
-                host.queue_guest_save(character, current_pawn)
-            elif character not in host.pending_guest_saves:
-                # The game retained the detached inventory before the operation.
-                # Its reply can arrive after the original pawn leaves the census.
-                host.queue_guest_save(character, pawn, game=action.game)
+            native_loot.queue_guest_pickup_save(host, character, pawn, action.game)
         host.party = candidate
         self.pending.pop(operation)
         self.replays[replay_key] = action_key, reply

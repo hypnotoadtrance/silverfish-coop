@@ -204,6 +204,16 @@ def _scope(host, character: str) -> str:
     return record.get("pawn", "") if record.get("connected") else ""
 
 
+def queue_guest_pickup_save(host, character: str, pawn: str, source_game: dict) -> None:
+    """Retain the current guest frame after a stock pickup settles."""
+    if current_pawn := _scope(host, character):
+        host.queue_guest_save(character, current_pawn)
+    elif character not in host.pending_guest_saves:
+        # The native pickup retained the detached save before its receipt could
+        # outlive the pawn. Use the last exact frame if there is no newer one.
+        host.queue_guest_save(character, pawn, game=source_game)
+
+
 def interactions(game: dict, last_sequence: int) -> list[tuple[int, str, str]]:
     proofs = game.get("native_loot_crate_interactions", [game.get("native_loot_crate_interaction", {})])
     pawn = game.get("pawns", {}).get("local", {}).get("name")
