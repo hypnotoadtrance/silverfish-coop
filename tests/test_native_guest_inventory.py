@@ -44,7 +44,7 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
         async def project(session, epoch, area, scope, pawn, revision, body):
             return {"scope": scope, "session": session, "epoch": epoch, "map": area, "pawn": pawn,
                     "revision": revision, "state": "applied"}
-        return SimpleNamespace(
+        client = SimpleNamespace(
             last_game={"native_resident_guest_status": True, "state": "connected", "map": AREA,
                        "save_scope": uuid.UUID(OWNER).hex, "pawns": {"local": {"name": PAWN}}},
             host_session=SESSION, zone_epoch=EPOCH, expected_zone=AREA, invite={"character_id": OWNER},
@@ -52,6 +52,8 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
             bridge=SimpleNamespace(project_guest_inventory=AsyncMock(side_effect=project)), control=Mock(),
             needs_travel=False, server_transitioning=False, stopping=False,
         )
+        client.bridge.snapshot = lambda: client.last_game
+        return client
 
     async def test_chunked_snapshot_is_captured_once_and_preserved_on_rejoin(self):
         client, boot = self.client(self.request), inventory.GuestBootstrap()
@@ -90,6 +92,46 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.project_guest_inventory.assert_awaited_with(
             SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, new_pawn, 2, gear)
         self.assertTrue(boot.ready(client))
+        await boot.close()
+
+    async def test_same_pawn_name_rehydrates_when_a_newer_native_frame_loses_its_save(self):
+        client, boot = self.client(self.request), inventory.GuestBootstrap()
+        client.last_game["sequence"] = 10
+        # A compact command reply can overtake the worker's cached status.
+        client.bridge.snapshot = lambda: {**client.last_game, "sequence": 12}
+        await boot.sync(client)
+        await boot.running[1]
+        await boot.sync(client)
+        client.last_game["sequence"] = 12
+        self.assertTrue(boot.ready(client))
+        client.last_game.update({"sequence": 13, inventory.HYDRATED_SAVE: True})
+        self.assertTrue(boot.ready(client))
+
+        client.last_game.pop(inventory.HYDRATED_SAVE)
+        client.last_game["sequence"] = 14
+        self.assertFalse(boot.ready(client))
+        client.last_game["native_guest_binding_pending"] = PAWN
+        self.assertFalse(boot.ready(client))
+        await boot.sync(client)
+        self.assertIsNone(boot.running)
+        self.host_bridge.capture_guest_inventory.assert_awaited_once()
+
+        del client.last_game["native_guest_binding_pending"]
+        client.last_game["sequence"] = 15
+        self.assertFalse(boot.ready(client))
+        gear = BODY_WITH_STASH.replace(b"item\tbackpack\t0", b"item\tequipment\t1")
+        self.host_bridge.capture_guest_inventory.return_value = gear
+        client.bridge.snapshot = lambda: client.last_game
+        await boot.sync(client)
+        await boot.running[1]
+        await boot.sync(client)
+        client.bridge.project_guest_inventory.assert_awaited_with(
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 2, gear)
+        self.assertTrue(boot.ready(client))
+        client.last_game.update({"sequence": 16, inventory.HYDRATED_SAVE: True})
+        await boot.sync(client)
+        self.assertIsNone(boot.running)
+        self.assertEqual(self.host_bridge.capture_guest_inventory.await_count, 2)
         await boot.close()
 
     async def test_interrupted_snapshot_resumes_at_the_missing_chunk(self):

@@ -220,6 +220,7 @@ class Incoming:
 class GuestBootstrap:
     def __init__(self):
         self.hydrated = None
+        self._receipt_sequence = -1
         self.running = None
         self.next_attempt = 0.0
         self.last_error = None
@@ -235,6 +236,7 @@ class GuestBootstrap:
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         if (not _token(session) or not _token(epoch) or not valid_campaign_package(area) or not pawn
                 or game.get("state") != "connected" or game.get("map") != area
+                or game.get("native_guest_binding_pending")
                 or game.get("save_scope") != uuid.UUID(character).hex or not client.transport.game_access
                 or client.needs_travel or client.server_transitioning or client.stopping):
             return None
@@ -249,9 +251,10 @@ class GuestBootstrap:
     def _ready(self, client, visit):
         if self.hydrated is None or self.hydrated.retained != visit.retained:
             return False
-        # The old receipt covers its own pawn. After re-entry, the game must
-        # confirm that the replacement pawn still owns the hydrated save.
-        return self.hydrated == visit or client.last_game.get(HYDRATED_SAVE) is True
+        # A receipt covers the frames already published when it arrived. A
+        # newer frame can report a replaced save even under the same pawn name.
+        return (client.last_game.get(HYDRATED_SAVE) is True
+                or self.hydrated == visit and client.last_game.get("sequence", -1) <= self._receipt_sequence)
 
     async def close(self):
         self.attempt = None
@@ -268,6 +271,7 @@ class GuestBootstrap:
     async def refresh(self):
         await self.close()
         self.hydrated = None
+        self._receipt_sequence = -1
 
     async def sync(self, client):
         visit = self.visit(client)
@@ -339,7 +343,10 @@ class GuestBootstrap:
             return
         if self.visit(client) != visit:
             return
+        # The compact reply can arrive before the next gameplay status frame.
+        latest = client.bridge.snapshot() or {}
         self.hydrated = visit
+        self._receipt_sequence = max(client.last_game.get("sequence", -1), latest.get("sequence", -1))
         self.attempt = None
         with contextlib.suppress(OSError):
             client.control.event("native_guest_inventory_bootstrapped", session=visit.session, epoch=visit.epoch,
