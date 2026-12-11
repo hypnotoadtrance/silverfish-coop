@@ -35,6 +35,14 @@ _HEARTBEAT_TIMELINE_COUNTERS = (
     "keepalive_probes_queued", "keepalive_ticks_congested", "heartbeat_frames_replaced",
     "relay_queue_expired_frames",
 )
+_STEAM_RECEIVE_TIMELINE_COUNTERS = (
+    "sdk_receive_filtered_bytes",
+    "receive_filtered_size_bytes", "receive_filtered_peer_bytes",
+    "receive_filtered_header_bytes", "receive_filtered_lobby_bytes",
+    "receive_unforwarded_bytes",
+    "sdk_receive_queue_samples", "sdk_receive_queue_over_20ms",
+    "receive_drain_budget_hits",
+)
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
@@ -52,6 +60,7 @@ TIMELINE_COLUMNS = (
     *_PACKET_TIMELINE_BYTES,
     "gameplay_heartbeat_replies_over_100_ms",
     *_HEARTBEAT_TIMELINE_COUNTERS,
+    *_STEAM_RECEIVE_TIMELINE_COUNTERS,
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -295,6 +304,14 @@ class _Traffic:
         }
 
 
+def _counter_delta(before, after, key):
+    old = (before or {}).get(key)
+    new = (after or {}).get(key)
+    if type(old) is int and type(new) is int and 0 <= old <= new:
+        return new - old
+    return None
+
+
 def _adapter_activity(before, after):
     if before is None or after is None:
         return {}
@@ -395,11 +412,7 @@ class _Report:
         if group not in self.groups:
             self.groups[group] = _Traffic()
         window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
-        sdk_before = (last_pressure or {}).get("sdk_receive_bytes")
-        sdk_after = (pressure or {}).get("sdk_receive_bytes")
-        sdk_received = None
-        if sdk_before is not None and sdk_after is not None and sdk_after >= sdk_before:
-            sdk_received = sdk_after - sdk_before
+        sdk_received = _counter_delta(last_pressure, pressure, "sdk_receive_bytes")
         # Peers can align the same second even when it was only a peak on one PC.
         _, sent_bytes, _, received_bytes = delta if delta is not None else UNAVAILABLE_MESSAGE_COUNTS
         longest = (frame_timing or {}).get("longest", {})
@@ -436,6 +449,7 @@ class _Report:
             *(mix_activity.get(field, 0) if mix_available else None for field in _PACKET_TIMELINE_BYTES),
             (heartbeat_window or {}).get("replies_over_100_ms"),
             *(activity.get(field) for field in _HEARTBEAT_TIMELINE_COUNTERS),
+            *(_counter_delta(last_pressure, pressure, field) for field in _STEAM_RECEIVE_TIMELINE_COUNTERS),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,

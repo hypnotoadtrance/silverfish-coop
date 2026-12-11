@@ -190,10 +190,16 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         report.sample(11, frame, (0, 0, 2, 90, 2), {
             "sdk_receive_queue_samples": 2, "sdk_receive_queue_total_us": 9800, "sdk_receive_queue_over_5ms": 1,
         })
+        report.sample(12, frame, (0, 0, 2, 90, 2), None)
+        report.sample(13, frame, (0, 0, 2, 90, 2), {"sdk_receive_queue_samples": 7})
+        report.sample(14, frame, (0, 0, 2, 90, 2), {"sdk_receive_queue_samples": 2})
         result = report.result("guest", VERSION)
         self.assertEqual(result["overall"]["mean_steam_receive_queue_us"], 4900)
         self.assertEqual(result["by_map_and_lobby_size"][0]["mean_steam_receive_queue_us"], 4900)
         self.assertEqual(result["overall"]["peak_receive_interval"]["steam_activity"]["sdk_receive_queue_over_5ms"], 1)
+        timeline = result["sample_timeline"]
+        index = timeline["columns"].index("sdk_receive_queue_samples")
+        self.assertEqual([row[index] for row in timeline["intervals"]], [2, None, None, None])
 
     def test_network_report_keeps_the_sdk_receive_peak_with_its_accepted_traffic(self):
         report = steam_network_report._Report()
@@ -213,9 +219,16 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                        "sdk_receive_filtered_bytes": 25_000, "receive_filtered_lobby_bytes": 900_000,
                        "receive_filtered_peer_bytes": 40_000,
                        "sdk_receive_empty_polls": 750, "sdk_receive_poll_elapsed_ns": 15_000_000})
-        totals = report.result("host", VERSION)["overall"]
+        result = report.result("host", VERSION)
+        totals = result["overall"]
         self.assertEqual(totals["peak_receive_bps"], 680_000)
         self.assertEqual(totals["peak_sdk_receive_bps"], 8_000_000)
+        timeline = result["sample_timeline"]
+        first, second = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        fields = ("sdk_received_bytes", "steam_received_bytes", "sdk_receive_filtered_bytes",
+                  "receive_filtered_lobby_bytes", "receive_filtered_peer_bytes", "receive_unforwarded_bytes")
+        self.assertEqual(tuple(first[field] for field in fields), (90_000, 85_000, 5_000, 0, 0, None))
+        self.assertEqual(tuple(second[field] for field in fields), (1_000_000, 40_000, 20_000, 900_000, 40_000, None))
         sdk_peak = totals["peak_sdk_receive_interval"]
         self.assertEqual((sdk_peak["map"], sdk_peak["lobby_members"], sdk_peak["received_bytes"]),
                          (OBSERVATORY, 4, 40_000))
