@@ -71,7 +71,12 @@ namespace silverfish::stock_trade_menu
         if (listening.world.Get() != host.world || listening.driver.Get() != host.driver ||
             listening.controller.Get() != host.controller || listening.save.Get() != save)
             listening = {host.world, host.driver, host.controller, save, {}};
-        std::erase_if(listening.windows, [](const auto& entry) { return !entry.guest.Get(); });
+        std::erase_if(listening.windows, [&](const auto& entry) {
+            auto* guest = entry.guest.Get();
+            if (!guest || host.pawns.empty()) return true;
+            return std::none_of(host.pawns.begin() + 1, host.pawns.end(),
+                [guest](const auto& seat) { return seat.actor == guest; });
+        });
     }
 
     inline SeatWindow* seat_window(U::UObject* guest, Kind kind)
@@ -90,9 +95,23 @@ namespace silverfish::stock_trade_menu
             if (!owner || owner == guest || window.stock.Get() != stock || now >= window.expires) return false;
             auto* controller = reflect::object_field(owner, STR("Controller"));
             auto* connection = reflect::object_field(controller, STR("Player"));
-            return reflect::object_field(controller, STR("Pawn")) == owner &&
-                reflect::object_field(connection, STR("Driver")) == listening.driver.Get() &&
-                reflect::object_field(connection, STR("PlayerController")) == controller;
+            auto* driver = listening.driver.Get();
+            if (!driver || !connection || reflect::object_field(controller, STR("Pawn")) != owner ||
+                reflect::object_field(connection, STR("Driver")) != driver ||
+                reflect::object_field(connection, STR("PlayerController")) != controller) return false;
+
+            // The pawn and its controller can outlive removal from the driver.
+            // A host opening the menu may arrive before the next guest refresh.
+            auto* array = reflect::member<U::FArrayProperty>(driver, STR("ClientConnections"));
+            auto* entry = array ? U::CastField<U::FObjectProperty>(array->GetInner()) : nullptr;
+            if (!entry) return false;
+            U::FScriptArrayHelper clients(array, array->ContainerPtrToValuePtr<void>(driver));
+            const int count = clients.Num();
+            if (count < 1 || count > static_cast<int>(session_observation::host_roster_limit)) return false;
+            int matches{};
+            for (int index = 0; index < count; ++index)
+                if (entry->GetObjectPropertyValue(clients.GetRawPtr(index)) == connection) ++matches;
+            return matches == 1;
         });
     }
 
