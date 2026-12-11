@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 from . import direct_ip, link
-from .campaign import valid_steam_account
+from .campaign import linked_character_id, valid_steam_account
 from .embedded_engine import _assert_no_reparse, _exact_existing
 from .embedded_startup import INVITE_LIMIT, _read_file
 from .native_player_avatar import character_appearance
@@ -211,6 +211,15 @@ class NativeJoinCatalog:
     avatar_loading: bool = False
     participant_id: str | None = field(default=None, repr=False)
 
+    def saved_creation(self, attempt: str, name: str) -> tuple[str, str] | None:
+        if self.participant_id is not None:
+            return _saved_creation(self.characters, self.participant_id, attempt, name)
+
+
+def _saved_creation(roster: Roster, participant_id: str, attempt: str, name: str) -> tuple[str, str] | None:
+    row = linked_character_id(participant_id, attempt), name.strip()
+    return row if row in roster else None
+
 
 class TitleJoinSettings:
     """Poll the one-slot form mailbox without waiting for the catalog network calls.
@@ -356,7 +365,8 @@ class TitleJoinSettings:
                 or len(name.encode("utf-8")) > 256 or not character_appearance(appearance)
                 or not valid_profile(profile)):
             raise _DraftError("invalid_capture")
-        if len(draft.characters) >= MAX_CHARACTERS:
+        if (len(draft.characters) >= MAX_CHARACTERS and not _saved_creation(
+                draft.characters, draft.connection.session()["guest_id"], attempt, name)):
             raise _DraftError("create_refused")
         self._native_pending = True
         deadline = asyncio.get_running_loop().time() + self._timeout

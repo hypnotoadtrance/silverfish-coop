@@ -58,7 +58,7 @@ def _bounded_text(value: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class _InterruptedCreation:
-    binding: tuple[int, str, str]
+    binding: tuple[int | None, str | None, str]
     attempt: str
     character: GuestCharacter
 
@@ -273,10 +273,12 @@ class JoinForms:
         self._route = replacement
         return True
 
-    def _creation_binding(self) -> tuple[int, str, str] | None:
-        if self._route is not None and self._catalogue is not None and self._catalogue.participant_id is not None:
-            # Direct enrollment gives each campaign and certificate its own participant ID.
-            return self._route.peer_id, self._route.fingerprint, self._catalogue.participant_id
+    def _creation_binding(self) -> tuple[int | None, str | None, str] | None:
+        if self._catalogue is not None and self._catalogue.participant_id is not None:
+            # Both title routes enroll with a participant ID unique to the authenticated campaign and certificate.
+            route = self._route
+            return (route.peer_id, route.fingerprint, self._catalogue.participant_id) if route else (
+                None, None, self._catalogue.participant_id)
         return None
 
     async def _create_character(self, attempt, character):
@@ -310,8 +312,12 @@ class JoinForms:
         if binding is not None:
             self._interrupted_creation = None
         self._index = 0
+        focus = ""
+        if saved := self._catalogue.saved_creation(attempt, character.name):
+            self._index = self._catalogue.characters.index(saved) // _PAGE_SIZE
+            focus = f"character-{saved[0]}"
         note = "Character saved. Select a character to reconnect." if self._steam_route_closed() else ""
-        return self._catalogue_page(note)
+        return self._catalogue_page(note, focus=focus)
 
     def _lobby_page(self, note="", *, focus=""):
         def build_label(row):
@@ -414,7 +420,8 @@ class JoinForms:
                 self._index = 0
                 retained = self._interrupted_creation
                 if (retained is not None and retained.binding == self._creation_binding()
-                        and len(catalogue.characters) < MAX_CHARACTERS):
+                        and (len(catalogue.characters) < MAX_CHARACTERS
+                             or catalogue.saved_creation(retained.attempt, retained.character.name))):
                     self._retry_creation = (retained.attempt, retained.character)
                     return self._catalogue_page("Character draft kept. Retry to check with the host.",
                                                 focus="retry-create")

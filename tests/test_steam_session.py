@@ -3050,6 +3050,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_steam_creator_keeps_capture_for_the_same_campaign_in_a_replacement_lobby(self):
         self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 2.0))
         self.enterContext(patch.object(service, "staged_build", return_value=BUILD))
+        self.enterContext(patch("tools.silverfish.title_join_forms.MAX_CHARACTERS", 2))
+        self.enterContext(patch("tools.silverfish.title_join_settings.MAX_CHARACTERS", 2))
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
         identity = link.make_server_identity()
@@ -3137,9 +3139,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed.name, "join-steam-unavailable")
         matching = await invite(original, LOBBY + 3)
         self.assertEqual(matching.focus, "retry-create")
+        self.assertNotIn("new-character", {choice.key for choice in matching.choices})
         self.assertEqual([attempt[2] for attempt in attempts], [first_attempt, second_attempt])
         replay = await forms.handle("retry-create", {})
         self.assertEqual(attempts[1], attempts[2])
+        self.assertEqual(replay.focus, "character-" + attempts[1][3])
         self.assertEqual([choice.label for choice in replay.choices].count("Saved"), 1)
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):

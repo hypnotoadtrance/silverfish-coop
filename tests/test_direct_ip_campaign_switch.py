@@ -5,11 +5,86 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from tools.silverfish import direct_ip, link, runtime
+from tools.silverfish import direct_ip, link, runtime, service
 from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.control import Control
+from tools.silverfish.title_form_model import GuestCharacter
+from tools.silverfish.title_join_forms import JoinForms
+from tools.silverfish.title_join_settings import TitleJoinSettings
 
 
 class DirectIPCampaignSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_finished_editor_draft_survives_rehosting_the_same_direct_ip_campaign(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve()
+        mailbox = work / "title"
+        mailbox.mkdir()
+        identity = link.make_server_identity()
+        build = "a" * 64
+        self.enterContext(patch.object(service, "staged_build", return_value=build))
+        original = self.enterContext(CampaignStore(work / "original"))
+        different = self.enterContext(CampaignStore(work / "different"))
+        attempt = "c" * 32
+        accepted_attempts = []
+
+        async def serve(store, name, *, stopping_on_create=False):
+            control = self.enterContext(Control(work / name, resident=True))
+            host = service.Host(store, control, build, identity, "127.0.0.1", 0, False, None,
+                                native_backend=None, native_events=False, native_guest=False)
+            enrollment = direct_ip.Enrollment(store, identity, build, service.PROTOCOL, {}, "")
+
+            async def request(guest_id, body):
+                if body["action"] == "create-character":
+                    if stopping_on_create:
+                        return {"ok": False, "error": "host_stopping"}
+                    accepted_attempts.append(body["operation_id"])
+                result = host.guest_request(guest_id, body)
+                return await result if body["action"] == "create-character" else result
+
+            listener = await link.start_host("127.0.0.1", 0, "127.0.0.1", runtime.spare_udp_port(),
+                                             identity, host.admit, host.disconnected,
+                                             on_request=request, enroll=enrollment)
+            self.addAsyncCleanup(listener.close)
+            return listener
+
+        settings = TitleJoinSettings(work, mailbox, direct_profile=mailbox, native_title=True, timeout=3)
+        generation = "b" * 32
+        forms = JoinForms(settings, lambda: generation)
+        self.addAsyncCleanup(settings.close)
+        self.addAsyncCleanup(forms.close)
+
+        async def connect(listener):
+            await forms.open("join")
+            host, port = listener.address
+            page = await forms.handle("connect", {"address": host, "port": str(port)})
+            if page.name == "join-trust":
+                page = await forms.handle("trust", {})
+            self.assertEqual(page.name, "join-catalogue")
+            return page
+
+        first = await serve(original, "first-worker", stopping_on_create=True)
+        await connect(first)
+        await forms.handle("new-character", {})
+        generation = "d" * 32
+        capture = GuestCharacter("Long editor draft", "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3",
+                                 "kit0|-|1.0000|-|-|-||-")
+        self.assertEqual((await forms.resume_creator(generation, attempt, capture)).focus, "retry-create")
+        await first.close()
+
+        other = await serve(different, "other-worker")
+        unrelated = await connect(other)
+        self.assertNotIn("retry-create", {choice.key for choice in unrelated.choices})
+        await other.close()
+        rehosted = await serve(original, "replacement-worker")
+        matching = await connect(rehosted)
+        self.assertEqual(matching.focus, "retry-create")
+        created = await forms.handle("retry-create", {})
+        self.assertEqual(accepted_attempts, [attempt])
+        self.assertEqual([choice.label for choice in created.choices].count(capture.name), 1)
+        character, = original.status()["characters"]
+        self.assertEqual(created.focus, "character-" + character["character_id"])
+        self.assertEqual(character["state"]["creator_appearance"], capture.appearance)
+        self.assertEqual(character["state"]["creator_profile"], capture.profile)
+
     async def test_retry_after_lost_enrollment_reply_preserves_guest_and_save_revision(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve()
         store = self.enterContext(CampaignStore(work / "campaign"))

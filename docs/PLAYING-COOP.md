@@ -70,7 +70,7 @@ The game asks you to confirm trust on a first connection or when a known host’
 
 The public list shows the mod build below each host name and marks incompatible lobbies. Selecting an incompatible lobby explains the mismatch before opening the character picker. **Back** from character confirmation returns focus to the selected character. **Back** from the character list leaves the selected lobby and restores the previous Public list. Select a lobby again to check that it is still available, or use **Refresh** to find newly opened lobbies. A changed host identity requires you to select the refreshed row again. If a lobby closes while you are creating a character, follow a fresh invite or refresh the Public list to find the reopened lobby. Both Steam and Direct IP require the same packaged release and compatible game files and protocol.
 
-If you finished editing before a Steam lobby closed, keep the game open and reconnect to the same host and campaign. Select **Retry Character Creation** when it appears to send your completed draft or recover its saved result. Closing the game clears any unconfirmed draft.
+If the lobby closes just after you finish editing, keep the guest game open so you can [recover the finished draft](#rejoin-and-resume).
 
 Steam relay carries the connection without a publicly reachable UDP port. The host remains the authority for the same campaign and character roster. During play, a guest can retry the same lobby if Steam repeatedly omits the host from its member list. When the host closes or rehosts the campaign, use the new Public listing or a fresh invite. Direct IP remains available through the title menu.
 
@@ -188,7 +188,7 @@ Check guest status from another terminal. A ready gameplay session reports `stat
 
 ## Rejoin and resume
 
-If **Retry Character Creation** appears after the stock editor closes, the game still has the finished character in memory. Retry when Steam can reach the same lobby to submit the original creation request.
+If character creation was interrupted after you finished editing, keep the guest game open and reconnect to the same campaign over the same connection type. Select **Retry Character Creation** to submit the draft or confirm the character the host already saved. The title highlights that character when the host confirms it. Closing the guest game clears any unconfirmed draft.
 
 If a Steam lobby lookup times out, return to the Public list or accept a fresh invite. Starting with `rc-992539c`, an unanswered lobby request stops blocking new attempts after 24 seconds.
 

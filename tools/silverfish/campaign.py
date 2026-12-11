@@ -34,6 +34,10 @@ _WINDOWS_FILE_ACCESS_ERRORS = frozenset({5, 32, 33})  # Access denied, sharing v
 DELETED = "coop_deleted"
 
 
+def linked_character_id(guest_id: str, operation_id: str) -> str:
+    return str(uuid.uuid5(uuid.UUID(guest_id), operation_id))
+
+
 class CampaignError(RuntimeError):
     """The requested campaign operation could not complete."""
 
@@ -614,7 +618,7 @@ class CampaignStore:
             if guest_id not in self._data["guests"]:
                 raise AuthenticationError("Unknown campaign guest.")
             name = _name(name)
-            character_id = str(uuid.uuid5(uuid.UUID(guest_id), operation_id))
+            character_id = linked_character_id(guest_id, operation_id)
             existing = self._data["characters"].get(character_id)
             if existing is not None:
                 if (existing["state"].get(DELETED) is True
