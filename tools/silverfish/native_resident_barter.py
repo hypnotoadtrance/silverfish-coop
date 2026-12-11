@@ -309,12 +309,12 @@ class HostBarter:
         self.pending: _PendingExchange | None = None
 
     @staticmethod
-    def _current(host, guest_id, character, session, epoch):
+    def _current(host, guest_id, character, session, epoch, *, replay=False):
         visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
         player = host.party["players"].get(character)
         if (not host.resident_native_host or visit is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe") or not player
-                or player["downed"] or character in host.party["pending_spawns"]):
+                or (player["downed"] and not replay) or character in host.party["pending_spawns"]):
             raise party.RuleError("native_resident_barter_owner_unavailable")
         return visit
 
@@ -322,7 +322,7 @@ class HostBarter:
         session, epoch, owner, index = continuation
         if not all(_token(value) for value in (operation, session, epoch)):
             raise party.RuleError("native_resident_barter_invalid_request")
-        visit = self._current(host, guest_id, character, session, epoch)
+        visit = self._current(host, guest_id, character, session, epoch, replay=action == EXCHANGE)
         if not valid_owner(owner, visit.area):
             raise party.RuleError("native_resident_barter_invalid_trader")
         cache = self.catalogs if action == CATALOG else self.receipts
@@ -360,7 +360,7 @@ class HostBarter:
             raise party.RuleError("native_resident_barter_invalid_request")
         session, epoch, owner, *proposal = parts
         async with self.lock:
-            visit = self._current(host, guest_id, character, session, epoch)
+            visit = self._current(host, guest_id, character, session, epoch, replay=action == EXCHANGE)
             if not valid_owner(owner, visit.area):
                 raise party.RuleError("native_resident_barter_invalid_trader")
             if self.visit != (session, epoch):
@@ -398,6 +398,9 @@ class HostBarter:
                     raise party.RuleError("operation_id_conflict")
                 raise party.RuleError(refusal or "native_resident_barter_receipt_expired")
             if action == EXCHANGE:
+                # A downed guest can read an exact settled receipt, but only
+                # a guest who can still trade may submit a new exchange.
+                self._current(host, guest_id, character, session, epoch)
                 if self.pending:
                     if self.pending.key == key and self.pending.fingerprint != fingerprint:
                         raise party.RuleError("operation_id_conflict")

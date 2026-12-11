@@ -212,6 +212,45 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
         self.assertEqual(self.bridge.command.await_count, 2)
 
+    async def test_downed_guest_can_recover_only_their_settled_barter(self):
+        report = barter.parse_reply(*exchange_reply())
+        self.bridge.command.return_value = report
+        retain = AsyncMock(return_value=True)
+        with patch.object(barter.native_inventory, "retain_guest_save", retain), patch.object(barter, "CHUNK_BYTES", 100):
+            first = await self.perform()
+            self.assertGreater(first[barter.RESULT]["count"], 1)
+            self.host.party["players"][CHARACTER]["downed"] = True
+
+            # The original confirmation may have applied while the reply was
+            # in flight. The same pawn can recover every page of that receipt.
+            self.assertEqual(await self.perform(), first)
+            frames = [first]
+            for index in range(1, first[barter.RESULT]["count"]):
+                frames.append(await self.perform(target=f"{CATALOG_TARGET}@chunk:{index}"))
+            self.assertEqual(barter.decode_response(frames, OPERATION, OWNER),
+                             {**report, "session": SESSION, "visit": VISIT})
+
+            with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                await self.perform(target=EXCHANGE_TARGET[:-2] + "16")
+            with self.assertRaisesRegex(party.RuleError, "native_resident_barter_owner_unavailable"):
+                await self.perform(operation="9" * 32)
+            with self.assertRaisesRegex(party.RuleError, "native_resident_barter_owner_unavailable"):
+                await self.perform(barter.CATALOG, CATALOG_TARGET)
+            self.host.zone_epoch = "9" * 32
+            with self.assertRaisesRegex(party.RuleError, "native_resident_barter_owner_unavailable"):
+                await self.perform()
+            self.host.zone_epoch = VISIT
+            self.host.native_recipients = lambda: {CHARACTER: {"connected": True, "pawn": PAWN + "_replacement"}}
+            with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                await self.perform()
+            with self.assertRaisesRegex(party.RuleError, "native_resident_barter_chunk_unavailable"):
+                await self.perform(target=f"{CATALOG_TARGET}@chunk:1")
+
+        retain.assert_awaited_once()
+        self.bridge.command.assert_awaited_once()
+        self.host.checkpoint_native.assert_not_awaited()
+        self.assertEqual(self.host.party["economy"]["wallet"], 85)
+
     async def test_catalog_skips_an_unchanged_version_and_checks_owner_scope(self):
         self.bridge.command.return_value = barter.parse_reply(*catalog_reply())
         first = await self.perform(barter.CATALOG, CATALOG_TARGET)
