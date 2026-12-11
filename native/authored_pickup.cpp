@@ -782,26 +782,14 @@ namespace
     // Keep the owning campaign in the claim key so the same sublevel can be reused in another map.
     std::string_view loose_actor_path(std::string_view source, std::string_view world)
     {
-        constexpr std::string_view level_marker{":PersistentLevel."};
         if (source.size() > 568) return {};
         const auto separator = source.find('|');
         const auto path = separator == source.npos ? source : source.substr(separator + 1);
-        const auto level = path.find(level_marker);
-        const auto owner = path.substr(0, level);
-        const auto dot = owner.find('.');
-        if (level == path.npos || dot == owner.npos || path.size() > 384) return {};
-        const auto token = [](std::string_view value, bool actor = false) {
-            return !value.empty() && std::ranges::all_of(value, [actor](char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                    c == '_' || (actor && c == '-');
-            });
-        };
-        if (!token(path.substr(level + level_marker.size()), true)) return {};
-        if (separator == source.npos) return owner == world ? path : std::string_view{};
+        const auto actor = silverfish::world_path::level_actor(path);
+        if (!actor) return {};
+        if (separator == source.npos) return actor->owner == world ? path : std::string_view{};
         const auto map = world.substr(0, world.find('.'));
-        const auto package = owner.substr(0, dot);
-        return source.substr(0, separator) == map && package != map && silverfish::world_path::package(package) &&
-            token(owner.substr(dot + 1)) ? path : std::string_view{};
+        return source.substr(0, separator) == map && actor->package != map ? path : std::string_view{};
     }
 
     std::string loose_source_key(RC::StringViewType path, RC::StringViewType world, bool streamed)

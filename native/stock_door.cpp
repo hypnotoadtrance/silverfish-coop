@@ -1,4 +1,5 @@
 #include "stock_door.hpp"
+#include "content_paths.hpp"
 #include "loaded_object.hpp"
 #include "shared_loot.hpp"
 #include "interaction_input.hpp"
@@ -260,9 +261,7 @@ namespace
 
     bool name_token(std::string_view value)
     {
-        return !value.empty() && std::ranges::all_of(value, [](char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-        });
+        return !value.empty() && std::ranges::all_of(value, silverfish::content_paths::asset_token<char>);
     }
 
     std::string actor_key(const Door::Seat& seat, U::UObject* actor)

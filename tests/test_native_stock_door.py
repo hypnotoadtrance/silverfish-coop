@@ -116,7 +116,7 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_resident_streamed_hinge_routes_and_refuses_missing_occurrence(self):
-        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        actor = "stream:Lab-Door_C /WorkshopPack/Rooms/Lab-copy.Upper-Lab:PersistentLevel.Lab-Door_11"
         local = "Player_FP_C local host"
         game = self.host.last_game
         game.update(pawns={"local": {"name": local}}, native_stock_doors={actor: self.closed})
