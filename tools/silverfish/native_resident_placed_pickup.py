@@ -14,6 +14,7 @@ from .content_paths import actor_source_map, item_class_name, named_actor
 from .local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import projection_binding
 
 
 ACTION = "native-resident-placed-pickup"
@@ -704,20 +705,22 @@ class GuestView:
         self._quest_projecting = False
 
     def _observe(self, client, scope):
-        if not scope or client.stock_interaction_scope() != scope:
+        binding = projection_binding(client, scope)
+        if binding is None or not _token(binding[1]):
             return False
-        save = client.last_game.get("save_scope")
-        if not _token(save):
-            return False
-        binding = (*scope, save)
         if self.scope != binding:
+            # Host outcomes survive a stock reconnect to the same campaign visit.
+            # Local visibility and placement leases belong to the old game connection.
+            if self.scope is None or self.scope[0][:3] != scope[:3] or self.scope[1] != binding[1]:
+                self.confirmed.clear()
+                self._replenished.clear()
             self.scope = binding
-            self.confirmed.clear()
             self.hidden.clear()
             self.pending.clear()
+            self.pending.update(self.confirmed)
+            self.pending.update(self._replenished)
             self.retry_at.clear()
             self._frame = None
-            self._replenished.clear()
             self._quest_view = None
             self._quest_census = None, None
             self._quest_placements.clear()
@@ -735,14 +738,16 @@ class GuestView:
     async def _command(self, client, scope, source, class_path, verb, *args, **bridge_options):
         if source_map(source, class_path) != scope[2] or not self._observe(client, scope):
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
-        session, epoch, area, pawn, save = self.scope
+        binding = self.scope
+        session, epoch, area, pawn = scope
+        save = binding[1]
         options = {"timeout": 1.5, "update_status": False, **bridge_options}
         reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, source, class_path, verb,
                                             *args, **options)
         status = reply.get("status") if isinstance(reply, dict) else None
         if status not in _VIEW_RESULTS[verb]:
             raise PickupReplyError("Invalid native placed pickup guest outcome")
-        if not self._observe(client, scope) or self.scope[-1] != save:
+        if not self._observe(client, scope) or self.scope != binding:
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
         return reply.get("lease") if verb == "place-quest" else status
 
@@ -952,7 +957,8 @@ class GuestView:
                 self._quest_placements[source] = row, time.monotonic(), lease
 
     async def _renew_authored_quests(self, client, scope, binding, renewals, current_items):
-        session, epoch, area, pawn, save = binding
+        session, epoch, area, pawn = scope
+        save = binding[1]
         for candidates in batched(sorted(renewals), _QUEST_RENEW_BATCH):
             items = current_items()
             if items is None:

@@ -970,6 +970,61 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_stock_connection_restores_confirmed_pickup_state_in_the_same_visit(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY,
+                 "items": {SOURCE: CLASS, STREAM_SOURCE: CLASS}}
+        available = {**frame, "items": {}, "replenished": {STREAM_SOURCE: CLASS}}
+        sparse = {**frame, "items": {}}
+        command = AsyncMock(side_effect=[
+            {"status": "retired"}, {"status": "retired"}, {"status": "replenished"},
+            {"status": "retired"}, {"status": "replenished"},
+        ])
+        bridge = SimpleNamespace(command=command)
+        client = service.Client(Mock(), SimpleNamespace(address=("127.0.0.1", 7780)), {"native_zones": True}, bridge)
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.stock_interaction_scope = lambda: scope
+        connected = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE, "sequence": 4}
+        client._complete_game_link(connected)
+        view = pickup.GuestView()
+        await view.project(client, frame)
+        await view.project(client, available)
+        await view.project(client, sparse)
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
+        self.assertEqual(command.await_count, 3)
+
+        client._complete_game_link({**connected, "sequence": 6})
+        await view.project(client, sparse)
+        await view.project(client, sparse)
+        self.assertEqual([(entry.args[6], entry.args[8]) for entry in command.await_args_list], [
+            (SOURCE, "retire"), (STREAM_SOURCE, "retire"), (STREAM_SOURCE, "replenish"),
+            (SOURCE, "retire"), (STREAM_SOURCE, "replenish"),
+        ])
+        self.assertFalse(await view.restore(client, scope, SOURCE, CLASS))
+        self.assertFalse(await view.retire(client, scope, STREAM_SOURCE, CLASS))
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
+
+    async def test_join_between_placement_and_receipt_discards_the_old_native_lease(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
+
+        async def place(*args, **options):
+            if command.await_count == 1:
+                client.stock_join_generation += 1
+                return {"status": "placed", "lease": 4}
+            return {"status": "placed", "lease": 5}
+
+        command = AsyncMock(side_effect=place)
+        client = SimpleNamespace(bridge=SimpleNamespace(command=command), stock_join_generation=1,
+                                 stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 gameplay_seen=time.monotonic(), gameplay={native_loose_pickup.QUEST_FRAME: frame})
+        view = pickup.GuestView()
+        await view.project_authored_quests(client, frame, scope)
+        self.assertFalse(view._quest_placements)
+        await view.project_authored_quests(client, frame, scope)
+        self.assertEqual(view._quest_placements[HANDOFF_SOURCE][2], 5)
+        self.assertEqual([entry.args[8] for entry in command.await_args_list], ["place-quest", "place-quest"])
+
     async def test_guest_retries_an_unsubmitted_claim_with_its_original_operation(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
         claim = {"actor": CASH_SOURCE, "class_path": SMALL_STACK.class_path, "epoch": EPOCH,
