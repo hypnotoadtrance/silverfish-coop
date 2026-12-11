@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock, Mock, patch
 from tools.silverfish import native_finite_shop, native_inventory, native_shop_view, native_trade_screen, party, runtime
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
 from tools.silverfish.link import ActionTimeout
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_guest_inventory import HostSnapshots, Visit
 from tools.silverfish.native_finite_shop import GUNSMITH, MERCHANTS, matching_report
+from tools.silverfish.native_roster import Assignment
 from tools.silverfish.native_shop_view import ShopView
 
 
@@ -19,6 +21,33 @@ BALL_AMMO = NINE_MM_BALL.item_path
 
 
 class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnected_seat_releases_native_trade_window_without_waiting_for_pawn_retirement(self):
+        binding = Assignment("guest", "character", "d1", "c1", "stock connection", "controller", "stock pawn")
+        member = SimpleNamespace(guest_id="guest", binding=binding, disconnected_at=10.)
+        save = "a" * 32
+        host = SimpleNamespace(last_game={"map": GUNSMITH, "save_scope": save}, resident_native_host=True,
+                               transitioning=False, stopping=False, released_trade_seats={}, members={"guest": member})
+
+        async def disconnect_again(*args, **kwargs):
+            member.disconnected_at = 20.
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=LocalCommandDeferred()))
+        await MultiHost._release_disconnected_trades(host, bridge, member, binding)
+        self.assertEqual(host.released_trade_seats, {})
+
+        bridge.command.side_effect = disconnect_again
+        await MultiHost._release_disconnected_trades(host, bridge, member, binding)
+        self.assertEqual(host.released_trade_seats, {})
+
+        bridge.command.side_effect = None
+        await MultiHost._release_disconnected_trades(host, bridge, member, binding)
+        bridge.command.assert_awaited_with(native_trade_screen.PRESENCE, GUNSMITH, "stock pawn", save,
+                                          "stock connection", "release", timeout=.25, update_status=False,
+                                          skip_if_busy=True)
+        self.assertEqual(host.released_trade_seats, {"guest": binding})
+        await MultiHost._release_disconnected_trades(host, bridge, member, binding)
+        self.assertEqual(bridge.command.await_count, 3)
+
     def test_native_shop_screen_receipt_preserves_other_guest_observations(self):
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
         pawn = f"Player_FP_C {area}.Shop_Gunsmith_P:PersistentLevel.Player_FP_C_3"

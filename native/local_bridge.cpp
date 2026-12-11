@@ -10528,13 +10528,30 @@ namespace
         const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
         shop::Result result{false, fields[1] == merchant_recover_action ? "native_finite_shop_receipt_unavailable"
             : "finite_shop_refused_ordinary_host_scope", {}};
+        namespace access = silverfish::stock_trade_menu;
         if (host && host->phase == observation::Phase::hosting && host->connection)
-            result = resident_stock_trade(*host->connection, fields);
+        {
+            if (fields[1] == access::presence_action && fields[6] == "release")
+            {
+                result = {false, "finite_shop_refused_trade_scope", {}};
+                if (host->roster && area == fields[2] && host->scope == fields[4])
+                {
+                    const auto& guests = host->roster->guests;
+                    const auto seat = std::ranges::find(guests, fields[5], &observation::RosterMember::connection_name);
+                    if (seat != guests.end() && seat->pawn && seat->pawn_name == fields[3])
+                    {
+                        access::release_seat(*host->connection, seat->pawn);
+                        result = {true, "stock trade seat released", {}};
+                    }
+                }
+            }
+            else result = resident_stock_trade(*host->connection, fields);
+        }
         std::string reply;
         append_loot_columns(reply, {"native-finite-shop-reply", "1", fields[0], "hosting", area,
             result.accepted ? "accepted" : "error", result.message});
         reply.append(result.rows);
-        if (host && host->connection && result.accepted && fields[1] != silverfish::stock_trade_menu::presence_action)
+        if (host && host->connection && result.accepted && fields[1] != access::presence_action)
             reply.append(shop::stock_revision_rows(*host->connection));
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }

@@ -150,6 +150,13 @@ namespace silverfish::stock_trade_menu
             listening.windows.push_back({guest, stock, kind, sequence, Clock::now() + lifetime});
     }
 
+    inline void release_seat(const session_observation::Snapshot& host, U::UObject* guest)
+    {
+        refresh(host);
+        for (auto& window : listening.windows)
+            if (window.guest.Get() == guest) window.expires = {};
+    }
+
     inline bool presence(const session_observation::Snapshot& host, U::UObject* guest,
         Kind kind, std::uint64_t sequence, bool closing)
     {

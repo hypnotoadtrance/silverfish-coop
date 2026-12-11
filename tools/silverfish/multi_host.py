@@ -6,7 +6,7 @@ import math
 import time
 from collections.abc import Iterator
 
-from . import link, party
+from . import link, native_trade_screen, party
 from .join_admission import ENROLLMENT_PENDING
 from .party_members import PartyMember, PartyMemberError, PartyMembers
 from .runtime import NATIVE_RESIDENT_HOST_STATUS
@@ -29,6 +29,7 @@ class MultiHost(Host):
         self.return_waiting: int | None = None
         self.return_retried: set[str] = set()
         self.return_retry_request: tuple[int, int, asyncio.Future] | None = None
+        self.released_trade_seats = {}
 
     def _return_block_reason(self) -> str | None:
         # The new listener can open before the durable wipe and host respawn are complete.
@@ -106,6 +107,7 @@ class MultiHost(Host):
         member = self.members.disconnect(guest_id, intentional=intentional or abandoned)
         if member is None:
             return
+        self.released_trade_seats.pop(guest_id, None)
         self.interrupt_departure_reports(member.character_id)
         pending = self.enrollment.pending
         if pending and pending.guest_id == guest_id and member.binding is None:
@@ -482,6 +484,7 @@ class MultiHost(Host):
         for member in self.members.members:
             observation = participants.get(member.role)
             if observation and member.ready and member.disconnected_at is not None:
+                await self._release_disconnected_trades(bridge, member, observation.binding)
                 await self.retain_disconnected_guest(bridge, member.guest_id, member.character_id, observation.binding.pawn)
                 await self._release_replaced_game_route(transport, member)
             if observation and not member.ready and member.disconnected_at is None:
@@ -494,6 +497,23 @@ class MultiHost(Host):
                     # census so a second admission cannot reuse an occupied pawn.
                     await transport.abort_guest_route(member.guest_id)
         self._reserve_next_return()
+
+    async def _release_disconnected_trades(self, bridge, member, binding):
+        game = self.last_game
+        save = game.get("save_scope")
+        departure = member.disconnected_at
+        if (not self.resident_native_host or self.transitioning or self.stopping or not save
+                or departure is None or member.binding != binding
+                or self.released_trade_seats.get(member.guest_id) == binding):
+            return
+        try:
+            await bridge.command(native_trade_screen.PRESENCE, game["map"], binding.pawn, save, binding.connection,
+                                 "release", timeout=.25, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            return  # A still-bound, disconnected seat is checked again on the next observation.
+        if (self.members.get(member.guest_id) is member
+                and member.disconnected_at == departure and member.binding == binding):
+            self.released_trade_seats[member.guest_id] = binding
 
     async def _release_replaced_game_route(self, transport: link.HostLink, member: PartyMember) -> None:
         if (not self.resident_native_host or self.stopping or self.native_checkpoint_unsafe
@@ -525,6 +545,7 @@ class MultiHost(Host):
         for member in self.members.expire(self.last_game):
             if self.members.get(member.guest_id) is not None:
                 continue
+            self.released_trade_seats.pop(member.guest_id, None)
             self.report_guest_runtime_retired(member.guest_id)
             with contextlib.suppress(link.LinkError):
                 await transport.release_guest(member.guest_id)
