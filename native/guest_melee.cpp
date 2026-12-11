@@ -2610,6 +2610,9 @@ namespace
             !silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, canonical) ||
             !melee::ordinary_world(world)) return {"reported_contact_guest"};
         auto* target = reported_melee_target(report.identity, world, report.bone.has_value());
+        if (!target && report.bone.has_value() &&
+            silverfish::native_zone::registered_streamed_actor_unavailable(world, report.identity))
+            return {"native_weapon_contact_room_pending"};
         std::string_view refusal = "reported_contact_target";
         if (!target || !combat_target(target, world, true, pawn, &refusal))
         {

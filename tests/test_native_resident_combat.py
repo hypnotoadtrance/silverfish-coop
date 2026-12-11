@@ -50,6 +50,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             (contact, "damaged", "native_weapon_contact_owner_unavailable", False),
             (contact, "damaged", "native_weapon_contact_owner_unavailable", True),
             (melee, "hit", "native_melee_contact_owner_unavailable", False),
+            (melee, "hit", "native_melee_contact_owner_unavailable", True),
         ):
             with self.subTest(action=impact.action, room_wait=room_wait):
                 later_shot = combat.ShotInput(scope, 4, f"{GUID}|7|6")

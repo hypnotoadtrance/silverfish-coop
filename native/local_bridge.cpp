@@ -4230,6 +4230,7 @@ namespace
     struct ResidentContactReceipt
     {
         static constexpr std::string_view pending_room = "native_weapon_contact_room_pending";
+        static constexpr auto room_timeout = std::chrono::milliseconds{500};
 
         struct RoomWait
         {
@@ -4270,6 +4271,7 @@ namespace
         std::string visit, operation, body;
         std::int64_t sequence{};
         std::string_view status, effect;
+        BridgeClock::time_point room_expires{};
     };
     thread_local std::deque<ResidentMeleeReceipt> resident_melee_receipts, resident_dig_receipts;
 
@@ -7864,7 +7866,7 @@ namespace
                 const auto now = BridgeClock::now();
                 if (!batch.room_wait)
                     batch.room_wait = ResidentContactReceipt::RoomWait{
-                        batch.settled_contacts, now + std::chrono::milliseconds{500}};
+                        batch.settled_contacts, now + ResidentContactReceipt::room_timeout};
                 if (now < batch.room_wait->expires)
                 {
                     batch.room_wait->index = batch.settled_contacts;
@@ -8217,18 +8219,23 @@ namespace
     ResidentShotOutcome settle_resident_melee(const ResidentGuestSave& guest, std::string_view visit,
         std::int64_t sequence, std::string_view operation, std::string_view body, bool recovering)
     {
+        constexpr auto pending_room = ResidentContactReceipt::pending_room;
         const auto owned = [&](const ResidentMeleeReceipt& receipt) {
             return receipt.world.Get() == guest.host.world && receipt.pawn.Get() == guest.pawn &&
                 receipt.save.Get() == guest.save && receipt.visit == visit;
         };
         auto& receipts = resident_melee_receipts;
-        if (const auto prior = std::ranges::find_if(receipts, [&](const auto& receipt) {
+        const auto prior = std::ranges::find_if(receipts, [&](const auto& receipt) {
                 return owned(receipt) && (receipt.sequence == sequence || receipt.operation == operation);
-            }); prior != receipts.end())
+            });
+        if (prior != receipts.end())
         {
             if (prior->sequence != sequence || prior->operation != operation || prior->body != body)
                 return {"native_melee_contact_operation_conflict"};
-            return {std::string{prior->status}, std::string{prior->effect}};
+            if (prior->status == pending_room && BridgeClock::now() >= prior->room_expires)
+                prior->status = "reported_contact_target";
+            if (prior->status != pending_room || recovering)
+                return {std::string{prior->status}, std::string{prior->effect}};
         }
         if (recovering) return {std::string{combat_receipt_unavailable}};
         if (std::ranges::any_of(receipts, [&](const auto& receipt) {
@@ -8241,11 +8248,18 @@ namespace
         const auto result = melee::apply_ordinary_contact(guest.pawn, guest.save, guest.host.save, (*fields)[0], *hit);
         const auto status = result.applied ? std::string_view{"applied"} : result.status;
         const auto effect = result.applied ? (result.lethal ? "defeated" : "hit") : "-";
-        if (result.applied || status.starts_with("mutation_unverified_"))
+        if (prior != receipts.end())
+        {
+            prior->status = status;
+            prior->effect = effect;
+        }
+        else if (result.applied || status == pending_room || status.starts_with("mutation_unverified_"))
         {
             if (receipts.size() >= 192) receipts.pop_front();
+            const auto expires = status == pending_room ? BridgeClock::now() + ResidentContactReceipt::room_timeout
+                                                        : BridgeClock::time_point{};
             receipts.push_back({guest.host.world, guest.pawn, guest.save, std::string{visit}, std::string{operation},
-                std::string{body}, sequence, status, effect});
+                std::string{body}, sequence, status, effect, expires});
         }
         return {std::string{status}, effect};
     }
