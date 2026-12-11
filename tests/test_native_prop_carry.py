@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_prop_carry as carry, party, runtime
+from tools.silverfish import native_prop_carry as carry, party, runtime, service
 
 
 class CarrierPoseTests(unittest.TestCase):
@@ -477,6 +477,56 @@ class ReleaseHandoffTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestPoseTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_carry_input_binds_before_the_gameplay_poll_and_replaces_the_old_grip(self):
+        area, epoch, pawn = "/Game/Classes/Maps/Test", "a" * 32, "local pawn"
+        visit = ("b" * 32, epoch, area, pawn)
+        save = {"state": "connected", "map": area, "save_scope": "c" * 32,
+                "pawns": {"local": {"name": pawn}}}
+        stock_class = "/Game/Classes/Props/Prop_Test.Prop_Test_C"
+        old_started = asyncio.Event()
+        old_reply = asyncio.Event()
+
+        def press(number, edge):
+            return f"native-prop-carry-input\t{area}\t{number}\t{pawn}\t{edge}\t{stock_class}\t1\t2\t3\t0\t0\n".encode()
+
+        async def settle(_, __, target):
+            lease, edge, serial = target.split("@")[1:4]
+            if serial == "1":
+                old_started.set()
+                await old_reply.wait()
+            return {carry.PROOF: {"lease": lease, "edge": edge, "sequence": int(serial)}}
+
+        bridge = SimpleNamespace(input_namespace=uuid.NAMESPACE_URL, local_bridge=None,
+                                 native_prop_carry_inputs=Mock(side_effect=(
+                                     [press(1, "grab"), press(2, "throw")], [press(3, "grab")])))
+        transport = SimpleNamespace(address=("127.0.0.1", 7780), connected=True, game_access=True)
+        client = service.Client(Mock(), transport, {"native_zones": True}, bridge)
+        client.gameplay_action = AsyncMock(side_effect=settle)
+        client.host_session, client.zone_epoch, client.expected_zone = visit[:3]
+        client._complete_game_link({**save, "sequence": 1})
+        guest = client.prop_carry
+        try:
+            self.assertEqual(client.stock_interaction_scope(), visit)
+            guest.poll_local_edges(visit)
+            self.assertIsNotNone(guest.action)
+            first = guest.action
+            await asyncio.wait_for(old_started.wait(), .5)
+            self.assertEqual([row["edge"] for row in guest.edges], ["throw"])
+
+            client._complete_game_link({**save, "sequence": 2})
+            self.assertEqual(client.stock_interaction_scope(), visit)
+            self.assertFalse(guest.edges)
+            guest.poll_local_edges(visit)
+            await guest.action
+            self.assertEqual(guest.grab, 3)
+            self.assertEqual([call.args[2].split("@")[2:4] for call in client.gameplay_action.await_args_list],
+                             [["grab", "1"], ["grab", "3"]])
+            await asyncio.gather(first, return_exceptions=True)
+            self.assertTrue(first.cancelled())
+        finally:
+            old_reply.set()
+            guest.close()
+
     async def test_local_grip_keeps_the_host_lease_alive_while_the_grab_reply_is_delayed(self):
         epoch = "a" * 32
         area, pawn, character = "/Game/Test", "local pawn", "guest"

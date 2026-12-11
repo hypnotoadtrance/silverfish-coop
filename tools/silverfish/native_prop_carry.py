@@ -667,9 +667,11 @@ class Guest:
 
     def poll_local_edges(self, scope):
         records = self.service.bridge.native_prop_carry_inputs()
-        if not scope or self.epoch != scope[1] or not self.service.transport.game_access:
+        if not (records or self.edges) or not scope or self.service.zone_epoch != scope[1] or not self.service.transport.game_access:
             return
-        _, _, area, pawn = scope
+        _, epoch, area, pawn = scope
+        # The local input worker can see the first stock grip before the next gameplay pass.
+        self._observe_epoch(epoch)
         rows = []
         for record in records:
             try:
@@ -679,14 +681,16 @@ class Guest:
             rows.append(dict(row, input_source="local_bridge"))
         self._dispatch(rows, pawn)
 
-    def poll(self, active):
-        service = self.service
-        game = service.last_game
-        epoch = service.zone_epoch if active and game.get("state") == "connected" else None
+    def _observe_epoch(self, epoch):
         if epoch != self.epoch:
             self.close()
             self.epoch = epoch
-            self.seen = max((row["sequence"] for row in game.get(INPUT, ())), default=0)
+            self.seen = max((row["sequence"] for row in self.service.last_game.get(INPUT, ())), default=0)
+
+    def poll(self, active):
+        service = self.service
+        game = service.last_game
+        self._observe_epoch(service.zone_epoch if active and game.get("state") == "connected" else None)
         if not self.epoch:
             return
         pawn = game.get("pawns", {}).get("local", {}).get("name")

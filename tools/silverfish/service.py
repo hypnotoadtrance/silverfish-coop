@@ -7942,6 +7942,7 @@ class Client:
         if self.game_visit is not None:
             # Native world views clear on a new stock connection, even when the
             # destination, save scope, and pawn name all happen to be reused.
+            self.prop_carry.close()
             self.stock_join_generation += 1
             self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()

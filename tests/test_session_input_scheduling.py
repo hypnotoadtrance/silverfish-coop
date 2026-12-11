@@ -27,7 +27,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     def guest(self, request):
         control = Mock()
         transport = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None, connected=True)
-        client = service.Client(control, transport, {"character_id": "guest"}, Mock())
+        bridge = Mock()
+        bridge.native_prop_carry_inputs.return_value = []
+        client = service.Client(control, transport, {"character_id": "guest"}, bridge)
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         return client
 
