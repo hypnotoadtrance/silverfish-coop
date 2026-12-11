@@ -7952,6 +7952,8 @@ class Client:
             # destination, save scope, and pawn name all happen to be reused.
             self.prop_carry.close()
             self.stock_join_generation += 1
+            if connected.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                self.world_loot.rebind_resident_connection()
             self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()
 
@@ -10559,6 +10561,7 @@ class Client:
         game = self.last_game
         area, session, zone = game.get("map"), self.host_session, self.zone_epoch
         resident = game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        connection = self.stock_join_generation
         scope = self.stock_interaction_scope() if resident else None
         metadata = self.resident_world_loot_metadata(scope) if resident else None
         if resident and not metadata:
@@ -10630,7 +10633,8 @@ class Client:
         else:
             current = self.last_game
             if ((self.host_session, self.zone_epoch) == (session, zone)
-                    and (not resident or self.stock_interaction_scope() == scope
+                    and (not resident or self.stock_join_generation == connection
+                         and self.stock_interaction_scope() == scope
                          and self.resident_world_loot_metadata(scope) == metadata)
                     and (current.get("map"), current.get("state")) == (area, game.get("state"))
                     and current.get("pawns", {}).get("local", {}).get("name")

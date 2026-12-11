@@ -643,6 +643,70 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submitted[0], submitted[1])
         self.assertEqual(bridge.command.await_count, 3)
 
+    async def test_rejoined_stock_connection_reapplies_crate_and_discards_an_old_item_frame(self):
+        owner = uuid.UUID(int=1)
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = "c" * 32, self.epoch, OBSERVATORY, pawn
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": owner.hex, "sequence": 4,
+                "pawns": {"local": {"name": pawn, "location": [12, 30, 50]}}, NATIVE_RESIDENT_GUEST_STATUS: True}
+        transport = SimpleNamespace(address=("127.0.0.1", 7780), connected=True, game_access=True,
+                                    take_loot_motion=lambda: ())
+        bridge = SimpleNamespace(command=AsyncMock())
+        client = service.Client(MagicMock(), transport, {"native_zones": True, "native_loot_input": True}, bridge)
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.stock_interaction_scope = lambda: scope
+        client._complete_game_link(game)
+        client.gameplay_seen = time.monotonic()
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, "host", "a" * 32, self.outcome)
+        client.gameplay[native_loot.STATE_KEY] = {self.crate: roll}
+        identity = native_world_loot.crate_identity(roll["id"], self.item["guid"])
+        next_connection = {**game, "sequence": 8}
+        latest_connection = {**game, "sequence": 12}
+        replace_during = None
+
+        async def command(action, area, *args, **options):
+            previous = client.last_game
+            if action == replace_during:
+                client._complete_game_link(latest_connection)
+            if action == "native-resident-crate-project":
+                return {**previous, "native_loot_crates": {
+                    self.crate: {"state": "exhausted", "map": OBSERVATORY, "crate": self.crate}}}
+            self.assertEqual(action, native_world_loot.FRAME)
+            return {native_world_loot.FRAME_REPLY: ("connected", area, pawn),
+                    native_world_loot.KEY: {identity: {"actor": self.item["actor"], "epoch": args[0]}},
+                    native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+
+        bridge.command.side_effect = command
+        with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=lambda: 100.)):
+            await client.project_world_loot()
+            await client.project_world_loot()
+            self.assertIn(identity, client.last_game[native_world_loot.KEY])
+            self.assertEqual(bridge.command.await_count, 2)
+            collected = native_world_loot.crate_identity(roll["id"], "F" * 32)
+            client.world_loot._remember_retirement(collected)
+
+            client._complete_game_link(next_connection)
+            carry = client.world_loot.with_resident_readbacks
+            self.assertIs(carry(next_connection, scope[0], self.epoch), next_connection)
+            replace_during = native_world_loot.FRAME
+            await client.project_world_loot()
+            self.assertIs(client.last_game, latest_connection)
+            self.assertIs(carry(latest_connection, scope[0], self.epoch), latest_connection)
+
+            replace_during = "native-resident-crate-project"
+            latest_connection = {**game, "sequence": 16}
+            await client.project_world_loot()
+            self.assertIs(client.last_game, latest_connection)
+            self.assertEqual(bridge.command.await_count, 5)
+
+            replace_during = None
+            await client.project_world_loot()
+            self.assertIn(identity, client.last_game[native_world_loot.KEY])
+            self.assertIn(collected, client.world_loot.retired)
+        self.assertEqual([entry.args[0] for entry in bridge.command.await_args_list],
+                         ["native-resident-crate-project", native_world_loot.FRAME] * 2
+                         + ["native-resident-crate-project"] * 2 + [native_world_loot.FRAME])
+
     async def test_discovered_stream_roll_projects_again_after_its_actor_unloads(self):
         variant = "/ExampleMod/Containers/SupplyCrate.SupplyCrate_C"
         crate = f"LootCrate_Small_BP_C {variant} {OBSERVATORY}|{STREAM_LEVEL}.SupplyCrate_1"

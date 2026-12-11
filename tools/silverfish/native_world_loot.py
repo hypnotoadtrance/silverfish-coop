@@ -506,6 +506,20 @@ class Projection:
         self._local_crate_opens = {}
         self._resident_readbacks = None
 
+    def rebind_resident_connection(self):
+        # Native crate and item views belong to one local stock connection.
+        # Confirmed retirements still describe the authenticated world visit.
+        self._resident_crates.reset()
+        self._resident_crates = ResidentCrateProjection()
+        self._resident_readbacks = None
+        self._local_crate_scope = None
+        self._local_crate_opens.clear()
+        self.previous = None
+        self.seat = None
+        self.items.clear()
+        self.presses.clear()
+        self.pending_previews.clear()
+
     def crate_roll_expired(self, resident, crate, roll_id):
         return self._resident_crates.scope == resident and self._resident_crates.expired.get(crate) == roll_id
 
@@ -635,6 +649,7 @@ class Projection:
         area = game.get("map")
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         first_local_frames = ()
+        connection = self._resident_crates
         if resident is not None:
             metadata = resident_scope(resident, area)
             if not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
@@ -653,10 +668,13 @@ class Projection:
                     local_lids = {crate for crate in local_opened
                                   if ("|" not in crate or crate in local_previews)
                                   and not native_loot.resident_vehicle(crate, area)}
-                    game = await self._resident_crates.sync(
+                    projected = await connection.sync(
                         bridge, game, rolls, resident,
                         local_crates=set(local_crates) | local_lids,
                         check_permission=check_crate_permission)
+                    if connection is not self._resident_crates:
+                        return game
+                    game = projected
                 local_crates = set(local_crates) | local_previews.keys()
                 readbacks = game.get("native_loot_crates", {})
                 if any(readbacks.get(crate, {}).get("occurrence") for crate in rolls):
@@ -759,6 +777,8 @@ class Projection:
             timing["crate_items"] = [identity for identity, item in self.items.items() if item.claim_action == CRATE_CLAIM]
             timing["worker_frame_ready_us"] = time.monotonic_ns() // 1000
             snapshot = await bridge.command(FRAME, *request, timeout=3, timing=timing)
+        if resident is not None and connection is not self._resident_crates:
+            return game
         if resident is not None and FRAME_REPLY not in snapshot:
             raise RuntimeError("The stock world loot reply did not verify the resident seat")
         if FRAME_REPLY in snapshot:
