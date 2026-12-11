@@ -34,8 +34,11 @@
         return call.boolean(STR("bEnabled"), enabled) && call.run();
     }
 
-    bool cycle_seek(U::UObject* rig, float time)
+    bool cycle_seek(U::UObject* rig, U::AActor* pawn, float time)
     {
+        // A stock animation can initialize another instance after the cycle
+        // started. Qualify the current rig before advancing its pose.
+        if (!silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(rig, pawn)) return false;
         reflect::Call call{rig, STR("/Script/Engine.SkeletalMeshComponent:SetPosition"), 2, sizeof(float) + 1};
         if (!call.param<U::FFloatProperty>(STR("InPos"), 0, sizeof(float)) ||
             !call.set_bool(STR("bFireNotifies"), sizeof(float), false)) return false;
@@ -143,7 +146,7 @@
         if (!clip || !reflect::live_actor(listener, world) || reflect::flag(pawn, STR("Dead")) != false ||
             reflect::owner(rig) != pawn || !mesh || object(rig, STR("SkinnedAsset")) != mesh ||
             !instance || cycle_instance(rig) != instance || object(instance, STR("CurrentAsset")) != clip ||
-            !cycle_seek(rig, elapsed))
+            !cycle_seek(rig, pawn, elapsed))
         {
             stop_weapon_cycle(rig, cycle);
             return;
@@ -214,7 +217,8 @@
             live_instance.Get() != instance || cycle_instance(rig) != instance ||
             object(instance, STR("CurrentAsset")) != clip ||
             !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) || !ready() ||
-            live_instance.Get() != instance || cycle_instance(rig) != instance || !cycle_seek(rig, 0.f)) return false;
+            live_instance.Get() != instance || cycle_instance(rig) != instance ||
+            !cycle_seek(rig, U::Cast<U::AActor>(reflect::owner(rig)), 0.f)) return false;
         auto* option = cycle_tick_option(rig);
         if (!option) return false;
         cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr,
