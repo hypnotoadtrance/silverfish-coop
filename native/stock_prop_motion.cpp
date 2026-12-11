@@ -5,6 +5,7 @@
 #include "guest_drop_projection.hpp"
 
 #include "host_resume.hpp"
+#include "npc_barter.hpp"
 #include "physics_body_velocity.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
@@ -1281,6 +1282,7 @@ namespace silverfish::native_stock_prop_motion
             if (!activate_corpse(actor, mesh)) return false;
         }
         else disable_corpse_capsule(actor);
+        disable_corpse_barter(actor, world);
         if (object_field(viewer, STR("HeldObject")) == actor &&
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == mesh) return true;
         const auto name = corpse_bone_name(mesh, anchor.bone);

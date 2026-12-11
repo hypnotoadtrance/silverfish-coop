@@ -52,25 +52,41 @@
         return result->GetPropertyValueInContainer(query.data.data());
     }
 
-    bool enum_byte(const engine::Call& call, const U::TCHAR* name, std::size_t offset)
+    bool enum_byte(const engine::Call& call, const U::TCHAR* name, std::size_t offset, bool result = false)
     {
-        auto* property = call.param<U::FEnumProperty>(name, offset, 1);
-        return call.param<U::FByteProperty>(name, offset, 1) ||
+        auto* property = call.param<U::FEnumProperty>(name, offset, 1, result);
+        return call.param<U::FByteProperty>(name, offset, 1, result) ||
                (property && U::CastField<U::FByteProperty>(property->GetUnderlyingProperty()));
+    }
+
+    void disable_primitive_collision(U::UObject* component)
+    {
+        engine::Call read{component, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        if (!enum_byte(read, STR("ReturnValue"), 0, true)) return;
+        const U::FWeakObjectPtr body{component};
+        read.invoke(component);
+        if (read.data[0] == std::byte{} || body.Get() != component) return;
+        engine::Call write{component, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        if (enum_byte(write, STR("NewType"), 0) && !write.target->GetReturnProperty()) write.invoke(component);
     }
 
     void disable_corpse_capsule(U::UObject* actor)
     {
         auto* capsule = object_field(actor, STR("CapsuleComponent"));
-        if (!live(capsule) || capsule->GetOuterPrivate() != actor ||
-            !exact(capsule, STR("/Script/Engine.CapsuleComponent"))) return;
-        engine::Call read{capsule, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
-        if (!enum_byte(read, STR("ReturnValue"), 0) || !read.target->GetReturnProperty()) return;
-        const U::FWeakObjectPtr body{capsule};
-        read.invoke(capsule);
-        if (read.data[0] == std::byte{} || body.Get() != capsule) return;
-        engine::Call write{capsule, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
-        if (enum_byte(write, STR("NewType"), 0) && !write.target->GetReturnProperty()) write.invoke(capsule);
+        if (exact(capsule, STR("/Script/Engine.CapsuleComponent")) && capsule->GetOuterPrivate() == actor)
+            disable_primitive_collision(capsule);
+    }
+
+    void disable_corpse_barter(U::UObject* actor, U::UWorld* world)
+    {
+        auto* trader = object_field(actor, STR("BarterRef"));
+        if (!trader || flag(actor, STR("Alive")) != false ||
+            silverfish::npc_barter::linked_npc(trader, world, false) != actor ||
+            flag(trader, STR("bActorIsBeingDestroyed")) != false) return;
+        // A guest can reconstruct the ragdoll before the separate barter actor retires.
+        auto* box = object_field(trader, STR("Box"));
+        if (exact(box, STR("/Script/Engine.BoxComponent")) && box->GetOuterPrivate() == trader)
+            disable_primitive_collision(box);
     }
 
     bool activate_corpse(U::UObject* actor, U::UObject* mesh)
