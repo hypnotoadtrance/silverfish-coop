@@ -9079,10 +9079,14 @@ class Client:
     def gameplay_snapshot_ready(self) -> bool:
         return self.snapshot_request is not None and self.snapshot_request.done()
 
+    def _active_gameplay_visit(self):
+        if (not self.stopping and self.zone_epoch and not self.needs_travel and not self.server_transitioning
+                and self.last_game.get("state") == "connected" and self.last_game.get("map") == self.expected_zone):
+            return self.host_session, self.zone_epoch, self.expected_zone
+        return None
+
     def _gameplay_change_deadline(self) -> float | None:
-        if (not self.stopping and isinstance(self.transport, link.ClientLink)
-                and self.zone_epoch is not None and not self.needs_travel and not self.server_transitioning
-                and self.last_game.get("state") == "connected" and self.last_game.get("map") == self.expected_zone
+        if (self._active_gameplay_visit() and isinstance(self.transport, link.ClientLink)
                 and self.transport.gameplay_changed(self.zone_epoch)):
             return self.last_snapshot_started + _GAMEPLAY_CHANGE_INTERVAL
         return None
@@ -9217,13 +9221,16 @@ class Client:
         self.departure_ready = offer
         self._schedule_gameplay_snapshot(edges_only=True)
 
-    async def _request_gameplay_snapshot(self, request: dict, *, voice_report=None) -> tuple[dict, float]:
+    async def _request_gameplay_snapshot(self, request: dict, *, voice_report=None, notice=None) -> tuple[dict, float]:
         binding = self.stock_interaction_scope(), self.last_game.get("save_scope")
         if voice_report is not None and voice_report[0] != binding:
             request.pop(native_voice.REPORT)
             voice_report = None
         try:
             reply = await self.transport.request(request, timeout=2)
+            if (notice is not None and notice[0] == self._active_gameplay_visit()
+                    and reply.get("ok") is False and reply.get("error") == "native_actions_busy"):
+                self.transport.retry_busy_gameplay_change(notice[1])
             row = request.get(resident_avatar.REPORT)
             avatar_ack = reply.get(resident_avatar.ACK)
             voice_ack = reply.get(native_voice.ACK)
@@ -9258,8 +9265,8 @@ class Client:
         if self.snapshot_request is not None or self.stopping:
             return
         now = time.monotonic()
-        active = (self.zone_epoch and not self.needs_travel and not self.server_transitioning
-                  and self.last_game.get("state") == "connected" and self.last_game.get("map") == self.expected_zone)
+        active_visit = self._active_gameplay_visit()
+        active = active_visit is not None
         sprint = self.last_game.get("player_local_sprint") if active else None
         aim = self.last_game.get(native_player_avatar.LOCAL_AIM) if active else None
         sprint_update = (self.zone_epoch, sprint) if type(sprint) is bool else None
@@ -9308,8 +9315,10 @@ class Client:
                 trigger = "host_hint"
             else:
                 return
+        notice = None
         if active and isinstance(self.transport, link.ClientLink) and self.transport.gameplay_changed(self.zone_epoch):
-            self.transport.consume_gameplay_change()
+            if receipt := self.transport.consume_gameplay_change():
+                notice = active_visit, receipt
         self._cancel_gameplay_change_wakeup()
         self.last_snapshot_started = now
         self.next_snapshot = now + 0.5
@@ -9378,7 +9387,8 @@ class Client:
                     self.utility_clear_deadlines.pop(field, None)
         self.last_sprint_sent, self.last_aim_sent = sprint_update, aim_update
         self.snapshot_request = asyncio.create_task(
-            self._request_gameplay_snapshot(request, voice_report=voice_report if voice_pending else None))
+            self._request_gameplay_snapshot(request, voice_report=voice_report if voice_pending else None,
+                                            notice=notice))
         if capture := interaction_timing.active.get():
             capture.snapshot_started(trigger)
 

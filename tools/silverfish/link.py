@@ -2361,6 +2361,17 @@ async def start_host(
     return link
 
 
+@dataclass(frozen=True)
+class _GameplayChange:
+    received: float
+    epoch: str
+    revision: int
+    may_retry: bool = True
+
+    def fresh(self, now: float) -> bool:
+        return 0 <= now - self.received <= _GAMEPLAY_CHANGE_MAX_AGE
+
+
 class _ClientProtocol(_LinkProtocol):
     def __init__(self, client: ClientLink, *args: Any, **kwargs: Any) -> None:
         super().__init__(client._stats, *args, **kwargs)
@@ -2373,7 +2384,7 @@ class _ClientProtocol(_LinkProtocol):
         self.session_end: tuple[str, int] | None = None
         self.session_recovery = False
         self.avatar_pose: tuple[float, bytes] | None = None
-        self.gameplay_change: tuple[float, str, int] | None = None
+        self.gameplay_change: _GameplayChange | None = None
         self._latest_gameplay_notice = 0
         self.keepalive_rtt_us = -1
         self._keepalive_serial = 0
@@ -2470,7 +2481,7 @@ class _ClientProtocol(_LinkProtocol):
                         epoch, revision = payload, 0
                     else:
                         return
-                    self.gameplay_change = (self._loop.time(), epoch.hex(), revision)
+                    self.gameplay_change = _GameplayChange(self._loop.time(), epoch.hex(), revision)
                     if handler := self.client._gameplay_change_handler:
                         handler()
                 return
@@ -2974,8 +2985,8 @@ class ClientLink:
         protocol = self._protocol
         if not self.game_access or protocol is None or protocol.session_end is not None or not protocol.gameplay_change:
             return False
-        received, changed_epoch, _ = protocol.gameplay_change
-        return changed_epoch == epoch and protocol._loop.time() - received <= _GAMEPLAY_CHANGE_MAX_AGE
+        notice = protocol.gameplay_change
+        return notice.epoch == epoch and notice.fresh(protocol._loop.time())
 
     def acknowledge_gameplay_snapshot(self, reply: Action) -> None:
         """Discard an older notice after the guest validates the covering snapshot."""
@@ -2988,7 +2999,8 @@ class ClientLink:
         if self._protocol is not protocol or type(revision) is not int or not 0 < revision < 2**64:
             return
         protocol._latest_gameplay_notice = max(protocol._latest_gameplay_notice, revision)
-        if (notice := protocol.gameplay_change) and notice[1] == reply.get("zone_epoch") and 0 < notice[2] <= revision:
+        if ((notice := protocol.gameplay_change) and notice.epoch == reply.get("zone_epoch")
+                and 0 < notice.revision <= revision):
             protocol.gameplay_change = None
 
     def set_drop_pose_handler(self, handler: Callable[[], None] | None) -> None:
@@ -3021,9 +3033,23 @@ class ClientLink:
     def set_gameplay_change_handler(self, handler: Callable[[], None] | None) -> None:
         self._gameplay_change_handler = handler
 
-    def consume_gameplay_change(self) -> None:
-        if self._protocol is not None:
-            self._protocol.gameplay_change = None
+    def consume_gameplay_change(self) -> tuple[_ClientProtocol, _GameplayChange] | None:
+        protocol = self._protocol
+        if protocol is not None and (notice := protocol.gameplay_change) is not None:
+            protocol.gameplay_change = None
+            return protocol, notice
+        return None
+
+    def retry_busy_gameplay_change(self, receipt: tuple[_ClientProtocol, _GameplayChange]) -> None:
+        protocol, notice = receipt
+        if (not notice.may_retry or self._protocol is not protocol or not self.game_access
+                or protocol.session_end is not None or protocol.gameplay_change is not None
+                or (notice.revision and notice.revision != protocol._latest_gameplay_notice)
+                or not notice.fresh(protocol._loop.time())):
+            return
+        protocol.gameplay_change = _GameplayChange(notice.received, notice.epoch, notice.revision, may_retry=False)
+        if handler := self._gameplay_change_handler:
+            handler()
 
     def loot_motion_ready(self) -> bool:
         return bool(self._loot_motion)

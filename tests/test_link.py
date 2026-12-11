@@ -2082,6 +2082,54 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client.gameplay_changed(visit))
         await self.exchange(1200)
 
+    async def test_guest_retries_one_fresh_notice_after_a_busy_snapshot(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        visit = "a" * 32
+        notice = asyncio.Event()
+
+        worker = Client(Mock(), self.client, {"character_id": "guest"}, Mock())
+        self.addAsyncCleanup(worker.cancel_gameplay_snapshot)
+        def wake_on_notice():
+            notice.set()
+            worker.wake_for_gameplay_change()
+
+        self.client.set_gameplay_change_handler(wake_on_notice)
+        worker.host_session, worker.zone_epoch, worker.expected_zone = "b" * 32, visit, MAP
+        worker.last_game = {"state": "connected", "map": MAP}
+        worker.last_snapshot_started, worker.next_snapshot = 100., 100.5
+        busy = {"ok": False, "error": "native_actions_busy"}
+        success = {"ok": True, "zone": MAP, "zone_epoch": visit, "gameplay": {"switch": "on"}}
+        self.application_handler = AsyncMock(side_effect=(busy, busy, success))
+
+        self.host.send_gameplay_change(visit)
+        await asyncio.wait_for(notice.wait(), 1)
+        now = 100.06
+        with patch("tools.silverfish.service.time", SimpleNamespace(monotonic=lambda: now)):
+            await worker.refresh_gameplay(project=False)
+            self.assertTrue(self.client.gameplay_changed(visit), "the busy snapshot discarded its host notice")
+            self.assertIsNotNone(worker.gameplay_change_wakeup)
+            self.assertEqual(self.application_handler.await_count, 1)
+
+            now = 100.08
+            await worker.refresh_gameplay(project=False)
+            self.assertEqual(self.application_handler.await_count, 1)
+
+            now = 100.12
+            await worker.refresh_gameplay(project=False)
+            self.assertEqual(self.application_handler.await_count, 2)
+            self.assertFalse(self.client.gameplay_changed(visit))
+            now = 100.2
+            await worker.refresh_gameplay(project=False)
+            self.assertEqual(self.application_handler.await_count, 2)
+
+            notice.clear()
+            self.host.send_gameplay_change(visit)
+            await asyncio.wait_for(notice.wait(), 1)
+            await worker.refresh_gameplay(project=False)
+            self.assertEqual(self.application_handler.await_count, 3)
+            self.assertEqual(worker.gameplay["switch"], "on")
+            self.assertFalse(self.client.gameplay_changed(visit))
+
     async def test_gameplay_change_notice_can_target_one_of_three_guests(self):
         requests = (self.request, self.guest_request("second"), self.guest_request("third"))
         await self.host_for_guests(*requests, max_game_guests=3)
