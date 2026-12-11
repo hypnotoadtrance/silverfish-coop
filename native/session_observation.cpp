@@ -713,7 +713,7 @@ session::HostRosterResult session::observe_host_roster(U::UWorld* world, std::st
     return {std::move(observed), {}};
 }
 
-std::optional<session::Snapshot> session::read_host_snapshot(const HostRoster& roster)
+std::optional<session::Snapshot> session::read_host_snapshot(HostRoster& roster)
 {
     if (!available() || !live(roster.world) || !live(roster.driver) ||
         roster.guests.size() >= max_players) return {};
@@ -725,10 +725,13 @@ std::optional<session::Snapshot> session::read_host_snapshot(const HostRoster& r
     if (!append_pawn(snapshot, roster.pawn, roster.controller, true)) return {};
     const auto host_save = snapshot.pawns.front().save;
     const auto host_health = snapshot.pawns.front().health;
-    for (const auto& guest : roster.guests)
+    for (auto& guest : roster.guests)
     {
-        if (guest.state == RosterMemberState::ready && !append_pawn(snapshot, guest.pawn, guest.controller, true))
-            return {};
+        if (guest.state != RosterMemberState::ready || append_pawn(snapshot, guest.pawn, guest.controller, true))
+            continue;
+        guest.state = RosterMemberState::joining;
+        guest.pawn = nullptr;
+        guest.pawn_name.clear();
     }
     finish_roster(snapshot.pawns);
     // Stock gives a newly joined pawn the host save. Its personal state stays

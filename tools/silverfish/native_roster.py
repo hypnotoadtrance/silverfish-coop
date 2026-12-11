@@ -195,6 +195,9 @@ class RosterEnrollment:
         connection = census.connections.get(binding.connection_id)
         if connection is None:
             return "known_connection_missing"
+        if (connection.state == "joining" and connection.name == binding.connection
+                and connection.controller in (None, binding.controller)):
+            return "known_pawn_pending"
         if (connection.state != "ready" or connection.name != binding.connection
                 or connection.controller != binding.controller or connection.pawn != binding.pawn):
             return "known_connection_changed"
@@ -202,11 +205,15 @@ class RosterEnrollment:
 
     def _baseline(self, census: _Census) -> tuple[set[str], str | None]:
         known = set()
+        pending = False
         for binding in self._assignments.values():
-            if problem := self._binding_problem(census, binding):
+            problem = self._binding_problem(census, binding)
+            if problem == "known_pawn_pending":
+                pending = True
+            elif problem is not None:
                 return known, problem
             known.add(binding.connection_id)
-        return known, None
+        return known, "known_pawn_pending" if pending else None
 
     def reserve(self, guest_id: str, character_id: str, game: dict | None) -> EnrollmentResult:
         """Reserve the sole new game route, or validate a reconnect to the same native pawn."""
@@ -252,12 +259,14 @@ class RosterEnrollment:
         pending = self._pending
         departed = self._retire_during_join(current, pending)
         known, problem = self._baseline(current)
-        if problem:
+        if problem and problem != "known_pawn_pending":
             return self._abort(problem)
         newcomers = current.connections.keys() - known
         if pending is None:
             if newcomers:
                 return EnrollmentResult("blocked", "unassigned_connections")
+            if problem:
+                return EnrollmentResult("blocked", problem)
             return EnrollmentResult("idle", "known_connections_verified")
         reservation = pending.reservation
         if len(newcomers) > 1:
@@ -274,6 +283,10 @@ class RosterEnrollment:
             if (key != prior_key or connection.name != prior.name
                     or (prior.controller is not None and connection.controller != prior.controller)):
                 return self._abort("new_connection_changed")
+        if problem:
+            # The original connection is still present. Wait for its pawn before
+            # assigning a new one, and preserve a candidate already witnessed.
+            return EnrollmentResult("pending", problem, reservation, departed=departed)
         if connection.controller is None or connection.pawn is None:
             pending.candidate = key, connection
             joining = (connection.name, connection.controller) if connection.controller else None

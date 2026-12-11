@@ -108,6 +108,35 @@ class RosterEnrollmentTests(unittest.TestCase):
                 self.assertEqual(aborted.reservation, pending.reservation)
                 self.assertEqual(self.roster.assignments, {"first": original})
 
+    def test_unreadable_bound_pawn_keeps_the_pending_join_and_other_assignments(self):
+        first = self.enroll_first()
+        self.roster.reserve("second", "char-2", snapshot(2, self.first))
+        second = self.roster.observe(snapshot(3, self.first, self.second)).assignment
+        reservation = self.roster.reserve("third", "char-3", snapshot(3, self.first, self.second)).reservation
+        self.assertEqual(self.roster.observe(snapshot(4, self.first, self.second, connection(3, ready=False))).state, "pending")
+
+        incomplete = snapshot(5, connection(1, ready=False), self.second, connection(3))
+        result = self.roster.observe(incomplete)
+        self.assertEqual((result.state, result.reason, result.reservation), ("pending", "known_pawn_pending", reservation))
+        self.assertEqual(self.roster.reserve("first", "char-1", incomplete).reason, "known_pawn_pending")
+        self.assertEqual(self.roster.reserve("second", "char-2", incomplete).assignment, second)
+        self.assertEqual(self.roster.assignments, {"first": first, "second": second})
+
+        recovered = self.roster.observe(snapshot(6, self.first, self.second, connection(3)))
+        self.assertEqual(recovered.state, "bound")
+        self.assertEqual(recovered.assignment.connection_id, "c3")
+        self.assertEqual(recovered.reservation, reservation)
+        self.assertEqual(self.roster.assignments, {"first": first, "second": second, "third": recovered.assignment})
+
+    def test_incomplete_peer_does_not_hide_a_replaced_joining_connection(self):
+        self.enroll_first()
+        reservation = self.roster.reserve("second", "char-2", snapshot(2, self.first)).reservation
+        self.roster.observe(snapshot(3, self.first, connection(2, ready=False)))
+
+        changed = self.roster.observe(snapshot(4, connection(1, ready=False), connection(3)))
+        self.assertEqual((changed.state, changed.reason, changed.reservation),
+                         ("aborted", "new_connection_changed", reservation))
+
     def test_joining_candidate_cannot_be_replaced(self):
         for changed, reason in (
             ((), "new_connection_missing"),

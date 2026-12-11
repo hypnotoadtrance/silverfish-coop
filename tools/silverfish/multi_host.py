@@ -78,7 +78,7 @@ class MultiHost(Host):
             admitted = self.members.admit(request["guest_id"], request["credential"], request["character_id"], self.last_game)
         except PartyMemberError as error:
             reason = error.reason
-            if reason in ("enrollment_in_progress", "slot_cleanup_pending"):
+            if reason in ("enrollment_in_progress", "known_pawn_pending", "slot_cleanup_pending"):
                 reason = ENROLLMENT_PENDING
             elif reason not in ("party_full", "guest_or_character_unavailable"):
                 reason = "native_roster_unavailable"
