@@ -21,7 +21,7 @@ import time
 import uuid
 
 from .content_paths import asset_name, item_class_name, named_actor
-from .guest_request_scope import mark_effect
+from .guest_request_scope import mark_effect, unstarted_refusal
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
 from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rest, native_rewards, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
@@ -92,7 +92,7 @@ from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
 from . import udp_ownership
 from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, INPUT_CAPACITY, SPATIAL_CUE_RECEIPT_BYTES
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandReplyUnavailable
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 
 REPO = Path(__file__).resolve().parents[2]
 MOD_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -5328,6 +5328,8 @@ class Bridge:
                           native_resident_sewer.AUTHORITY, native_resident_sewer.VIEW, native_resident_sewer.SETTLE):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
+                if refusal := unstarted_refusal():
+                    raise LocalCommandNotSubmitted(refusal)
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
                 status = await self.wait_for(lambda state: state.get("ack", {}).get("id") == fields[0], timeout,
                                              interval=.025, file_reply=True)

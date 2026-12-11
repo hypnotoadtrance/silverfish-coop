@@ -18,6 +18,7 @@ from tools.silverfish import (
 )
 from tools.silverfish.authored_loot import full_name
 from tools.silverfish.join_admission import JoinRefused
+from tools.silverfish.local_bridge import LocalBridge
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY, PLAYTEST_MAPS
 
@@ -4271,6 +4272,59 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 claim.assert_awaited_once_with(host, bridge, "character-guest", "item", "new")
                 self.assertTrue(host.native_requests.empty())
                 self.assertFalse(host.native_request_ready.is_set() or host.native_checkpoint_unsafe)
+
+    async def test_native_lane_refuses_a_replaced_guest_before_submission_and_finishes_an_issued_action(self):
+        host = self.host_native_queue()
+        bridge = LocalBridge(Mock())
+        bridge._submit.return_value = 23
+        bridge._wait.return_value = 1
+        bridge._copy.return_value = 1
+        first_current, second_current = Mock(return_value=True), Mock(return_value=True)
+        entered = asyncio.Event()
+        request = {"action": service.native_loose_pickup.CLAIM, "target": "item"}
+
+        async def queue(operation, current):
+            token = service.link.host_action_current.set(current)
+            try:
+                task = asyncio.create_task(host.enqueue_native_request("guest", {**request, "operation_id": operation}))
+                self.addAsyncCleanup(self.cancel_wait, task)
+                await host.native_request_ready.wait()
+                return task
+            finally:
+                service.link.host_action_current.reset(token)
+
+        async def claim(_host, local, _character, _target, operation):
+            if operation == "retired":
+                entered.set()
+                await local.command(b"retired apply", 1)
+            else:
+                # A stock quest can fence travel before it sends the game command.
+                host.transitioning = True
+                try:
+                    await local.command(b"current apply", 1)
+                    second_current.return_value = False
+                    await local.command(b"current receipt", 1)
+                finally:
+                    host.transitioning = False
+            return {"result": operation}
+
+        with patch.object(service.native_loose_pickup, "claim", side_effect=claim):
+            async with bridge._lock:
+                retired = await queue("retired", first_current)
+                dispatch = asyncio.create_task(host.service_guest_native_requests(bridge))
+                self.addAsyncCleanup(self.cancel_wait, dispatch)
+                await asyncio.wait_for(entered.wait(), .5)
+                first_current.return_value = False
+            await dispatch
+            self.assertEqual(await retired, {"ok": False, "error": "guest_not_active"})
+            bridge._submit.assert_not_called()
+
+            following = await queue("current", second_current)
+            await host.service_guest_native_requests(bridge)
+            self.assertEqual(await following, {"ok": True, "result": "current"})
+            self.assertEqual([entry.args[0] for entry in bridge._submit.call_args_list],
+                             [b"current apply", b"current receipt"])
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
 
     async def test_report_separates_guest_pickup_reply_host_queue_and_settlement(self):
         loose = service.native_loose_pickup

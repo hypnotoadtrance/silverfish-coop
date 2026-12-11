@@ -310,6 +310,19 @@ class BridgeWalkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_file_bridge_leaves_a_retired_unstarted_request_unpublished(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        bridge = runtime.Bridge(folder, Mock())
+        scope = guest_request_scope.GuestRequestScope(refusal=lambda: "guest_not_active")
+        token = guest_request_scope.active.set(scope)
+        try:
+            with self.assertRaisesRegex(LocalCommandNotSubmitted, "guest_not_active"):
+                await bridge.command("stock-claim-test")
+        finally:
+            guest_request_scope.active.reset(token)
+        self.assertIsNone(scope.first_effect)
+        self.assertFalse((folder / "command.tsv").exists())
+
     async def test_inventory_bootstrap_keeps_the_typed_body_and_exact_visit(self):
         bridge = runtime.Bridge(Path("unused"), None)
         session, epoch, scope = "1" * 32, "2" * 32, "3" * 32

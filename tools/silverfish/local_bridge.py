@@ -11,7 +11,7 @@ import time
 import uuid
 
 from . import interaction_timing
-from .guest_request_scope import mark_effect
+from .guest_request_scope import mark_effect, unstarted_refusal
 
 
 class ResidentRole(IntEnum):
@@ -563,6 +563,8 @@ class LocalBridge(LocalStatus):
                 acquired = True
                 if timing is not None:
                     timing["lane_acquired_us"] = time.monotonic_ns() // 1000
+                if refusal := unstarted_refusal():
+                    raise LocalCommandNotSubmitted(refusal)
                 ticket = self._submit(payload, len(payload))
                 if timing is not None:
                     timing["native_submit_return_us"] = time.monotonic_ns() // 1000

@@ -3561,6 +3561,16 @@ class Host:
                 break
             await self.service_guest_native_requests(bridge)
 
+    def native_request_refusal(self, entry: NativeGuestRequest) -> str | None:
+        if (self.authenticated_guest(entry.guest_id) != entry.identity
+                or self.guest_lease_ids().get(entry.identity[1]) != entry.lease
+                or entry.transport_current is not None and not entry.transport_current()):
+            return "guest_not_active"
+        if (entry.visit != self.native_request_visit()
+                or self.stopping or self.native_checkpoint_unsafe or self.last_game.get("state") != "hosting"):
+            return "game_snapshot_unavailable"
+        return None
+
     def next_guest_native_request(self) -> NativeGuestRequest | None:
         while not self.native_requests.empty():
             try:
@@ -3569,14 +3579,10 @@ class Host:
                 break
             if entry.response.done():
                 continue
-            identity = self.authenticated_guest(entry.guest_id)
-            if (identity != entry.identity or self.guest_lease_ids().get(entry.identity[1]) != entry.lease
-                    or entry.transport_current is not None and not entry.transport_current()):
-                error = "guest_not_active"
-            elif (entry.visit != self.native_request_visit() or self.transitioning
-                    or self.last_game.get("state") != "hosting"):
+            error = self.native_request_refusal(entry)
+            if error is None and self.transitioning:
                 error = "game_snapshot_unavailable"
-            else:
+            if error is None:
                 if self.native_requests.empty():
                     self.native_request_ready.clear()
                 return entry
@@ -3600,7 +3606,7 @@ class Host:
         if timed:
             with contextlib.suppress(OSError):
                 self.control.event("host_interaction_started", action=action, operation_id=request["operation_id"])
-        scope = guest_request_scope.GuestRequestScope()
+        scope = guest_request_scope.GuestRequestScope(refusal=lambda: self.native_request_refusal(entry))
         initial_party = self.party
         token = guest_request_scope.active.set(scope)
         try:
