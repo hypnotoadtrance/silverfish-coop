@@ -722,6 +722,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project_resident_stock_doors=AsyncMock(),
             crate_unlock_view=service.native_loot.CrateUnlockView(),
             gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
+            authored_quest_frame=lambda: service.Client.authored_quest_frame(client),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
             stock_explosion_playback=service.native_anomaly_effects.ResidentStockExplosionPlayback(),
             bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),

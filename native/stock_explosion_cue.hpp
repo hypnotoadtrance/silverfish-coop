@@ -155,7 +155,7 @@ namespace silverfish::stock_explosion_cue
 
     // Plays stock presentation assets. The gameplay graph runs on the authority.
     unsigned play(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location,
-        double scale, double volume, bool verify_cooked_class = false);
+        double scale, double volume, bool verify_cooked_class = false, unsigned completed_effects = 0);
     unsigned play_glass(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location,
         const GlassShape& shape);
     unsigned play_grenade(RC::Unreal::AActor* pawn, const GrenadeMedia& media, const std::array<double, 3>& location,

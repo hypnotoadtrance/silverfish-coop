@@ -3,6 +3,7 @@
 #include "content_paths.hpp"
 #include "guest_drop_projection.hpp"
 #include "guest_join.hpp"
+#include "guest_lightning.hpp"
 #include "guest_primary_input.hpp"
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
@@ -99,7 +100,6 @@ namespace
     constexpr auto artifact_spawner_class = STR("/Game/Classes/Actors/Artifact_Spawner_BP.Artifact_Spawner_BP_C");
     constexpr auto lingering_overlap = STR("BndEvt__Lingering_Teleport_BP1_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature");
     constexpr auto physics_prop = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
-    constexpr std::wstring_view stock_prop_package = STR("/Game/Assets/StaticMeshes/Mesh_Props/");
     constexpr auto acid_bottle = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_AcidBottle.Prop_AcidBottle_C");
     constexpr auto scrap_wood_post = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_ScrapWood_Post.Prop_ScrapWood_Post_C");
     constexpr auto fixed_prop = STR("/Game/Assets/StaticMeshes/Destructable/Explosive_Prop_Master_BP.Explosive_Prop_Master_BP_C");
@@ -1931,22 +1931,29 @@ namespace
     thread_local std::array<PropBreak, 4> prop_breaks;
     thread_local std::array<SpatialCue, 12> spatial_cues;
 
+    enum class PropBreakGraph { unqualified, stock, acid };
+
+    PropBreakGraph prop_break_graph(U::UClass* type, U::UFunction* function)
+    {
+        auto* binding = U::Cast<U::UClass>(function->GetOuterPrivate());
+        if (!type || !binding || !type->IsChildOf(binding) ||
+            type->GetFunctionByNameInChain(prop_broken) != function) return PropBreakGraph::unqualified;
+        if (binding->GetPathName() == physics_prop) return PropBreakGraph::stock;
+        const auto* parent = binding->GetSuperClass();
+        if (binding->GetPathName() == acid_bottle && parent && parent->GetPathName() == physics_prop)
+            return PropBreakGraph::acid;
+        return PropBreakGraph::unqualified;
+    }
+
     void begin_prop_break(Iteration& call, U::UObject* actor, U::UFunction* function, const void* locals)
     {
         if (!function || function->GetFName() != prop_broken || !actor || !locals ||
             !U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented()) return;
-        auto* type = actor->GetClassPrivate();
-        auto* binding = function->GetOuterPrivate();
-        if (!type || !binding || actor->IsUnreachable() ||
-            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || function->GetNumParms() != 2 ||
-            function->GetParmsSize() != 32 || function->GetReturnProperty()) return;
-        const auto type_path = type->GetPathName();
-        if (!type_path.starts_with(stock_prop_package) || actor->GetFunctionByNameInChain(prop_broken) != function)
-            return;
-        const auto* parent = binding == type && type_path == acid_bottle ? type->GetSuperClass() : nullptr;
-        const bool acid_override = parent && parent->GetPathName() == physics_prop;
-        if (!acid_override &&
-            (binding->GetPathName() != physics_prop || !type->IsChildOf(static_cast<U::UClass*>(binding)))) return;
+        if (actor->IsUnreachable() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            function->GetNumParms() != 2 || function->GetParmsSize() != 32 || function->GetReturnProperty()) return;
+        const auto graph = prop_break_graph(actor->GetClassPrivate(), function);
+        if (graph == PropBreakGraph::unqualified) return;
+        const bool acid_override = graph == PropBreakGraph::acid;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
         auto* driver = object(world, STR("NetDriver"));
         if (!world || !driver || object(driver, STR("World")) != world || !property<U::FObjectProperty>(driver, STR("ServerConnection")))
@@ -2934,18 +2941,31 @@ namespace silverfish::native_anomaly_fields
         auto& state = guest_stock_explosion;
         if (state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
             state = {world, pawn, std::string{visit}};
-        if (std::ranges::find(state.played, serial) != state.played.end()) return true;
+        auto receipt = std::ranges::find(state.played, serial, &StockExplosionReceipt::serial);
+        if (receipt != state.played.end() && receipt->complete) return true;
+        unsigned effects = receipt != state.played.end() ? receipt->effects : 0;
+        bool complete = true;
         const auto origin = actor->K2_GetActorLocation();
         if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= cue.media->range)
         {
             const auto played = cue.grenade ? blast_media::play_grenade(actor, *cue.grenade, cue.point, cue.scale, cue.volume)
                 : cue.glass ? blast_media::play_glass(actor, *cue.media, cue.point, *cue.glass)
-                : blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume);
-            if (!played) return false;
+                : blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume, false, effects);
+            effects |= played;
+            if (!effects || state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
+                return false;
+            if (cue.media->prop_break)
+            {
+                using silverfish::native_weapon_cues::Effect;
+                const unsigned expected = (cue.media->particle ? Effect::particles : 0u) |
+                    (cue.media->sound && cue.volume > 0 ? Effect::audio : 0u);
+                complete = (effects & expected) == expected;
+            }
             if (cue.media->kind == "vortex") animate_resident_vortex(world, cue.point);
         }
-        state.played[state.next++ % state.played.size()] = serial;
-        return true;
+        if (receipt == state.played.end()) receipt = state.played.begin() + state.next++ % state.played.size();
+        *receipt = {serial, effects, complete};
+        return complete;
     }
 
     bool apply_ordinary_drum_fire(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)

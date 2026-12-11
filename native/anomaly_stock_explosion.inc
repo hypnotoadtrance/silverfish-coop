@@ -26,11 +26,18 @@
         std::string row;
     };
 
+    struct StockExplosionReceipt
+    {
+        std::uint32_t serial{};
+        unsigned effects{};
+        bool complete{};
+    };
+
     struct StockExplosionPlayback
     {
         U::FWeakObjectPtr world, pawn;
         std::string visit;
-        std::array<std::uint32_t, stock_explosion_limit * 4> played{};
+        std::array<StockExplosionReceipt, stock_explosion_limit * 4> played{};
         std::size_t next{};
     };
 
