@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.join_admission import ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.runtime import MAP
 from tools.silverfish.service import NATIVE_RUNTIME_RETIRING, PROTOCOL, Client, Host, open_admission
@@ -85,41 +86,69 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.native_checkpoint_unsafe)
 
     async def test_disconnected_guest_retention_retries_only_on_a_new_exact_stock_frame(self):
+        for interrupted in (TimeoutError("lost retain reply"),
+                            LocalCommandReplyUnavailable("unreadable retain reply"),
+                            LocalCommandNotSubmitted("retention was not claimed")):
+            with self.subTest(failure=type(interrupted).__name__):
+                control = Mock()
+                store = Mock(status=Mock(return_value={"world": {}}))
+                host = Host(store, control, "build", None, "127.0.0.1", 0, False, None,
+                            native_backend=None, native_events=False, native_guest=True)
+                old = connection(1)
+                assert old is not None
+                pawn = old["pawn"]
+
+                def frame(sequence, *, bound=True):
+                    observed = snapshot(sequence, old, map_name=MAP)
+                    observed["native_guest_save_retention"] = True
+                    if bound:
+                        observed["native_guest_save_members"] = {pawn: {"state": "bound", "pawn": pawn}}
+                    return observed
+
+                host.last_game = frame(10)
+                bridge = Mock(command=AsyncMock(side_effect=[interrupted, frame(13)]))
+
+                await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
+                await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
+                host.last_game = frame(11, bound=False)
+                await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
+                bridge.command.assert_awaited_once()
+
+                host.last_game = frame(12)
+                await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
+                await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
+                self.assertEqual(bridge.command.await_count, 2)
+                self.assertTrue(all(call.args == ("native-guest-save-retain", pawn, "scout")
+                                    for call in bridge.command.await_args_list))
+                self.assertEqual(host.pending_guest_saves["scout"][0], pawn)
+                self.assertEqual(host.last_game["sequence"], 13)
+                control.event.assert_any_call("guest_disconnect_save_retained", character_id="scout", pawn=pawn)
+                store.checkpoint.assert_not_called()
+                self.assertFalse(host.stopping)
+
+    async def test_departure_retention_ignores_a_late_reply_from_a_replaced_save(self):
         control = Mock()
         store = Mock(status=Mock(return_value={"world": {}}))
         host = Host(store, control, "build", None, "127.0.0.1", 0, False, None,
                     native_backend=None, native_events=False, native_guest=True)
         old = connection(1)
-        assert old is not None
         pawn = old["pawn"]
+        before = snapshot(10, old, map_name=MAP)
+        before.update(native_guest_save_retention=True, save_scope="a" * 32,
+                      native_guest_save_members={pawn: {"state": "bound", "pawn": pawn}})
+        host.last_game = before
+        replaced = dict(before, sequence=11, save_scope="b" * 32)
 
-        def frame(sequence, *, bound=True):
-            observed = snapshot(sequence, old, map_name=MAP)
-            observed["native_guest_save_retention"] = True
-            if bound:
-                observed["native_guest_save_members"] = {pawn: {"state": "bound", "pawn": pawn}}
-            return observed
+        async def delayed_reply(*args, **kwargs):
+            host.last_game = replaced
+            return {"state": "hosting", "map": MAP, "native_guest_save_retained": "scout"}
 
-        host.last_game = frame(10)
-        bridge = Mock(command=AsyncMock(side_effect=[TimeoutError("lost retain reply"), frame(13)]))
-
+        bridge = Mock(command=AsyncMock(side_effect=delayed_reply))
         await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
-        await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
-        host.last_game = frame(11, bound=False)
-        await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
-        bridge.command.assert_awaited_once()
-
-        host.last_game = frame(12)
-        await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
-        await host.retain_disconnected_guest(bridge, "guest", "scout", pawn)
-        self.assertEqual(bridge.command.await_count, 2)
-        self.assertTrue(all(call.args == ("native-guest-save-retain", pawn, "scout")
-                            for call in bridge.command.await_args_list))
-        self.assertEqual(host.pending_guest_saves["scout"][0], pawn)
-        self.assertEqual(host.last_game["sequence"], 13)
-        control.event.assert_any_call("guest_disconnect_save_retained", character_id="scout", pawn=pawn)
-        store.checkpoint.assert_not_called()
+        self.assertIs(host.last_game, replaced)
+        self.assertFalse(host.pending_guest_saves)
         self.assertFalse(host.stopping)
+        store.checkpoint.assert_not_called()
 
     async def test_disconnected_guest_retention_keeps_an_accepted_save_when_the_pawn_has_departed(self):
         for accepted in (True, False):

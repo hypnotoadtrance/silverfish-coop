@@ -255,7 +255,7 @@ class GuestLeave:
 
 @dataclass(frozen=True)
 class _GuestRetentionFailure:
-    visit: tuple[str, str, str]
+    visit: tuple[str, str, str | None, str]
     retry_after_sequence: int | None
 
 
@@ -643,7 +643,7 @@ class Host:
         if retained and retained[0] == pawn:
             return
         game = self.last_game
-        visit = self.zone_epoch, game["map"], pawn
+        visit = self.zone_epoch, game["map"], game.get("save_scope"), pawn
         sequence = game.get("sequence")
         previous = self.guest_disconnect_retention_failures.get(guest_id)
         retrying = previous is not None and previous.visit == visit
@@ -654,19 +654,22 @@ class Host:
                     or game.get("state") != "hosting" or (scope.get("state"), scope.get("pawn")) != ("bound", pawn)
                     or not any(row.get("name") == pawn for row in game.get("pawns", {}).values())):
                 return
-        # A timed-out reply may already have pinned this detached save. The
+        # A lost reply may already have pinned this detached save. The
         # stock command can safely confirm the same binding once on a newer frame.
         try:
             saved = await native_inventory.retain_guest_save(self, bridge, character, pawn, timeout=1,
                                                              allow_pawn_departure=True)
         except (OSError, RuntimeError, ValueError) as error:
-            retry_after = sequence if not retrying and isinstance(error, TimeoutError) and type(sequence) is int else None
+            retryable = isinstance(error, (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable))
+            retry_after = sequence if not retrying and retryable and type(sequence) is int else None
             self.guest_disconnect_retention_failures[guest_id] = _GuestRetentionFailure(visit, retry_after)
-            self.control.event("guest_disconnect_retention_unavailable", character_id=character, reason=str(error)[:256])
+            with contextlib.suppress(OSError):
+                self.control.event("guest_disconnect_retention_unavailable", character_id=character, reason=str(error)[:256])
         else:
             if saved:
                 self.guest_disconnect_retention_failures.pop(guest_id, None)
-                self.control.event("guest_disconnect_save_retained", character_id=character, pawn=pawn)
+                with contextlib.suppress(OSError):
+                    self.control.event("guest_disconnect_save_retained", character_id=character, pawn=pawn)
 
     def admit(self, request: dict) -> dict:
         if self.stopping:

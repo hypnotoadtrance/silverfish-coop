@@ -5090,12 +5090,13 @@ class Bridge:
         row = line.split("\t")
         receipt_error = (LocalCommandReplyUnavailable
                          if action in ("native-resident-guest-join", "native-resident-guest-return",
-                                       "native-guest-bind-exact") else RuntimeError)
+                                       "native-guest-bind-exact", "native-guest-save-retain") else RuntimeError)
         if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
             raise receipt_error(f"The resident {owner} receipt did not match the request")
         if row[5] == "error":
-            if action == "native-guest-bind-exact" and row[7] == "The native host save receipt was unavailable":
+            if (action in {"native-guest-bind-exact", "native-guest-save-retain"}
+                    and row[7] == "The native host save receipt was unavailable"):
                 raise receipt_error(row[7])
             raise RuntimeError(row[7] or f"The game declined the resident {owner} command")
         scope = None if row[6] == "-" else row[6]
@@ -5422,9 +5423,11 @@ class Bridge:
                 row = raw[:-1].split("\t") if raw.endswith("\n") and "\n" not in raw[:-1] else []
                 if (len(row) != 8 or row[:3] != ["native-guest-save-retention-reply", "1", fields[0]]
                         or row[4:6] != list(fields[2:]) or not valid_campaign_package(row[3])):
-                    raise RuntimeError("The retention receipt did not match the requested guest")
-                if row[6] != "accepted" or row[7] != "retained exact co-op guest inventory":
+                    raise LocalCommandReplyUnavailable("The retention receipt did not match the requested guest")
+                if row[6] == "error":
                     raise RuntimeError(row[7] or "The game did not retain the guest inventory")
+                if row[6] != "accepted" or row[7] != "retained exact co-op guest inventory":
+                    raise LocalCommandReplyUnavailable("The local game did not return a verified guest retention receipt")
                 return {"state": "hosting", "map": row[3], "native_guest_save_retained": fields[3]}
             if action == "native-loot-inspect" and raw.startswith("native-loot-inspection-reply\t"):
                 return _parse_local_stock_loot(raw, fields, opening=False)
@@ -5583,7 +5586,7 @@ class Bridge:
             status = self._parse_status(raw)
             if not status or status.get("ack", {}).get("id") != fields[0]:
                 if action not in {"leave", "native-save-scope-release"}:
-                    if command_id is not None:
+                    if command_id is not None or action == "native-guest-save-retain":
                         raise LocalCommandReplyUnavailable("The local co-op command receipt did not match the request")
                     raise RuntimeError("The local co-op command receipt did not match the request")
                 # A later title frame can confirm the same acknowledgement after an unusable reply.

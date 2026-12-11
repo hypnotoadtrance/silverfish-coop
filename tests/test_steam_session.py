@@ -1651,7 +1651,32 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(join.done())
                     await authority._release_replaced_game_route(server, member)
                     self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
-                    authority.pending_guest_saves[character] = (original.pawn, {})
+                    exact_save = "c" * 32
+                    retained_frame = dict(authority.last_game, save_scope=exact_save,
+                                          native_guest_save_retention=True,
+                                          native_guest_save_members={original.pawn: {"state": "bound", "pawn": original.pawn}})
+                    authority.last_game = retained_frame
+
+                    async def retain(action, pawn, owner, *, timeout):
+                        self.assertEqual((action, pawn, owner, timeout),
+                                         ("native-guest-save-retain", original.pawn, character, 1))
+                        if bridge.command.await_count == 1:
+                            nonce = "d" * 32
+                            raw = (f"native-resident-host-reply\t1\t{nonce}\t{action}\t2\terror\t{exact_save}\t"
+                                   "The native host save receipt was unavailable\n")
+                            return runtime.Bridge._local_resident_lifecycle_reply(raw, (nonce, action, pawn, owner))
+                        return dict(retained_frame, sequence=3)
+
+                    bridge = Mock(command=AsyncMock(side_effect=retain))
+                    await authority.retain_disconnected_guest(bridge, guest_id, character, original.pawn)
+                    await authority.retain_disconnected_guest(bridge, guest_id, character, original.pawn)
+                    bridge.command.assert_awaited_once()
+                    await authority._release_replaced_game_route(server, member)
+                    self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
+                    authority.last_game = dict(retained_frame, sequence=3)
+                    await authority.retain_disconnected_guest(bridge, guest_id, character, original.pawn)
+                    self.assertEqual(bridge.command.await_count, 2)
+                    self.assertEqual(authority.pending_guest_saves[character][0], original.pawn)
                     await authority._release_replaced_game_route(server, member)
                     self.assertIsNone(server.guest_endpoint(guest_id))
                     self.assertFalse(join.done())
@@ -1660,7 +1685,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         "accepted": False, "reason": service.NATIVE_RUNTIME_RETIRING,
                     })
 
-                    authority.observe_host_frame(native_census(3, map_name=OBSERVATORY))
+                    authority.observe_host_frame(native_census(4, map_name=OBSERVATORY))
                     self.assertEqual(authority.members.observe(authority.last_game).state, "idle")
                     result = await asyncio.wait_for(join, 6)
                 finally:
@@ -1672,7 +1697,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(authority.members.get(guest_id).lease_id, lease_id)
                 self.assertNotEqual(server.guest_endpoint(guest_id), previous_endpoint)
                 self.assertTrue(server.connected(guest_id))
-                authority.observe_host_frame(native_census(4, native_connection(2), map_name=OBSERVATORY))
+                authority.observe_host_frame(native_census(5, native_connection(2), map_name=OBSERVATORY))
                 rebound = authority.members.observe(authority.last_game).assignment
                 self.assertEqual((rebound.character_id, rebound.connection_id), (character, "c2"))
                 self.assertNotEqual(rebound.pawn, original.pawn)

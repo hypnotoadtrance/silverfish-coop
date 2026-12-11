@@ -134,11 +134,16 @@ async def retain_guest_save(host, bridge, character: str, pawn: str, *, timeout=
         return True
     before = host.last_game
     area = before["map"]
-    epoch = host.zone_epoch if allow_pawn_departure else None
+    visit = (host.zone_epoch, area, before.get("save_scope")) if allow_pawn_departure else None
     snapshot = await bridge.command("native-guest-save-retain", pawn, character, timeout=timeout)
-    if ((snapshot.get("state"), snapshot.get("map")) != ("hosting", area)
-            or allow_pawn_departure and host.zone_epoch != epoch):
+    if (snapshot.get("state"), snapshot.get("map")) != ("hosting", area):
         raise party.RuleError("native_guest_save_scope_changed")
+    if visit is not None:
+        current = host.last_game
+        if (current.get("state") != "hosting"
+                or (host.zone_epoch, current.get("map"), current.get("save_scope")) != visit
+                or snapshot.get("save_scope", visit[2]) != visit[2]):
+            raise party.RuleError("native_guest_save_scope_changed")
     if "native_guest_save_retained" in snapshot:
         if snapshot["native_guest_save_retained"] != character:
             raise RuntimeError("The guest retention reply belonged to another character")
