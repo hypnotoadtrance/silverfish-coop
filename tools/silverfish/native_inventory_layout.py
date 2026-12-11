@@ -282,22 +282,23 @@ class HostLayouts:
         if not isinstance(operation, str) or not _token(operation):
             raise party.RuleError("invalid_operation_id")
         session, epoch, sequence, delta = parse_target(target)
-        view = native_guest_inventory.HostSnapshots.visit
-        visit = view(host, guest_id, character, session, epoch)
-        if (not host.resident_native_host or bridge.local_bridge is None or visit is None
+        lookup = native_guest_inventory.HostSnapshots.action_owner
+        owner = lookup(host, guest_id, character, session, epoch)
+        if (not host.resident_native_host or bridge.local_bridge is None or owner is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_inventory_layout_host_unavailable")
+        visit = owner[0]
         if delta.startswith("bench|") and visit.area != OBSERVATORY:
             raise party.RuleError("native_inventory_layout_host_unavailable")
         if prior := self.completed.get(character):
-            prior_visit, prior_sequence, prior_operation, prior_delta, result = prior
-            if prior_visit == visit and sequence <= prior_sequence:
+            prior_owner, prior_sequence, prior_operation, prior_delta, result = prior
+            if prior_owner == owner and sequence <= prior_sequence:
                 if (sequence, operation, delta) == (prior_sequence, prior_operation, prior_delta):
                     return result
                 raise party.RuleError("native_inventory_layout_sequence_conflict")
 
         retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
-        if not retained or view(host, guest_id, character, session, epoch) != visit:
+        if not retained or lookup(host, guest_id, character, session, epoch) != owner:
             raise party.RuleError("native_inventory_layout_host_unavailable")
 
         arguments = (visit.pawn, character, delta, f"op:{operation}")
@@ -325,13 +326,15 @@ class HostLayouts:
                     host.native_checkpoint_unsafe = False
                 raise party.RuleError(status or "native_inventory_layout_reply_unavailable")
             host.native_checkpoint_unsafe = False
+            if lookup(host, guest_id, character, session, epoch) != owner:
+                raise party.RuleError("native_inventory_layout_host_unavailable")
             result = {RESULT: {
                 "session": session, "visit": epoch, "map": visit.area, "character": character,
                 "sequence": sequence, "operation_id": operation, "delta": delta, "status": status,
             }}
             for departed in self.completed.keys() - host.guest_lease_ids().keys():
                 self.completed.pop(departed)
-            self.completed[character] = visit, sequence, operation, delta, result
+            self.completed[character] = owner, sequence, operation, delta, result
             return result
         finally:
             if host.native_checkpoint_unsafe:

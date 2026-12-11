@@ -418,11 +418,12 @@ class HostCombat:
             parse_body(action, body, sequence)
         except ValueError as error:
             raise party.RuleError("native_weapon_shot_invalid_report") from error
-        lookup = native_guest_inventory.HostSnapshots.visit
-        visit = lookup(host, guest_id, character, session, epoch)
-        if (not host.resident_native_host or not bridge.local_bridge or visit is None
+        lookup = native_guest_inventory.HostSnapshots.action_owner
+        owner = lookup(host, guest_id, character, session, epoch)
+        if (not host.resident_native_host or not bridge.local_bridge or owner is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
+        visit, lease, runtime = owner
         # Authored targets can belong to a streamed sublevel. Native settlement
         # verifies the exact actor and its visible level against this visit's live world.
         player = host.party["players"].get(character)
@@ -434,10 +435,10 @@ class HostCombat:
         # Contacts are ordered with their shots and reloads on the guest.
         lane = action if action in (MELEE, DIG) else SHOT
         history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(lane, self.completed)
-        recorded_visit, receipts = history.get(character, (None, None))
-        if recorded_visit != visit:
+        recorded_owner, receipts = history.get(character, (None, None))
+        if recorded_owner != owner:
             receipts = OrderedDict()
-            history[character] = visit, receipts
+            history[character] = owner, receipts
         fingerprint = action, operation, body
         if sequence in receipts:
             recorded_fingerprint, result = receipts[sequence]
@@ -446,11 +447,10 @@ class HostCombat:
                     raise party.RuleError(error)
                 return result
             raise party.RuleError("native_weapon_shot_sequence_conflict")
-        if self.quarantined.get(character, {}).get(lane) == visit:
+        if self.quarantined.get(character, {}).get(lane) == owner:
             raise party.RuleError("native_weapon_shot_verification_required")
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_weapon_shot_sequence_expired")
-        owner = visit, host.guest_lease_ids().get(character)
         recoveries = self.recoveries.get(character, {})
         pending = recoveries.get(lane)
         if pending and (pending[0] != owner or pending[1] < sequence):
@@ -462,10 +462,13 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_sequence_conflict")
 
         if (not await native_inventory.try_retain_guest_save(host, bridge, character, visit.pawn)
-                or (lookup(host, guest_id, character, session, epoch), host.guest_lease_ids().get(character)) != owner):
+                or lookup(host, guest_id, character, session, epoch) != owner):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
-        arguments = (visit.pawn, character, epoch, str(sequence), body, f"op:{operation}")
+        # Native combat uses this field to group the shot and its contacts. A
+        # replacement game can restart the counter in the same campaign visit.
+        receipt_scope = uuid.uuid5(uuid.UUID(epoch), f"{lease}:{runtime}").hex if runtime else epoch
+        arguments = (visit.pawn, character, receipt_scope, str(sequence), body, f"op:{operation}")
         read = (action + RECOVER_SUFFIX, *arguments)
         nonce = pending[3] if pending else uuid.uuid4().hex
         try:
@@ -481,7 +484,7 @@ class HostCombat:
             # guests continue using the shared host command lane.
             self.recoveries.setdefault(character, {})[lane] = owner, sequence, fingerprint, nonce
             raise party.RuleError(_REPLY_UNAVAILABLE) from error
-        if ((lookup(host, guest_id, character, session, epoch), host.guest_lease_ids().get(character)) != owner
+        if (lookup(host, guest_id, character, session, epoch) != owner
                 or receipt.get("status") in native_inventory_layout.ACCEPTED
                 and (receipt["map"], receipt["pawn"], receipt["character"]) != (visit.area, visit.pawn, character)):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
@@ -501,7 +504,7 @@ class HostCombat:
                     # Later contacts can settle without repeating the same mutation.
                     self._remember(receipts, sequence, fingerprint, {"error": status})
                 else:
-                    self.quarantined.setdefault(character, {})[lane] = visit
+                    self.quarantined.setdefault(character, {})[lane] = owner
                 host.control.event("native_weapon_shot_unverified", character_id=character, action=action,
                                    operation_id=operation, reason=status[:160])
             raise party.RuleError(status or _REPLY_UNAVAILABLE)

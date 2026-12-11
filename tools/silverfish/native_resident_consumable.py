@@ -186,15 +186,16 @@ class HostConsumables:
         except ValueError as error:
             raise party.RuleError("native_personal_consumable_invalid_request") from error
 
-        lookup_visit = native_guest_inventory.HostSnapshots.visit
-        visit = lookup_visit(host, guest_id, character, session, epoch)
-        if (not host.resident_native_host or bridge.local_bridge is None or visit is None
+        lookup = native_guest_inventory.HostSnapshots.action_owner
+        owner = lookup(host, guest_id, character, session, epoch)
+        if (not host.resident_native_host or bridge.local_bridge is None or owner is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_personal_consumable_host_unavailable")
-        previous_visit, receipts = self.completed.get(character, (None, None))
-        if previous_visit != visit:
+        visit = owner[0]
+        previous_owner, receipts = self.completed.get(character, (None, None))
+        if previous_owner != owner:
             receipts = OrderedDict()
-            self.completed[character] = visit, receipts
+            self.completed[character] = owner, receipts
         if sequence in receipts:
             fingerprint, result = receipts[sequence]
             if fingerprint == (operation, body):
@@ -202,7 +203,7 @@ class HostConsumables:
             raise party.RuleError("native_personal_consumable_sequence_conflict")
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_personal_consumable_sequence_expired")
-        if self.quarantined.get(character) == visit:
+        if self.quarantined.get(character) == owner:
             raise party.RuleError("native_personal_consumable_verification_required")
 
         player = host.party["players"].get(character)
@@ -210,7 +211,7 @@ class HostConsumables:
             raise party.RuleError("native_personal_consumable_player_unavailable")
         if (character in host.party["pending_spawns"]
                 or not await native_inventory.try_retain_guest_save(host, bridge, character, visit.pawn)
-                or lookup_visit(host, guest_id, character, session, epoch) != visit):
+                or lookup(host, guest_id, character, session, epoch) != owner):
             raise party.RuleError("native_personal_consumable_host_unavailable")
 
         arguments = (visit.pawn, character, body, f"op:{operation}")
@@ -218,14 +219,14 @@ class HostConsumables:
             receipt = await command_with_receipt(bridge, (ACTION, *arguments), (RECOVER, *arguments), timeout=.75)
         except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
             raise party.RuleError("native_personal_consumable_reply_unavailable") from error
-        if (lookup_visit(host, guest_id, character, session, epoch) != visit
+        if (lookup(host, guest_id, character, session, epoch) != owner
                 or receipt.get("status") in native_inventory_layout.ACCEPTED
                 and (receipt["map"], receipt["pawn"], receipt["character"]) != (visit.area, visit.pawn, character)):
             raise party.RuleError("native_personal_consumable_host_unavailable")
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
-                self.quarantine(host, visit, operation, status)
+                self.quarantine(host, owner, operation, status)
             raise party.RuleError(status or "native_personal_consumable_reply_unavailable")
         settled_rows = (guid, *merged) if container or before == 1 else ()
         for settled in settled_rows:
@@ -249,7 +250,8 @@ class HostConsumables:
                            item_class=item_class, guid=guid, quantity=0 if container else before - 1)
         return result
 
-    def quarantine(self, host, visit, operation, reason):
-        self.quarantined[visit.character] = visit
+    def quarantine(self, host, owner, operation, reason):
+        visit = owner[0]
+        self.quarantined[visit.character] = owner
         host.control.event("native_personal_consumable_settlement_unverified", character_id=visit.character,
                            operation_id=operation, reason=reason[:160])

@@ -40,6 +40,88 @@ def recovery(command):
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replacement_process_can_restart_combat_sequences_on_the_same_visit(self):
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        scope = SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN
+        old_process = UUID("11111111-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
+        new_process = UUID("22222222-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
+        relay = SimpleNamespace(guest_runtime_id=Mock(return_value=old_process.hex))
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, relay=relay,
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "same-lease"})
+        bridge = SimpleNamespace(local_bridge=object())
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        actions = (
+            combat.ShotInput(scope, 1, SHOT),
+            combat.ContactInput(scope, 2, CONTACT),
+            combat.ReloadInput(scope, 3, f"{GUID}|{ammo}|0|3|64|61|{'1' * 32},64,61"),
+            combat.MeleeContactInput(scope, 4, MELEE_CONTACT),
+            combat.DigInput(scope, 5, DIG_CONTACT),
+        )
+        state = combat.HostCombat()
+        submitted = []
+
+        async def native(bridge, command, read, **kwargs):
+            self.assertEqual(read, recovery(command))
+            submitted.append(command)
+            return {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "-"}
+
+        async def report(record, process):
+            return await state.apply(host, bridge, "peer", OWNER, record.operation(process), record.target, record.action)
+
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=native),
+        ):
+            original = [await report(record, old_process) for record in actions]
+            self.assertEqual([await report(record, old_process) for record in actions], original)
+            self.assertEqual(len(submitted), len(actions))
+            relay.guest_runtime_id.return_value = new_process.hex
+            for record in actions:
+                with self.subTest(action=record.action):
+                    result = await report(record, new_process)
+                    self.assertEqual(result[record.result_key]["visit"], EPOCH)
+                    self.assertEqual(result[record.result_key]["operation_id"], record.operation(new_process))
+                    self.assertEqual(await report(record, new_process), result)
+        self.assertEqual(len(submitted), 2 * len(actions))
+        old_native_scope = {command[3] for command in submitted[:len(actions)]}
+        new_native_scope = {command[3] for command in submitted[len(actions):]}
+        self.assertEqual((len(old_native_scope), len(new_native_scope)), (1, 1))
+        self.assertNotEqual(old_native_scope, new_native_scope)
+
+    async def test_replacement_process_does_not_inherit_unverified_combat_state(self):
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        target = f"{SESSION}@{EPOCH}@1@{SHOT}"
+        accepted = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "-"}
+        for missing in (True, False):
+            with self.subTest(missing_reply=missing):
+                relay = SimpleNamespace(guest_runtime_id=Mock(return_value="4" * 32))
+                host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, relay=relay, control=Mock(),
+                                       party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                                       guest_lease_ids=lambda: {OWNER: "same-lease"})
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value=accepted))
+                state = combat.HostCombat()
+                unverified = "mutation_unverified_weapon_shot_ammo"
+                first = TimeoutError() if missing else {"status": unverified}
+                retry_error = "reply_unavailable" if missing else unverified
+                with (
+                    patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+                    patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+                    patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=(first, accepted))) as dispatch,
+                ):
+                    with self.assertRaisesRegex(combat.party.RuleError, retry_error):
+                        await state.apply(host, bridge, "peer", OWNER, OP, target, combat.SHOT)
+                    if not missing:
+                        with self.assertRaisesRegex(combat.party.RuleError, "verification_required"):
+                            await state.apply(host, bridge, "peer", OWNER, OP, target, combat.SHOT)
+                    relay.guest_runtime_id.return_value = "5" * 32
+                    new_operation = "6" * 32
+                    result = await state.apply(host, bridge, "peer", OWNER, new_operation, target, combat.SHOT)
+                    self.assertEqual(result[combat.ShotInput.result_key]["operation_id"], new_operation)
+                self.assertEqual(dispatch.await_count, 2)
+                bridge.command.assert_not_awaited()
+
     async def test_guest_impact_retry_is_prompt_then_backs_off_without_reordering(self):
         save = OWNER.replace("-", "")
         scope = SESSION, EPOCH, save, AREA, PAWN

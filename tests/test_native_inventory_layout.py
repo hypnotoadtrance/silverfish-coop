@@ -56,7 +56,53 @@ def meal_receipt(edit, *, health_after=24):
     }}
 
 
+class RequestHost(SimpleNamespace):
+    enqueue_native_request = service.Host.enqueue_native_request
+    native_request_visit = service.Host.native_request_visit
+    next_guest_native_request = service.Host.next_guest_native_request
+    native_request_refusal = service.Host.native_request_refusal
+    native_checkpoint_unsafe = service.Host.native_checkpoint_unsafe
+    _native_checkpoint_unsafe = False
+    _checkpoint_guard_scope = None
+
+
 class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replacement_process_can_restart_layout_and_item_use_on_the_same_visit(self):
+        old_process = uuid.UUID("11111111-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
+        new_process = uuid.UUID("22222222-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
+        relay = SimpleNamespace(guest_runtime_id=Mock(return_value=old_process.hex))
+        host = SimpleNamespace(
+            resident_native_host=True, stopping=False, transitioning=False, native_checkpoint_unsafe=False,
+            last_seen=time.monotonic(), control=SimpleNamespace(generation=SESSION, event=Mock()),
+            zone_epoch=VISIT, relay=relay, last_game={"state": "hosting", "map": AREA},
+            native_recipients=lambda: {OWNER: {"connected": True, "pawn": PAWN}},
+            authenticated_guest=lambda key: ("guest", OWNER) if key == "peer" else None,
+            guest_lease_ids=lambda: {OWNER: "same-lease"},
+            party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+        )
+        bridge = SimpleNamespace(local_bridge=object())
+        replies = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "health_after": 24}
+        for module, handler, action in (
+            (layout, layout.HostLayouts(), layout.LayoutInput(SCOPE, 1, DELTA)),
+            (consumable, consumable.HostConsumables(), consumable.ConsumableInput(SCOPE, 1, MEAL)),
+        ):
+            with self.subTest(action=action.action):
+                relay.guest_runtime_id.return_value = old_process.hex
+                with (
+                    patch.object(layout.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+                    patch.object(module, "command_with_receipt", new=AsyncMock(return_value=replies)) as dispatch,
+                ):
+                    old_operation = action.operation(old_process)
+                    original = await handler.apply(host, bridge, "peer", OWNER, old_operation, action.target)
+                    self.assertEqual(await handler.apply(host, bridge, "peer", OWNER, old_operation, action.target), original)
+                    relay.guest_runtime_id.return_value = new_process.hex
+                    operation = action.operation(new_process)
+                    result = await handler.apply(host, bridge, "peer", OWNER, operation, action.target)
+                    self.assertEqual(result[action.result_key]["operation_id"], operation)
+                    self.assertEqual(await handler.apply(host, bridge, "peer", OWNER, operation, action.target), result)
+                    self.assertEqual(dispatch.await_count, 2)
+        self.assertFalse(host.stopping)
+
     def test_valid_deltas_and_exact_input_scopes(self):
         self.assertEqual(layout.parse_input(record(11)), layout.LayoutInput(SCOPE, 11, DELTA))
         invalid = ("", f"0:{FIRST}:{FIRST}", f"00:-:{FIRST}", f"0:{FIRST.lower()}:-",
@@ -395,7 +441,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                 consumable.parse_container(invalid)
 
     async def test_host_dispatch_authenticates_deduplicates_and_retains_without_a_checkpoint(self):
-        host = SimpleNamespace(
+        host = RequestHost(
             resident_native_host=True, stopping=False, native_checkpoint_unsafe=False, transitioning=False,
             native_requests=asyncio.Queue(), native_request_ready=asyncio.Event(),
             guest_inventory_layouts=layout.HostLayouts(),
@@ -407,9 +453,6 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             last_game={"mode": "host", "state": "hosting", "map": AREA, "native_guest_save_retention": True},
             pickup_audio=SimpleNamespace(frame=Mock(return_value=None)), checkpoint_native=AsyncMock(),
         )
-        host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
-        host.native_request_visit = lambda: service.Host.native_request_visit(host)
-        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         def queue_save(character, pawn, *, game):
             self.assertIs(game, host.last_game)
             host.pending_guest_saves[character] = pawn, {}
@@ -601,7 +644,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_consumable_settles_once_in_the_exact_retained_save(self):
         event = consumable.ConsumableInput(SCOPE, 1, MEAL.replace("|2|", "|1|"))
         request = {"action": consumable.ACTION, "operation_id": event.operation(NAMESPACE), "target": event.target, "zone_epoch": VISIT}
-        host = SimpleNamespace(
+        host = RequestHost(
             resident_native_host=True, stopping=False, native_checkpoint_unsafe=False, transitioning=False,
             native_requests=asyncio.Queue(), native_request_ready=asyncio.Event(), last_seen=time.monotonic(),
             guest_personal_consumables=consumable.HostConsumables(),
@@ -614,9 +657,6 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             pickup_audio=SimpleNamespace(frame=Mock(return_value=None)), checkpoint_native=AsyncMock(),
             native_pickup=SimpleNamespace(forget_committed_row=Mock()),
         )
-        host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
-        host.native_request_visit = lambda: service.Host.native_request_visit(host)
-        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         def queue_save(character, pawn, *, game):
             self.assertIs(game, host.last_game)
             host.pending_guest_saves[character] = pawn, {}

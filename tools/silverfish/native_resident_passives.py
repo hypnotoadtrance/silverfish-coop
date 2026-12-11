@@ -78,13 +78,13 @@ class HostPassiveTicks:
         if parts is None or not valid_body(parts[-1]):
             raise party.RuleError("native_passive_tick_invalid")
         session, epoch, sequence, body = parts
-        visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
-        if (not host.resident_native_host or bridge.local_bridge is None or visit is None
+        lookup = native_guest_inventory.HostSnapshots.action_owner
+        owner = lookup(host, guest_id, character, session, epoch)
+        if (not host.resident_native_host or bridge.local_bridge is None or owner is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_passive_tick_host_unavailable")
 
-        route = getattr(getattr(host, "relay", None), "guest_runtime_id", None)
-        owner = (visit, route(guest_id) if route is not None else None)
+        visit = owner[0]
         previous_owner, receipts = self.completed.get(character, (None, None))
         if previous_owner != owner:
             receipts = OrderedDict()
@@ -104,6 +104,8 @@ class HostPassiveTicks:
             reply = await combat_command(bridge, (ACTION, visit.pawn, character, body), operation, timeout=3)
         except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, PassiveReceiptError):
             raise party.RuleError("native_passive_tick_reply_unavailable") from None
+        if lookup(host, guest_id, character, session, epoch) != owner:
+            raise party.RuleError("native_passive_tick_host_unavailable")
         status = reply["status"]
         if status not in native_inventory_layout.ACCEPTED:
             raise party.RuleError(status)

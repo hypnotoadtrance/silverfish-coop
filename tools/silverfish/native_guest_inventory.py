@@ -120,6 +120,16 @@ class HostSnapshots:
             return None
         return Visit(session, epoch, area, character, owner["pawn"])
 
+    @staticmethod
+    def action_owner(host, guest_id, character, session, epoch):
+        visit = HostSnapshots.visit(host, guest_id, character, session, epoch)
+        if visit is None:
+            return None
+        lease = host.guest_lease_ids().get(character)
+        route = getattr(getattr(host, "relay", None), "guest_runtime_id", None)
+        # The route remembers the process through a control reconnect.
+        return visit, lease, route(guest_id) if route is not None else None
+
     async def read(self, host, bridge, guest_id, character, operation, target):
         fields = target.split("@") if isinstance(target, str) and len(target) <= 70 else ()
         if (not _token(operation) or len(fields) != 3 or not _token(fields[0]) or not _token(fields[1])
