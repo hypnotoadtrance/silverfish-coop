@@ -869,6 +869,36 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         self.assertEqual(bridge.wait_for.await_count, 1)
         self.assertEqual(client.last_game, game)
 
+    async def test_guest_return_waits_for_the_idle_stock_title_that_owns_the_return_scope(self):
+        scope = "c" * 32
+        source = {"state": "connected", "mode": "client", "map": BOROUGH, "save_scope": scope,
+                  "server_connection": True, "sequence": 40, NATIVE_RESIDENT_GUEST_STATUS: True}
+
+        for returned_scope in (scope, None):
+            with self.subTest(returned_scope=returned_scope):
+                receipt = {"sequence": 41, "save_scope": returned_scope}
+                ready = dict(source, state="ready", mode="idle", map=MENU, sequence=43,
+                             save_scope=returned_scope, server_connection=False, remote_clients=0)
+
+                async def wait_for(predicate, *, timeout):
+                    self.assertFalse(predicate(dict(ready, sequence=41)))
+                    self.assertFalse(predicate(dict(ready, save_scope="d" * 32)))
+                    self.assertFalse(predicate(dict(ready, mode="client", map=CITY)))
+                    self.assertFalse(predicate(dict(ready, server_connection=True)))
+                    self.assertTrue(predicate(ready))
+                    return ready
+
+                bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True,
+                    resident_guest_native_status=True, command=AsyncMock(return_value=receipt),
+                    wait_for=AsyncMock(side_effect=wait_for))
+                client = Client(SimpleNamespace(event=Mock()), SimpleNamespace(address=("127.0.0.1", 31000)),
+                                {"character_id": scope, "native_zones": True},
+                                bridge, allowed_maps=frozenset({BOROUGH, CITY}))
+                client.game_visit = "a" * 32, "b" * 32, BOROUGH
+                await client.leave_for_rejoin(source)
+                bridge.command.assert_awaited_once()
+                self.assertIs(client.last_game, ready)
+
     def test_native_join_distinguishes_an_unreadable_reply_from_a_refusal(self):
         nonce, scope = "a" * 32, "b" * 32
         action = "native-resident-guest-join"
@@ -896,10 +926,11 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
 
                 async def command(action, *_, **options):
                     if action == "native-resident-guest-return":
-                        game.update(state="ready", map=MENU, mode="idle", sequence=12)
-                    else:
-                        self.assertEqual(action, "native-resident-guest-join")
-                        game.update(state="connected", map=CITY, mode="client", sequence=14)
+                        game.update(state="ready", map=MENU, mode="idle", sequence=12,
+                                    server_connection=False, remote_clients=0)
+                        return {"sequence": 11, "save_scope": scope}
+                    self.assertEqual(action, "native-resident-guest-join")
+                    game.update(state="connected", map=CITY, mode="client", sequence=14, server_connection=True)
                     return dict(game, sequence=game["sequence"] - 1)
 
                 async def wait_for(condition, *, timeout):

@@ -7886,9 +7886,11 @@ class Client:
     async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> bool:
         """Return true when a timed-out join completed before recovery could leave it."""
         if state.get("state") != "ready" or cover is not None:
+            scoped_return = False
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
-                if getattr(self.bridge, "resident_guest_native_status", False) is True:
+                scoped_return = getattr(self.bridge, "resident_guest_native_status", False) is True
+                if scoped_return:
                     if cover is not None and self.game_visit and not self.source_fade:
                         await self.start_guest_zone_loading(self.game_visit, cover)
                     visit = self.host_session, self.zone_epoch, self.expected_zone
@@ -7919,8 +7921,21 @@ class Client:
             else:
                 arguments = (MENU, cover) if cover is not None else ()
                 left = await self.bridge.command("leave", *arguments)
-            if native_zone_rejoin.stock_title_ready(left):
+            if scoped_return:
+                # The compact receipt can confirm the original binding or its
+                # retirement. Neither outcome allows a different save to settle.
+                returned_scope = None if left.get("save_scope", scope) is None else scope
+
+                def return_verified(snapshot):
+                    return native_zone_rejoin.stock_title_ready(snapshot) and snapshot.get("save_scope") == returned_scope
+            else:
+                return_verified = native_zone_rejoin.stock_title_ready
+
+            if return_verified(left):
                 self.last_game = left
+            elif scoped_return:
+                self.last_game = await self.bridge.wait_for(
+                    lambda snapshot: return_verified(snapshot) and snapshot["sequence"] > left["sequence"], timeout=15)
             else:
                 self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"
                                                             and snapshot["sequence"] > left["sequence"], timeout=15)

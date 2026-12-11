@@ -705,11 +705,14 @@ class SteamTransport:
         if self._owner_lobby_exit is not None:
             if now >= self._owner_lobby_exit:
                 self._owner_lobby_exit = None
-            elif local in members and self._owner not in members:
-                # Steam can still report the old owner after the roster
-                # confirms their departure. The campaign cannot follow a new owner.
-                self.leave()
-                return
+            else:
+                # The exact owner's exit callback can outlast the owner lookup.
+                # Use a populated census to confirm departure, even in that gap.
+                observed = members if owner else set(self.api.lobby_members(self.lobby))
+                if (local in observed and self._owner not in observed and len(observed) <= _MAX_MEMBERS
+                        and all(map(_steam_id, observed))):
+                    self.leave()
+                    return
         # Confirm silent membership loss using consecutive populated, valid
         # rosters. A host can still be reported as owner after it disappears
         # from the roster. An empty read only suspends the existing relay.

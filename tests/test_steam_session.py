@@ -2389,7 +2389,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_steam_lobby_closure_releases_a_guest_waiting_for_first_arrival(self):
         await self._verify_steam_lobby_closure(first_arrival=True)
 
-    async def _verify_steam_lobby_closure(self, *, first_arrival):
+    async def test_first_arrival_releases_the_route_after_the_host_leaves_and_owner_lookup_disappears(self):
+        await self._verify_steam_lobby_closure(first_arrival=True, owner_lookup_missing=True)
+
+    async def _verify_steam_lobby_closure(self, *, first_arrival, owner_lookup_missing=False):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
         fingerprint = "e" * 64
@@ -2431,11 +2434,26 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             replacement = LOBBY + 1
             guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", replacement, HOST), 0))
             await self.ready(lambda: not guest.transport.pending_invites.empty())
-            host.transport.leave()
-            guest_api.callbacks.append(
-                (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0),
-            )
-            await self.ready(lambda: guest.transport.lobby is None)
+            departure = (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0)
+            if owner_lookup_missing:
+                # Callback first, then the roster confirms the departure even
+                # though Steam can no longer provide the owner lookup.
+                with patch.object(guest_api, "lobby_owner", return_value=0):
+                    guest.transport._callback(*departure)
+                    self.assertEqual(guest.transport.lobby, LOBBY)
+                    self.assertFalse(guest.transport._allowed(HOST))
+                    host.transport.leave()
+                    for provisional in ((), (GUEST, 0)):
+                        with patch.object(guest_api, "lobby_members", return_value=provisional):
+                            guest.transport._refresh_roster()
+                            self.assertEqual(guest.transport.lobby, LOBBY)
+                            self.assertFalse(player.check_host_unreachable())
+                    guest.transport._refresh_roster()
+                    self.assertIsNone(guest.transport.lobby)
+            else:
+                host.transport.leave()
+                guest_api.callbacks.append(departure)
+                await self.ready(lambda: guest.transport.lobby is None)
             self.assertTrue(gameplay.connected, "QUIC has not timed out yet")
             if first_arrival:
                 await asyncio.wait_for(player.wait_game_link(18, visit=visit, after_sequence=41), 1)
