@@ -966,7 +966,7 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
         observed = await message(guest_placed, exact, timeout=12)
         assert observed["state"] == pose, observed
         await wait_for(lambda: observed_state() == "hidden", "the host's destroyed jammer state", timeout=25)
-        visit, receipts = worker.resident_combat.completed.get(identity["character"], (None, {}))
+        (visit, _, _), receipts = worker.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
         assert visit is not None and visit.epoch == identity["visit"]
         contacts = [result[native_resident_combat.ContactInput.result_key] for _, result in receipts.values()
                     if native_resident_combat.ContactInput.result_key in result]
@@ -1749,7 +1749,7 @@ async def prove_host_dig_recovery(shared, fixture, engine, host, identity, chara
         await stock_dig_action(fixture, 234, owner, b"stock-dig-held", b"stock-dig-waiting-for-spade")
 
         def receipt():
-            visit, receipts = host.resident_combat.dig_completed.get(character, (None, {}))
+            (visit, _, _), receipts = host.resident_combat.dig_completed.get(character, ((None, None, None), {}))
             if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                     identity["session"], identity["visit"], CROSSROADS, pawn):
                 return None
@@ -2122,7 +2122,7 @@ async def prove_host_shot_contact(shared, fixture, engine, host, identity, chara
     sequence = None
 
     def outcome():
-        visit, receipts = host.resident_combat.completed.get(character, (None, {}))
+        (visit, _, _), receipts = host.resident_combat.completed.get(character, ((None, None, None), {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                 identity["session"], identity["visit"], OBSERVATORY, pawn):
             return None
@@ -6279,7 +6279,7 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *
     fired = await message(shared / f"a-stock-{case}-fired.json", match, timeout=18)
 
     def applied():
-        visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+        (visit, _, _), receipts = host.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                 identity["session"], identity["visit"], identity["map"], pawn):
             return None
@@ -6519,7 +6519,7 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
             assert flight["reportable"], fired
 
             def applied():
-                visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+                (visit, _, _), receipts = host.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
                 if not visit or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                         identity["session"], identity["visit"], area, pawn):
                     return None
@@ -8695,7 +8695,7 @@ async def prove_host_melee_npc_identity(shared, fixture, host, identity, pawn, k
         else:
             raise AssertionError(f"Guest's stock sweeps were blocked: {attempt!r}")
         event = await message(shared / "a-stock-npc-melee-relayed.json", match, timeout=10)
-        visit, receipts = host.resident_combat.melee_completed[character]
+        (visit, _, _), receipts = host.resident_combat.melee_completed[character]
         assert (visit.session, visit.epoch, visit.area, visit.pawn) == (identity["session"], identity["visit"], OBSERVATORY, pawn)
         _, result = receipts[event["sequence"]]
         contact = result[native_resident_combat.MeleeContactInput.result_key]
@@ -8841,7 +8841,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         return float(row[3]), float(row[4]), float(row[5]), row[6] == "1"
 
     def outcome(operation):
-        visit, receipts = host.resident_combat.melee_completed.get(character, (None, {}))
+        (visit, _, _), receipts = host.resident_combat.melee_completed.get(character, ((None, None, None), {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                 identity["session"], identity["visit"], OBSERVATORY, pawn):
             return None
@@ -9047,7 +9047,7 @@ async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity
         assert result.get("ack", {}).get("message") == f"native_friendly_fire_{action}", result.get("ack")
 
     def receipt(event):
-        visit, receipts = host.resident_combat.melee_completed.get(character, (None, {}))
+        (visit, _, _), receipts = host.resident_combat.melee_completed.get(character, ((None, None, None), {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                 identity["session"], identity["visit"], OBSERVATORY, pawn):
             return None

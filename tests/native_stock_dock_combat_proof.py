@@ -556,7 +556,7 @@ async def host_shotgun(shared, fixture, engine, host, identity, pawn, checkpoint
         fired = await witness(shared, f"a-stock-dock-shotgun-{index}", identity)
 
         def worker_pellets():
-            visit, receipts = host.resident_combat.completed.get(character, (None, {}))
+            (visit, _, _), receipts = host.resident_combat.completed.get(character, ((None, None, None), {}))
             if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
                 return None
             for _, reply in receipts.values():
@@ -591,7 +591,7 @@ async def host_shotgun(shared, fixture, engine, host, identity, pawn, checkpoint
 
 
 def contact_for(host, identity, pawn, shot, guid, target=WORKER):
-    visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+    (visit, _, _), receipts = host.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
     if not visit or (visit.session, visit.epoch, visit.area, visit.pawn) != (
             identity["session"], identity["visit"], DOCK, pawn):
         return None
@@ -2006,7 +2006,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
             loaded = predicted["magazine"]
 
             def settled_shot():
-                visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                (visit, _, _), replies = worker.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
                 if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
                     return None
                 for _, reply in replies.values():
@@ -2034,7 +2034,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                 record(shared, f"b-{prefix}-targets", identity, before=ready_targets)
 
                 def settled_detonation():
-                    visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                    (visit, _, _), replies = worker.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
                     if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
                         return None
                     for _, reply in replies.values():
@@ -2077,7 +2077,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                     record(shared, f"b-{prefix}-payload-absent", identity)
 
                 def settled_prop():
-                    visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                    (visit, _, _), replies = worker.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
                     if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
                         return None
                     expected = f"{fired['sequence']}|{guid}|!prop|0|0|"

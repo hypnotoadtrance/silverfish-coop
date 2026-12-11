@@ -111,7 +111,7 @@ def pellet_effects(receipts, shot, guid, target, case):
 
 
 def stock_receipts(host, identity, pawn, guid, shot):
-    visit, history = host.resident_combat.completed.get(identity["character"], (None, {}))
+    (visit, _, _), history = host.resident_combat.completed.get(identity["character"], ((None, None, None), {}))
     if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
             identity["session"], identity["visit"], OBSERVATORY, pawn):
         return None, []
