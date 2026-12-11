@@ -518,18 +518,17 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_not_awaited()
 
     async def test_resident_quick_slot_and_reload_use_authenticated_owner_and_compact_replies(self):
-        host = self.host()
+        host = service.Host.__new__(service.Host)
+        for name, value in vars(self.host()).items():
+            setattr(host, name, value)
         character, pawn, guid, operation = str(uuid.uuid4()), "exact pawn", "A" * 32, "b" * 32
         party.add_player(host.party, character)
-        host.native_zones, host.zone_epoch, host.resident_native_host = True, "current", True
+        host.native_zones, host.zone_epoch = True, "current"
         host.native_recipients = lambda: {character: {"connected": True, "pawn": pawn}}
         host.authenticated_guest = lambda peer: ("guest", character) if peer == "peer" else None
         host.guest_leave_pending = lambda peer: False
         host.smg_holds, host.native_requests = None, asyncio.Queue()
         host.native_request_ready = asyncio.Event()
-        host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
-        host.native_request_visit = lambda: service.Host.native_request_visit(host)
-        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         host.guest_lease_ids = lambda: {character: "lease"}
         host.pickup_audio = SimpleNamespace(frame=lambda *args, **kwargs: None)
         host.pending_guest_saves = {character: (pawn, {})}
