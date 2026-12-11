@@ -522,8 +522,7 @@ class Projection:
 
     def note_local_crate_open(self, generation, resident, roll):
         area, crate = roll["map"], roll["crate"]
-        if (native_loot.crate_area(crate) != area or not native_loot.resident_placed_crate(crate)
-                or native_loot.resident_vehicle(crate, area)):
+        if native_loot.crate_area(crate) != area or not native_loot.resident_placed_crate(crate):
             return
         scope = generation, resident
         if self._local_crate_scope != scope:
@@ -650,10 +649,12 @@ class Projection:
                 # Prioritize the first item frame over unrelated lid work. Once
                 # it lands the normal pass can apply any remaining lids.
                 if not first_local_frames:
-                    local_placements = {crate for crate in local_opened if "|" not in crate}
+                    local_lids = {crate for crate in local_opened
+                                  if ("|" not in crate or crate in local_previews)
+                                  and not native_loot.resident_vehicle(crate, area)}
                     game = await self._resident_crates.sync(
                         bridge, game, rolls, resident,
-                        local_crates=set(local_crates) | local_placements | local_previews.keys(),
+                        local_crates=set(local_crates) | local_lids,
                         check_permission=check_crate_permission)
                 local_crates = set(local_crates) | local_previews.keys()
                 readbacks = game.get("native_loot_crates", {})

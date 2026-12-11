@@ -1048,6 +1048,41 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0] for call in client.bridge.command.await_args_list],
                                  ["native-resident-crate-project", native_world_loot.FRAME])
 
+    async def test_vehicle_roll_shows_local_items_before_confirmed_lid_readback(self):
+        client, scope = self.confirmed_pickup_client()
+        game = client.last_game
+        game["pawns"]["local"]["location"] = [3000, 30, 50]
+        metadata = client.resident_world_loot_metadata(scope)
+        trunk = next(crate for crate, area in native_loot.CRATES.items()
+                     if area == OBSERVATORY and native_loot.resident_vehicle(crate, area))
+        outcome = {**self.outcome, "lid_roll": 86.0}
+        local = transfer.observed_roll(trunk, OBSERVATORY, client.invite["character_id"], "a" * 32, outcome)
+        identity = native_world_loot.crate_identity(local["id"], self.item["guid"])
+        world_loot = native_world_loot.Projection()
+        world_loot.note_local_crate_open("admission", metadata, local)
+
+        async def command(action, area, *args, **options):
+            if action == native_world_loot.FRAME:
+                epoch, scoped, row = args
+                self.assertEqual(scoped, metadata)
+                self.assertTrue(row.startswith(identity + "|"))
+                return {native_world_loot.FRAME_REPLY: ("connected", area, scope[3]),
+                        native_world_loot.KEY: {identity: {"id": identity, "epoch": epoch}},
+                        native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+            self.assertEqual((action, args), ("native-resident-crate-project", (metadata, trunk, "86.0")))
+            return {**game, native_loot.VEHICLE_LOCKS: {trunk: False}, "native_loot_crates": {
+                trunk: {"state": "exhausted", "map": OBSERVATORY, "crate": trunk, "lid_roll": 86.0}}}
+
+        client.bridge.command.side_effect = command
+        first = await world_loot.sync(client.bridge, game, {trunk: local}, "admission", self.epoch,
+                                      active=True, resident=metadata)
+        self.assertEqual([entry.args[0] for entry in client.bridge.command.await_args_list], [native_world_loot.FRAME])
+        self.assertIn(identity, first[native_world_loot.KEY])
+        await world_loot.sync(client.bridge, first, {trunk: local}, "admission", self.epoch,
+                              active=True, resident=metadata)
+        self.assertEqual([entry.args[0] for entry in client.bridge.command.await_args_list],
+                         [native_world_loot.FRAME, "native-resident-crate-project"])
+
     async def test_local_crate_preview_survives_stale_position_and_newer_same_visit_status(self):
         session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
