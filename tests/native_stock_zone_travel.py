@@ -4814,7 +4814,18 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
 
     voucher_debt = bandage = None
     voucher = "debt_before" in ready
-    with patch.object(client.transport, "request", new=lose_turnin_reply) if voucher else nullcontext():
+    callback_bonus = ready.get("callback_bonus")
+    recovering = voucher or bool(callback_bonus)
+
+    async def read_guest_rewards():
+        wallet_tag, cash, _ = (await fixture.action(74)).decode("ascii").split("\t")
+        xp_tag, balance, earned = (await fixture.action(74, "xp")).decode("ascii").split("\t")
+        assert (wallet_tag, xp_tag) == ("stock-board-guest-wallet", "stock-board-guest-xp")
+        return int(cash), int(balance), int(earned)
+
+    if callback_bonus:
+        before_cash, before_xp, before_earned = await read_guest_rewards()
+    with patch.object(client.transport, "request", new=lose_turnin_reply) if recovering else nullcontext():
         try:
             redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
             assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
@@ -4846,10 +4857,18 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         finally:
             allow_replay.set()
         operation = (await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8))["operation_id"]
-    assert discarded is None or discarded == operation
+    assert discarded == (operation if recovering else None)
     replay = await client.gameplay_action("native-quest-turnin", operation, target)
     assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
         native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
+    if callback_bonus:
+        duplicate = await client.gameplay_action("native-quest-turnin", uuid.uuid4().hex, target)
+        assert duplicate == {**replay, "effect": "native_quest_already_settled"}, duplicate
+        expected = before_cash + ready["cash"], before_xp + ready["xp"], before_earned + ready["xp"]
+        async with asyncio.timeout(8):
+            while await read_guest_rewards() != expected:
+                await asyncio.sleep(.1)
+        assert replay["wallet"] == expected[0]
     children = (MOUNTED_JOURNAL_FOLLOWUP,) if voucher else (MOUNTED_JOURNAL_FOLLOWUP, RUNTIME_JOURNAL_QUEST)
     assert replay["followups"] == [{"quest_id": child, "step": 1, "present": False,
                                    "template": MOUNTED_JOURNAL_TABLE} for child in children], replay
@@ -4863,6 +4882,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
+        **({"recovered_callback_payout": discarded == operation} if callback_bonus else {}),
         "turnin_recovered_after_disconnect": interrupt and discarded is not None,
         **({"stock_id_followup": stock_id_followup} if not voucher else {}),
         **({"debt": voucher_debt, "live_bandage_guid": bandage, "lost_reply_recovered": discarded is not None,
@@ -4958,6 +4978,8 @@ async def prove_host_mounted_journal(shared, fixture, host, identity, checkpoint
                                      seed_guest_stack):
     settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
     voucher = settings.get("mounted_voucher_turnin") is True
+    callback = settings.get("mounted_callback_turnin") is True
+    assert not (voucher and callback)
     seed = (await fixture.action(72, "mounted-seed-deposit" if voucher else "mounted-seed")).decode("ascii").split("\t")
     assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
     match = lambda row: quick_slot_match(identity, row)
@@ -4992,14 +5014,29 @@ async def prove_host_mounted_journal(shared, fixture, host, identity, checkpoint
             objective = uuid.uuid4().hex.upper()
             assert await seed_guest_stack(objective) == b"stock_reload_reserve_seeded"
         action = "mounted-finish-voucher" if voucher else "mounted-finish"
+        if callback:
+            action = "mounted-finish-callback"
         finished = (await fixture.action(72, action)).decode("ascii").split("\t")
-        assert len(finished) == 4 and finished[0] == "stock-mounted-journal-finished", finished
-        _, cash, xp = map(int, finished[1:])
+        assert len(finished) == (6 if callback else 4) and finished[0] == "stock-mounted-journal-finished", finished
+        _, stock_cash, stock_xp, *bonus = map(int, finished[1:])
+        cash, xp = stock_cash, stock_xp
+        if callback:
+            assert all(amount > 0 for amount in bonus), bonus
+            cash += bonus[0]
+            xp += bonus[1]
         runtime.write_json(shared / "b-mounted-board-ready.json", {
-            **identity, "cash": cash, "xp": xp, **({"debt_before": debt, "objective_guid": objective} if voucher else {}),
+            **identity, "cash": cash, "xp": xp, **({"callback_bonus": bonus} if callback else {}),
+            **({"debt_before": debt, "objective_guid": objective} if voucher else {}),
         })
         guest = await message(shared / "a-mounted-followup-proof.json", match, timeout=38)
         assert await stock_balances() == (host_xp + xp, guest_xp + xp, shared_cash + cash)
+        if callback:
+            assert guest["recovered_callback_payout"] and guest["rewards"] == [cash, xp]
+            assert await fixture.action(72, "callback") == b"stock-board-turnin-callback\t1"
+            runtime.write_json(shared / "b-mounted-callback-proof.json", {
+                **identity, "base": [stock_cash, stock_xp], "bonus": bonus,
+                "paid": [cash, xp], "dispatches": 1, "recovered_callback_payout": True,
+            })
         if voucher:
             assert await fixture.action(72, "voucher-debt") == f"stock-board-voucher-debt\t{debt - 3_000_000}".encode()
             assert guest["debt"] == [debt, debt - 3_000_000] and checkpoint_unchanged()

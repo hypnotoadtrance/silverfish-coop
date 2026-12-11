@@ -82,10 +82,14 @@ namespace
         }
     };
 
+    constexpr int mounted_callback_cash = 23;
+    constexpr int mounted_callback_xp = 2;
+
     struct BoardTurnInWitness
     {
         U::FWeakObjectPtr board, signature;
         U::FName quest;
+        U::FWeakObjectPtr reward_save;
         int calls{};
     };
     thread_local BoardTurnInWitness turnin_witness;
@@ -98,7 +102,7 @@ namespace
             property->GetSize() == sizeof(U::FMulticastScriptDelegate) ? property : nullptr;
     }
 
-    bool watch_turnin(U::AActor* board, U::FName quest)
+    bool watch_turnin(U::AActor* board, U::FName quest, U::UObject* reward_save = nullptr)
     {
         auto* property = turnin_delegate(board);
         auto* signature = property ? property->GetSignatureFunction().Get() : nullptr;
@@ -110,15 +114,34 @@ namespace
             [](auto& event, U::UObject* receiver, U::UFunction* function, void* arguments) {
                 auto& witness = turnin_witness;
                 if (!arguments || witness.board.Get() != receiver || witness.signature.Get() != function) return;
-                if (*static_cast<U::FName*>(arguments) == witness.quest) ++witness.calls;
+                if (*static_cast<U::FName*>(arguments) == witness.quest)
+                {
+                    ++witness.calls;
+                    if (auto* save = witness.reward_save.Get())
+                    {
+                        auto* actor = static_cast<U::AActor*>(receiver);
+                        auto* instance = object_field(actor->GetWorld(), STR("OwningGameInstance"));
+                        silverfish::stock_wallet::Wallet wallet;
+                        TurninMap flags;
+                        const U::FName key{STR("Player_Xp"), U::FNAME_Find};
+                        auto* value = flags.bind<U::FIntProperty>(save, STR("Flags"));
+                        if (value && flags.row(key) && wallet.bind(instance))
+                        {
+                            wallet.change(instance, mounted_callback_cash, false);
+                            value = flags.bind<U::FIntProperty>(save, STR("Flags"));
+                            if (auto* xp = value ? flags.row(key) : nullptr)
+                                value->SetPropertyValue(xp, value->GetPropertyValue(xp) + mounted_callback_xp);
+                        }
+                    }
+                }
                 event.PreventOriginalFunctionCall();
             }, {false, true, STR("SilverfishCoopNative"), STR("Observe the isolated board turn-in delegate")});
         if (hook == Hooks::ERROR_ID) return false;
-        // The isolated witness uses the board's own signature. It has no game effect.
+        // The isolated witness uses the board's own signature and adds rewards only when requested.
         U::FScriptDelegate binding;
         binding.BindUFunction(board, signature->GetFName());
         property->AddDelegate(binding, board, property->ContainerPtrToValuePtr<void>(board));
-        turnin_witness = {board, signature, quest};
+        turnin_witness = {board, signature, quest, reward_save};
         if (silverfish::stock_board_contract::stock_turn_in_bindings(board, board->GetWorld())) return true;
         property->RemoveDelegate(binding, board, property->ContainerPtrToValuePtr<void>(board));
         turnin_witness = {};
@@ -655,7 +678,8 @@ namespace
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 cash->GetPropertyValueInContainer(added), xp->GetPropertyValueInContainer(added));
         }
-        if (role == Role::host && (action == "mounted-finish" || action == "mounted-finish-voucher"))
+        const bool reward_callback = action == "mounted-finish-callback";
+        if (role == Role::host && (action == "mounted-finish" || action == "mounted-finish-voucher" || reward_callback))
         {
             if (!entry || step->GetPropertyValueInContainer(entry) != 1 ||
                 active.row(U::FName{mounted_child_name, U::FNAME_Find})) return "stock_mounted_journal_finish_unavailable";
@@ -679,9 +703,16 @@ namespace
                 reward_type->SetObjectPropertyValue(rows.GetRawPtr(0), voucher);
                 reward_type->SetObjectPropertyValue(rows.GetRawPtr(1), bandage);
             }
+            if (reward_callback)
+            {
+                auto* board = U::Cast<U::AActor>(mounted_board.Get());
+                if (!board || !watch_turnin(board, name, save)) return "stock_mounted_callback_witness_unavailable";
+            }
             step->SetPropertyValueInContainer(entry, end);
-            return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
+            auto report = std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 reward->GetPropertyValueInContainer(entry), xp->GetPropertyValueInContainer(entry));
+            if (reward_callback) report.append(std::format("\t{}\t{}", mounted_callback_cash, mounted_callback_xp));
+            return report;
         }
         const bool fallback = action == "mounted-view-fallback";
         if (role != Role::client || (!fallback && action != "mounted-view" && action != "mounted-view-child" &&
