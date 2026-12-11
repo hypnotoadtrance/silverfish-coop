@@ -2792,7 +2792,7 @@ namespace silverfish::native_anomaly_fields
             const auto row = roster.substr(0, pipe);
             if (row.size() <= 4 || updates.size() == fixed_roster_limit) return false;
             const auto colon = row.size() - 4;
-            if (row[colon] != ':' || row[colon + 2] != ':' || !fixed_identity(row.substr(0, colon))) return false;
+            if (row[colon] != ':' || row[colon + 2] != ':' || !placed_prop_identity(row.substr(0, colon))) return false;
             const auto id = row.substr(0, colon);
             const char state = row[colon + 1], fire = row.back();
             if ((state != '0' && state != '1') || (fire != '-' && fire != '0' && fire != '1') ||
@@ -2836,21 +2836,20 @@ namespace silverfish::native_anomaly_fields
     bool apply_ordinary_mobile_canisters(U::UWorld* world, std::string_view roster)
     {
         if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world) ||
-            roster.empty() || roster.size() > resident_canister_limit * 99 || roster.back() == '|') return false;
+            roster.empty() || roster.size() > resident_canister_bytes || roster.back() == '|') return false;
         std::vector<std::pair<std::string, char>> desired;
         while (!roster.empty())
         {
             const auto entry = drum_column(roster, '|');
-            const auto colon = entry.find(':');
-            if (colon == entry.npos || colon > 96 || colon + 2 != entry.size() ||
-                !breakable_token(entry.substr(0, colon)) || desired.size() == resident_canister_limit ||
+            const auto colon = entry.rfind(':');
+            if (colon == entry.npos || colon + 2 != entry.size() ||
+                !placed_prop_identity(entry.substr(0, colon)) || desired.size() == resident_canister_limit ||
                 entry.back() < '0' || entry.back() > '2' ||
                 (!desired.empty() && entry.substr(0, colon) <= desired.back().first)) return false;
             desired.emplace_back(entry.substr(0, colon), entry.back());
         }
         auto& state = guest_canisters;
-        initialize_canisters(state, world);
-        if (state.overflow) return false;
+        initialize_canisters(state, world, true);
         state.desired = std::move(desired);
         state.next_sample = {};
         maintain_guest_canisters(world);

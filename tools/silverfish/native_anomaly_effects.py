@@ -80,7 +80,8 @@ _MAX_ACID_POOLS = 64
 _MAX_DYNAMIC_ACID_SIZE = 4
 _ACID_STATE = re.compile(r"([A-Za-z0-9_]{1,96}):[afe]((?::[-.0-9,]+){3}(?::[0-9]{1,2}\.[0-9]{3})?)?")
 _ACID_VECTOR = re.compile(r"-?[0-9]{1,8}\.[0-9]{3}(?:,-?[0-9]{1,8}\.[0-9]{3}){2}")
-_MOBILE_CANISTER_STATE = re.compile(r"([A-Za-z0-9_]{1,96}):[012]")
+_PLACED_PROP_NAME = re.compile(r"[A-Za-z0-9_]{1,96}")
+_STREAMED_PROP_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}")
 
 
 def valid_acid_pools(states):
@@ -172,13 +173,18 @@ def stock_explosion_resident_reply(raw, fields):
 def valid_mobile_canisters(states):
     if type(states) is not list or not 0 < len(states) <= MAX_SENSORS:
         return False
-    previous = ""
+    previous, size = "", len(states) - 1
     for row in states:
-        match = _MOBILE_CANISTER_STATE.fullmatch(row) if type(row) is str else None
-        if not match or match[1] <= previous:
+        if type(row) is not str or len(row) > 386:
             return False
-        previous = match[1]
-    return True
+        identity, _, phase = row.rpartition(":")
+        if identity <= previous or phase not in ("0", "1", "2") or not (
+                _PLACED_PROP_NAME.fullmatch(identity) or
+                (actor_package(identity) and _STREAMED_PROP_NAME.fullmatch(identity.rsplit(".", 1)[-1]))):
+            return False
+        size += len(row)
+        previous = identity
+    return size <= MAX_MOBILE_CANISTER_BYTES
 
 
 async def _project_resident_roster(playback, client, visit, action, view, states, validate=None):
@@ -568,9 +574,9 @@ def fixed_explosive_identity(area, path):
         return None
     level, _, leaf = path.rpartition(".")
     prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
-    if level == prefix and re.fullmatch(r"[A-Za-z0-9_]{1,96}", leaf):
+    if level == prefix and _PLACED_PROP_NAME.fullmatch(leaf):
         return leaf
-    if actor_package(path) not in (None, area) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", leaf):
+    if actor_package(path) not in (None, area) and _STREAMED_PROP_NAME.fullmatch(leaf):
         return path
     return None
 

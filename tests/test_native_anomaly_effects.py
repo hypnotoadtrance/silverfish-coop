@@ -308,9 +308,13 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         client = Mock(last_game={"save_scope": save}, gameplay_seen=30,
                       stock_interaction_scope=lambda: visit)
         client.bridge.command = AsyncMock(return_value={MOBILE_CANISTER_VIEW: {"map": area, "epoch": epoch}})
-        states = ["Prop_FuelDrum_C_2:1", "Prop_PropaneTank_Small_C_1:2"]
+        rooms = [f"/CoopPack/Maps/{room}.{room}:PersistentLevel.Prop_FuelDrum_C_2" for room in ("Depot-A", "Depot-B")]
+        states = [f"{rooms[0]}:1", f"{rooms[1]}:2", "Prop_FuelDrum_C_2:0", "Prop_PropaneTank_Small_C_1:2"]
+        self.assertTrue(valid_mobile_canisters(states))
         self.assertFalse(valid_mobile_canisters(states[::-1]))
+        self.assertFalse(valid_mobile_canisters([f"{rooms[0]}:0", *states]))
         self.assertFalse(valid_mobile_canisters(states + ["Prop_PropaneTank_Small_C_1:0"]))
+        self.assertFalse(valid_mobile_canisters([states[0].replace("PersistentLevel", "UnboundLevel")]))
         playback = MobileCanisterPlayback()
         frame = {"map": area, "epoch": epoch, "actors": states}
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
