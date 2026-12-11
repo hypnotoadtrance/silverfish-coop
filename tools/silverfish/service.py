@@ -11051,7 +11051,7 @@ class Client:
                          self.guest_ui, self.sewer_view, self.resident_barter_view, self.shop_view, self.trade_presence,
                          self.wire_board,
                          self.cooked_meals,
-                         self.resident_bags, self.guest_inventory_bootstrap, self.projectile_prop_acks,
+                         self.resident_bags, self.guest_inventory_bootstrap, self.projectile_prop_acks, self.hurt_playback,
                          self.guest_personal_actions):
                 if view is not None:
                     cleanup.push_async_callback(view.close)
@@ -11156,13 +11156,13 @@ class Client:
                     and self.guest_personal_actions.can_project_health(self.gameplay.get(native_guest_ui.HEALTH))):
                 await self.guest_ui.sync_health(self, active, meal_sequence=self.cooked_meals.last_sequence,
                                                 vitals_use_sequence=self.guest_personal_actions.last_vitals_use)
-            if active and self.last_game.get("map") == self.expected_zone and time.monotonic() - self.gameplay_seen < 2:
-                resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-                victim_visit = self.stock_interaction_scope() if resident else None
-                if victim_visit or not resident:
-                    self.last_game = await self.hurt_playback.sync(
-                        self.bridge, self.control, self.last_game, self.gameplay.get(native_damage_feedback.KEY),
-                        self.zone_epoch, resident_visit=victim_visit)
+            fresh = active and self.last_game.get("map") == self.expected_zone and time.monotonic() - self.gameplay_seen < 2
+            resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+            victim_visit = self.stock_interaction_scope() if fresh and resident else None
+            await self.hurt_playback.poll_resident(self, victim_visit)
+            if fresh and not resident:
+                self.last_game = await self.hurt_playback.sync(
+                    self.bridge, self.control, self.last_game, self.gameplay.get(native_damage_feedback.KEY), self.zone_epoch)
             if self.bridge.local_bridge is None:
                 shots = self.transport.take_weapon_shots()
                 if active and shots and self.last_game.get("map") == self.expected_zone:

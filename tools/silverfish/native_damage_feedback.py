@@ -1,5 +1,8 @@
 """Deliver stock hit feedback only to the guest who took authoritative damage."""
 
+import asyncio
+from contextlib import suppress
+
 from .native_guest_drop_record import valid_id
 from .local_bridge import LocalCommandNotSubmitted
 
@@ -59,6 +62,47 @@ class Playback:
     def __init__(self):
         self.scope = None
         self.last = {}
+        self.resident_task = None
+
+    async def close(self):
+        pending, self.resident_task = self.resident_task, None
+        if pending is not None:
+            task = pending[1]
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def poll_resident(self, client, visit):
+        game = client.last_game
+        scope = (*visit, game.get("save_scope")) if visit else None
+        if self.resident_task is not None:
+            running_scope, task = self.resident_task
+            if running_scope != scope:
+                await self.close()
+            elif task.done():
+                await task
+                self.resident_task = None
+            else:
+                return
+        if scope is None:
+            return
+        incoming = client.gameplay.get(KEY)
+        if not isinstance(incoming, dict) or (incoming.get("map"), incoming.get("epoch")) != (visit[2], visit[1]):
+            return
+        cues = incoming.get("cues")
+        previous = self.last.get(0, 0) if self.scope == scope else 0
+        if not isinstance(cues, list) or len(cues) > LIMIT or not any(
+                valid_cue(cue) and cue[0] > previous and cue[-1] < PSYCHE for cue in cues):
+            return
+
+        async def play():
+            if (client.stock_interaction_scope() == visit
+                    and client.last_game.get("save_scope") == scope[-1]):
+                await self.sync(client.bridge, client.control, game, incoming, visit[1], resident_visit=visit)
+
+        self.resident_task = scope, asyncio.create_task(play())
+        # Let an available bridge take the cue before the next projection submits.
+        await asyncio.sleep(0)
 
     async def sync(self, bridge, control, game, incoming, epoch, *, resident_visit=None):
         if game.get("state") != "connected" or not valid_id(epoch) or not isinstance(incoming, dict):

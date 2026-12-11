@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -79,3 +80,42 @@ class ResidentHurtTests(unittest.IsolatedAsyncioTestCase):
         await self.sync()
         self.assertEqual(self.bridge.command.await_count, 2)
         self.control.event.assert_called_once()
+
+    async def test_guest_poll_uses_one_background_hurt_command_and_rechecks_the_visit(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_reply(*args, **options):
+            started.set()
+            await release.wait()
+            return {"ack": {"message": "guest hurt feedback played"}}
+
+        self.bridge.command.side_effect = hold_reply
+        visit = SCOPE
+        client = SimpleNamespace(bridge=self.bridge, control=self.control, last_game=self.game,
+                                 gameplay={hurt.KEY: self.frame}, stock_interaction_scope=lambda: visit)
+        self.addAsyncCleanup(self.playback.close)
+        await asyncio.wait_for(self.playback.poll_resident(client, visit), .05)
+        self.assertTrue(started.is_set())
+        new_cue = [10, 12, 3, 2, 1, 0]
+        client.gameplay[hurt.KEY] = {**self.frame, "cues": [*self.frame["cues"], new_cue]}
+        await asyncio.wait_for(self.playback.poll_resident(client, visit), .05)
+        self.bridge.command.assert_awaited_once()
+        release.set()
+        await self.playback.resident_task[1]
+        await self.playback.poll_resident(client, visit)
+        await self.playback.resident_task[1]
+        await self.playback.poll_resident(client, visit)
+        self.assertEqual([entry.args[6] for entry in self.bridge.command.await_args_list], ["9", "10"])
+        self.assertEqual(self.game["pawns"]["local"]["health"], 55)
+
+        started.clear()
+        release.clear()
+        client.gameplay[hurt.KEY] = {**self.frame, "cues": [[11, 4, 1, 2, 3, 0]]}
+        await self.playback.poll_resident(client, visit)
+        old_task = self.playback.resident_task[1]
+        await asyncio.wait_for(started.wait(), 1)
+        visit = SESSION, "4" * 32, OBSERVATORY, PAWN
+        await self.playback.poll_resident(client, visit)
+        self.assertTrue(old_task.cancelled())
+        self.assertIsNone(self.playback.resident_task)
+        self.assertEqual(self.control.event.call_count, 2)
