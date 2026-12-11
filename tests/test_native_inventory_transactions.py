@@ -279,7 +279,8 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
                          ["native-finite-shop-list", action, native_finite_shop.RECOVER, native_finite_shop.RECOVER])
         self.assertIsNotNone(commands[1][1])
         self.assertEqual({nonce for _, nonce in commands[1:]}, {commands[1][1]})
-        self.assertIs(host.last_game, cached_game)
+        self.assertEqual(host.last_game, {**cached_game, "native_wallet": 875, native_finite_shop.STOCK_REVISION: {}})
+        self.assertEqual(host.party["economy"]["wallet"], 875)
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
         host.checkpoint_native.assert_not_awaited()
 
