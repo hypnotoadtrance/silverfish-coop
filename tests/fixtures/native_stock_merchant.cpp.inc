@@ -534,9 +534,32 @@ namespace
 
         if (request.action == 57 && role == Role::host)
         {
-            if (request.pawn.empty()) return "stock_shop_fixture_exact_remote_name_required";
-            auto* remote = stock_merchant_remote(seat, request.pawn);
+            std::string_view remote_name = request.pawn;
+            U::AActor* shopper = nullptr;
+            const bool returning = remote_name.starts_with("rejoin|");
+            if (returning)
+            {
+                remote_name.remove_prefix(std::string_view{"rejoin|"}.size());
+                const auto separator = remote_name.find('|');
+                if (separator == remote_name.npos || remote_name.substr(0, separator) == remote_name.substr(separator + 1))
+                    return "stock_shop_fixture_distinct_shoppers_required";
+                const auto shopper_name = remote_name.substr(separator + 1);
+                shopper = shopper_name.empty() ? nullptr : stock_merchant_remote(seat, shopper_name);
+                if (!shopper) return "stock_shop_fixture_exact_remote_unavailable";
+                remote_name = remote_name.substr(0, separator);
+            }
+            if (remote_name.empty()) return "stock_shop_fixture_exact_remote_name_required";
+            auto* remote = stock_merchant_remote(seat, remote_name);
             if (!remote) return "stock_shop_fixture_exact_remote_unavailable";
+            if (returning)
+            {
+                std::size_t next{};
+                if (!stock_merchant_approach(seat, remote, counter, *point, false, next, 300., shopper))
+                    return "stock_shop_fixture_floor_unavailable";
+                const auto where = remote->K2_GetActorLocation();
+                return std::format("stock-shop-return-positioned\t{:.4f}\t{:.4f}\t{:.4f}",
+                    where.X(), where.Y(), where.Z());
+            }
             auto* detached = object_field(remote, STR("Save"));
             const bool retry = stock_merchant_seed.world.Get() == world && stock_merchant_seed.pawn.Get() == remote &&
                 stock_merchant_seed.detached_save.Get() == detached;
