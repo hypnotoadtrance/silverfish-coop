@@ -53,6 +53,13 @@ class NativeGuestWeaponProfilesTests(unittest.TestCase):
             return native_guest_weapon.parse_reload_projection("\t".join(values) + "\n", fields)
 
         self.assertEqual(parse(row)[native_guest_weapon.RELOAD_PROJECTION]["rounds"], 8)
+        replay = row.copy()
+        replay[12] = "stock guest ammunition already projected"
+        self.assertEqual(parse(replay)[native_guest_weapon.RELOAD_PROJECTION],
+                         parse(row)[native_guest_weapon.RELOAD_PROJECTION])
+        replay[15] = "StockReload"
+        with self.assertRaises(RuntimeError):
+            parse(replay)
         for index, value in ((2, "0" * 32), (5, "0" * 32), (8, "0" * 32), (14, "9")):
             changed = row.copy()
             changed[index] = value

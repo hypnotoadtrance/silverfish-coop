@@ -121,12 +121,13 @@ def parse_reload_projection(raw: str, fields: tuple[str, ...]) -> dict:
     row = raw.rstrip("\n").split("\t")
     if (len(row) != 16 or row[:2] != [RELOAD_PROJECTION_REPLY, "1"]
             or tuple(row[2:11]) != (fields[0], *fields[2:9], fields[11])):
-        raise RuntimeError("The native reload projection reply belongs to another guest or operation")
+        raise LocalCommandReplyUnavailable("The native reload projection reply belongs to another guest or operation")
     if row[11] != "accepted":
         raise RuntimeError(row[12] or "The native reload projection was refused")
-    if (row[12] != "stock guest ammunition projected" or (row[13], row[14]) != (fields[13], fields[15])
-            or row[15] != "-" and not asset_name(row[15])):
-        raise RuntimeError("The native reload projection could not verify its stock result")
+    replay = row[12] == "stock guest ammunition already projected"
+    if ((not replay and row[12] != "stock guest ammunition projected") or (row[13], row[14]) != (fields[13], fields[15])
+            or row[15] != "-" and (replay or not asset_name(row[15]))):
+        raise LocalCommandReplyUnavailable("The native reload projection could not verify its stock result")
     return {RELOAD_PROJECTION: {"operation": row[8], "guid": row[9], "revision": int(row[10]),
                                 "rounds": int(row[13]), "reserve": int(row[14]),
                                 "clip": None if row[15] == "-" else row[15]}}
@@ -141,10 +142,18 @@ async def project_ordinary_reload(client, visit, operation, revision, weapon):
     ammo, stacks, *previous = reload_transfer(weapon)
     token = uuid.UUID(client.invite["character_id"]).hex
     barrel = "loki" if weapon["status"] == "underbarrel_equipped" else "primary"
-    result = await client.bridge.command(
+    arguments = (
         RELOAD_PROJECT, area, session, epoch, token, pawn, operation, guid, ammo, barrel, str(revision),
         *(str(weapon[key]) for key in ("before", "after", "reserve_before", "reserve_after")),
-        stacks, *previous, timeout=1.5, update_status=False)
+        stacks, *previous,
+    )
+    try:
+        result = await client.bridge.command(*arguments, timeout=1.5, update_status=False)
+    except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+        if visit != client.stock_interaction_scope() or client.last_game.get("save_scope") != token:
+            return None
+        # A replay returns the exact verified receipt without another ammo update.
+        result = await client.bridge.command(*arguments, timeout=1.5, update_status=False)
     if visit != client.stock_interaction_scope():
         return None
     proof = result.get(RELOAD_PROJECTION)

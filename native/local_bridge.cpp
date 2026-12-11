@@ -4854,6 +4854,14 @@ namespace
                 projection.returned_guid = fields[19];
                 projection.returned_row = fields[20];
             }
+            // Match the whole command except its local mailbox ticket and verb.
+            std::string receipt_key;
+            for (const auto value : fields.subspan(2))
+            {
+                receipt_key.append(value);
+                receipt_key.push_back('\t');
+            }
+            projection.receipt_key = receipt_key;
             error = items::project_ordinary_reload(world, projection);
             if (error.empty())
                 clip = silverfish::native_guest_reload_view::play(world, fields[4], fields[2], fields[6],
@@ -4868,9 +4876,10 @@ namespace
             append_status_field(reply, value);
         }
         reply.append("\t").append(fields[11]);
-        if (error.empty())
+        if (error.empty() || error == items::reload_projection_replayed)
         {
-            reply.append("\taccepted\tstock guest ammunition projected\t");
+            reply.append(error.empty() ? "\taccepted\tstock guest ammunition projected\t" :
+                                         "\taccepted\tstock guest ammunition already projected\t");
             reply.append(fields[13]).append("\t").append(fields[15]).push_back('\t');
             append_status_field(reply, clip.empty() ? "-" : clip);
         }

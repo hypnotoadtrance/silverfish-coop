@@ -2589,7 +2589,9 @@ namespace
     {
         std::string session, visit, scope;
         std::uint64_t revision{};
-        Unreal::FWeakObjectPtr connection, pawn;
+        Unreal::FWeakObjectPtr connection, pawn, save;
+        std::string receipt_key;
+        bool verified{};
     };
     thread_local ReloadRevision projected_reload;
 
@@ -8369,7 +8371,7 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     const bool switched = !projection.previous_ammo.empty();
     const auto previous_rounds = switched ? projection.previous_rounds : projection.rounds_before;
     if (!Unreal::IsInGameThreadRaw() || projection.revision == 0 || projection.revision >= (1ULL << 53) ||
-        previous_rounds < 0 || previous_rounds > 4096 || projection.rounds_after > 4096 ||
+        projection.receipt_key.empty() || previous_rounds < 0 || previous_rounds > 4096 || projection.rounds_after > 4096 ||
         (switched && (projection.rounds_before != 0 || projection.previous_ammo == projection.ammo_class ||
             (previous_rounds == 0 ? projection.returned_guid != "-" || projection.returned_row != "-"
                                   : projection.returned_guid.empty() || projection.returned_row.empty()))) ||
@@ -8391,8 +8393,14 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     if (!visit || snapshot->pawns.front().name != projection.pawn) return wrong_owner;
     if (projected_reload.session == projection.session && projected_reload.visit == projection.visit &&
         projected_reload.scope == projection.scope && projected_reload.connection.Get() == snapshot->server_connection &&
-        projected_reload.pawn.Get() == snapshot->pawns.front().actor && projection.revision <= projected_reload.revision)
+        projected_reload.pawn.Get() == snapshot->pawns.front().actor && projected_reload.save.Get() == visit->save &&
+        projection.revision <= projected_reload.revision)
+    {
+        if (projected_reload.verified && projection.revision == projected_reload.revision &&
+            projected_reload.receipt_key == projection.receipt_key)
+            return reload_projection_replayed;
         return "guest_reload_projection_stale";
+    }
 
     Context context;
     context.world = world;
@@ -8502,7 +8510,8 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     // All writes and stock readback run in the same world turn. Retire this
     // revision before stock callbacks so a reentrant submit cannot debit twice.
     projected_reload = {std::string{projection.session}, std::string{projection.visit},
-        std::string{projection.scope}, projection.revision, snapshot->server_connection, context.pawn};
+        std::string{projection.scope}, projection.revision, snapshot->server_connection, context.pawn, context.save,
+        std::string{projection.receipt_key}};
     if (switched)
     {
         if (!select_stock_round(actor, ammo, *round, projection.underbarrel)) return wrong_weapon;
@@ -8539,7 +8548,11 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
             mounted_ammo(actor) == ammo && ordinary_magazine_payload(receiver_profile, context, after, receiver) &&
             (!switched || mounted_payload_matches(receiver, after)) &&
             (!projection.underbarrel || (after.ammo->GetPropertyValueInContainer(after.item) == primary_before &&
-                saved_magazine_round(loki_magazine, context.weapon, after, true) == round))) return {};
+                saved_magazine_round(loki_magazine, context.weapon, after, true) == round)))
+        {
+            if (projected_reload.receipt_key == projection.receipt_key) projected_reload.verified = true;
+            return {};
+        }
 
         // Restore both stock stores only while the same detached save and slot
         // still own the staged values. A replacement visit is never touched.

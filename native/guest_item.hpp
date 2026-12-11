@@ -256,7 +256,10 @@ namespace silverfish::native_guest_item
         std::span<const ReloadAmmoDebit> stacks;
         std::string_view previous_ammo{}, returned_guid{}, returned_row{};
         std::int32_t previous_rounds{};
+        std::string_view receipt_key{};
     };
+
+    inline constexpr std::string_view reload_projection_replayed = "guest_reload_projection_already_applied";
 
     // Apply one authenticated stock reload settlement to the selected guest save.
     std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);

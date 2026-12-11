@@ -683,6 +683,46 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                         native_guest_weapon.RELOAD_PROJECT, OBSERVATORY, session, epoch, character.hex, pawn,
                         operation, guid, *projection, timeout=1.5, update_status=False)
 
+    async def test_local_reload_receipt_loss_retries_without_requesting_more_ammo(self):
+        session, epoch, character = "a" * 32, "b" * 32, uuid.UUID(hex="c" * 32)
+        pawn, guid, stack = "Player_FP_C guest", "D" * 32, "E" * 32
+        ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
+        operation = "f" * 32
+        weapon = {"map": OBSERVATORY, "guid": guid, "status": "equipped", "before": 7, "after": 8,
+                  "reserve_before": 9, "reserve_after": 8, "transfer": f"same@{ammo}@{stack},9,8"}
+        for outcome in ("lost", "moved", "refused"):
+            with self.subTest(outcome=outcome):
+                request = AsyncMock(return_value={"ok": True, "native_guest_weapon": weapon})
+                client = self.guest(request)
+                client.invite["character_id"] = str(character)
+                client.transport.connected = client.transport.game_access = True
+                client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
+                client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}},
+                                    "save_scope": character.hex, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+                client.guest_inventory_bootstrap.hydrated = client.guest_inventory_bootstrap.visit(client)
+                proof = {"operation": operation, "guid": guid, "revision": 1, "rounds": 8, "reserve": 8, "clip": None}
+
+                async def lose_reply(*args, **options):
+                    if client.bridge.command.await_count == 1:
+                        if outcome == "refused":
+                            raise RuntimeError("guest_reload_projection_weapon_changed")
+                        if outcome == "moved":
+                            client.zone_epoch = "1" * 32
+                        raise TimeoutError("the game applied the ammo change but its reply was lost")
+                    return {native_guest_weapon.RELOAD_PROJECTION: proof}
+
+                client.bridge.command = AsyncMock(side_effect=lose_reply)
+                result = await client.gameplay_action(native_guest_weapon.RELOAD, operation, f"{guid}@{epoch}")
+                request.assert_awaited_once()
+                if outcome != "lost":
+                    client.bridge.command.assert_awaited_once()
+                    self.assertNotIn(native_guest_weapon.RELOAD_PROJECTION, result)
+                else:
+                    self.assertEqual(result[native_guest_weapon.RELOAD_PROJECTION], proof)
+                    attempts = client.bridge.command.await_args_list
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(attempts[0].args, attempts[1].args)
+
     async def test_slow_snapshot_does_not_hold_guest_input_loop_or_start_duplicate(self):
         release = asyncio.Event()
 
