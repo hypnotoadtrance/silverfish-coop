@@ -37,7 +37,7 @@ Prior playtests confirmed ordinary Steam invites and Public discovery, Steam ava
 
 ## Compatibility with game updates and content mods
 
-Use matching content mods on all PCs. Try joining while the host is on a mounted map. The guest should get a missing-content message when the map is absent and join with the same character once it is installed. With matching content, test a streamed pickup, a stock-derived door or breakable, and a custom quest from acceptance through reward. Use hyphenated actor names if the pack supplies them. Include any custom NPCs, acid pools, or electrodes the route crosses. Custom quest formats and scripts that directly change actors still need coverage. [Compatibility evidence](NATIVE-INTEGRATION.md#private-package-without-lua)
+Use matching content mods on all PCs. Try joining while the host is on a mounted map. The guest should get a missing-content message when the map is absent and join with the same character once it is installed. With matching content, test a streamed pickup, a stock-derived door or breakable, and a custom quest from acceptance through reward. Use hyphenated actor names if the pack supplies them. If the pack supplies a bed in a streamed room with a hyphenated name, rest there and verify that scripted return or party recovery uses the saved bed. Include any custom NPCs, acid pools, or electrodes the route crosses. Custom quest formats and scripts that directly change actors still need coverage. [Compatibility evidence](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 ## Report a bug
 
