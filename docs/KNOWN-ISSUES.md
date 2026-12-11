@@ -6,7 +6,7 @@ Use the same release candidate on every PC. Campaigns from before **rc-ad3c9da**
 
 | Area | Status |
 | --- | --- |
-| Steam setup and recovery | Ordinary Steam invites and Public discovery worked in playtests. The stock-integrated menus, passwordless entry, simultaneous character creation, and restart recovery need a separate-PC retest. Isolated checks recovered a finished character draft after rehosting and verified the stock guest restart. |
+| Steam setup and recovery | Ordinary Steam invites and Public discovery worked in playtests. The stock-integrated menus, passwordless entry, simultaneous character creation, and restart recovery need a separate-PC retest. Isolated checks verified the stock guest restart, finished drafts after rehosting, and invite retries after temporary Steam entry failures. |
 | Three-player trading | The earlier Steam host crash occurred in an animation worker while players traded. The actor and asset remain unknown. Isolated runs verified contested trade, guest rejoin, and reload playback during equipment changes. A timing guard now checks the stock animation attachment before enabling playback. |
 | Combat and avatar state | Isolated checks verified Friendly Fire, stock reload, and guest hits. Recheck the same weapons on both guests, equipped items on the host avatar, and hurt feedback on the player who took damage. |
 | Performance | Isolated Depot and Crossroads runs held about 20 network heartbeats per second. The 100 ms response target, receive spikes, and rendered frame pacing still need measurements on separate Steam PCs. Packaged replays reduced full world snapshots on join, baseline reset, and delayed retries. [Timing capture](PLAYING-COOP.md#network-timing) |
