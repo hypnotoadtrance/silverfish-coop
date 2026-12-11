@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tests.test_party_members import connection, snapshot
-from tools.silverfish import native_host_save, native_resident_wipe, party, runtime
+from tools.silverfish import native_host_save, native_resident_wipe, native_trade_screen, party, runtime
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
@@ -257,6 +257,55 @@ class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
         transport.abort_guest_route.assert_not_awaited()
         host.control.event.assert_any_call("native_guest_bind_receipt_recovered", character_id=member.character_id,
                                            pawn=second["pawn"], command_id=bridge.command.await_args.kwargs["command_id"])
+
+    async def test_trade_seat_releases_while_the_disconnected_native_connection_remains(self):
+        for intentional in (True, False):
+            with self.subTest(intentional=intentional), TemporaryDirectory() as scratch:
+                directory = Path(scratch)
+                with CampaignStore(directory) as store:
+                    host = MultiHost(store, Mock(), "build", None, "127.0.0.1", 0, False, None,
+                                     native_backend="cpp", native_events=True, native_guest=True, authored_zones=True,
+                                     verify_native_roster=True, persist_native_guest=True, native_profile=directory,
+                                     max_guests=2)
+                    first, second = map(connection, (1, 2))
+                    save = "7" * 32
+
+                    def frame(sequence, *rows):
+                        result = snapshot(sequence, *rows, map_name=OBSERVATORY)
+                        result[runtime.NATIVE_RESIDENT_HOST_STATUS] = True
+                        result["save_scope"] = save
+                        return result
+
+                    host.observe_host_frame(frame(1))
+                    guests = []
+                    for index, name in enumerate(("Scout", "Cook"), start=1):
+                        invite = dict(store.issue_invitation(name, name), protocol_version=PROTOCOL, game_build="build")
+                        self.assertTrue(host.admit(invite)["accepted"])
+                        host.observe_host_frame(frame(index + 1, *(first, second)[:index]))
+                        host.members.mark_ready(invite["guest_id"], host.members.observe(host.last_game).assignment)
+                        guests.append(host.members.get(invite["guest_id"]))
+
+                    departing, remaining = guests
+                    host.members.disconnect(departing.guest_id, intentional=intentional)
+                    current = frame(4, first, second)
+                    if not intentional:
+                        del current["pawns"][departing.role]
+                    bridge = Mock(snapshot=Mock(return_value=current), command=AsyncMock())
+                    transport = Mock(release_guest=AsyncMock())
+                    revision = store.revision
+
+                    await host.observe(bridge, transport)
+                    await host.observe(bridge, transport)
+
+                    bridge.command.assert_awaited_once_with(
+                        native_trade_screen.PRESENCE, OBSERVATORY, first["pawn"], save, first["connection"],
+                        "release", timeout=.25, update_status=False, skip_if_busy=True)
+                    self.assertEqual(host.released_trade_seats, {departing.guest_id: departing.binding})
+                    self.assertEqual(departing.binding.connection, first["connection"])
+                    self.assertEqual(remaining.binding.connection, second["connection"])
+                    self.assertIsNone(remaining.disconnected_at)
+                    self.assertEqual(store.revision, revision)
+                    transport.release_guest.assert_not_awaited()
 
     async def test_attachment_failure_aborts_only_the_joining_guest(self):
         failed = SimpleNamespace(guest_id="peer1", character_id="scout", role="guest", ready=False, disconnected_at=None)

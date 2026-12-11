@@ -472,8 +472,11 @@ class MultiHost(Host):
         participants = self.members.match_pawns(self.last_game)
         for member in self.members.members:
             observation = participants.get(member.role)
+            if member.ready and member.disconnected_at is not None and member.binding is not None:
+                # The stock command checks the exact seat. Pawn telemetry can
+                # disappear before the old connection releases its trade window.
+                await self._release_disconnected_trades(bridge, member, member.binding)
             if observation and member.ready and member.disconnected_at is not None:
-                await self._release_disconnected_trades(bridge, member, observation.binding)
                 await self.retain_disconnected_guest(bridge, member.guest_id, member.character_id, observation.binding.pawn)
                 await self._release_replaced_game_route(transport, member)
             if observation and not member.ready and member.disconnected_at is None:
@@ -489,14 +492,15 @@ class MultiHost(Host):
 
     async def _release_disconnected_trades(self, bridge, member, binding):
         game = self.last_game
-        save = game.get("save_scope")
+        area, save = game.get("map"), game.get("save_scope")
         departure = member.disconnected_at
-        if (not self.resident_native_host or self.transitioning or self.stopping or not save
+        if (not self.resident_native_host or self.transitioning or self.stopping
+                or game.get("state") != "hosting" or not area or not save
                 or departure is None or member.binding != binding
                 or self.released_trade_seats.get(member.guest_id) == binding):
             return
         try:
-            await bridge.command(native_trade_screen.PRESENCE, game["map"], binding.pawn, save, binding.connection,
+            await bridge.command(native_trade_screen.PRESENCE, area, binding.pawn, save, binding.connection,
                                  "release", timeout=.25, update_status=False, skip_if_busy=True)
         except (OSError, RuntimeError, ValueError):
             return  # A still-bound, disconnected seat is checked again on the next observation.

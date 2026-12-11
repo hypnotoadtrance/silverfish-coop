@@ -31,7 +31,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         binding = Assignment("guest", "character", "d1", "c1", "stock connection", "controller", "stock pawn")
         member = SimpleNamespace(guest_id="guest", binding=binding, disconnected_at=10.)
         save = "a" * 32
-        host = SimpleNamespace(last_game={"map": GUNSMITH, "save_scope": save}, resident_native_host=True,
+        host = SimpleNamespace(last_game={"map": GUNSMITH, "save_scope": save, "state": "hosting"},
+                               resident_native_host=True,
                                transitioning=False, stopping=False, released_trade_seats={}, members={"guest": member})
 
         async def disconnect_again(*args, **kwargs):
