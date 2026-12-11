@@ -45,6 +45,15 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
         award = "\t".join(ITEM.values())
         proof = f"{header}\nfailure\t-7\t-15\t-180\n{award}\n"
         self.assertEqual(sealed.parse_reply(proof, command), self.receipt)
+        recover = (command[0], sealed.RECOVER, *command[2:])
+        with self.assertRaises(LocalCommandReplyUnavailable):
+            sealed.parse_reply(proof, recover)
+        self.assertEqual(sealed.parse_reply(proof + "current-wallet\t20\n", recover),
+                         {**self.receipt, "current_wallet": 20})
+        scoped = header.rsplit("\t", 1)[0] + "\t" + sealed.SCOPE_UNAVAILABLE + "\n"
+        with self.assertRaises(LocalCommandReplyUnavailable):
+            sealed.parse_reply(scoped, recover)
+        self.assertEqual(sealed.parse_reply(scoped, command), {"status": sealed.SCOPE_UNAVAILABLE})
         for altered in (proof.replace(HOST, GUEST), proof.replace(AWARD, SOURCE), proof + award + "\n",
                         proof.replace("\t-7\t", "\t1\t")):
             with self.assertRaises((ValueError, RuntimeError)):
@@ -147,6 +156,37 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
             self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY), self.receipt)
         self.assertEqual([call.args[0] for call in self.bridge.command.await_args_list],
                          [sealed.ACTION, sealed.RECOVER, sealed.ACTION])
+
+    async def test_uncertain_guest_open_recovers_without_the_original_pawn(self):
+        self.bridge.local_bridge = object()
+        self.bridge.resident_sealed_host_inputs = Mock(return_value=[])
+        self.bridge.command.side_effect = [
+            LocalCommandReplyUnavailable(), LocalCommandReplyUnavailable(), LocalCommandReplyUnavailable(),
+            {"status": "guest_missing_contact_package_refused_scope"}, {**self.receipt, "current_wallet": 20},
+        ]
+        scope = SAVE, BLACK_MARKET, HOST
+        with self.assertRaisesRegex(party.RuleError, sealed.REPLY_UNAVAILABLE):
+            await self.packages._resolve(self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY)
+        self.assertTrue(self.packages.pending)
+        self.assertNotIn(sealed.QUEST, self.host.party.get("native_quests", {}))
+        with self.assertRaisesRegex(party.RuleError, sealed.REPLY_UNAVAILABLE):
+            await self.packages._resolve(self.host, self.bridge, scope, "host", HOST, "f" * 32, BODY)
+        self.host.roles = lambda: {"host": "host"}
+        for expected_pending in (True, False):
+            self.packages.unverified.retry_at = 0.
+            await self.packages.poll_host(self.host, self.bridge)
+            self.assertEqual(self.packages.pending, expected_pending)
+        calls = self.bridge.command.await_args_list
+        self.assertEqual([call.args[0] for call in calls], [sealed.ACTION, *([sealed.RECOVER] * 4)])
+        self.assertEqual({call.args[1:] for call in calls}, {calls[0].args[1:]})
+        self.assertEqual({call.kwargs["command_id"] for call in calls}, {calls[0].kwargs["command_id"]})
+        self.assertEqual(self.host.party["economy"]["wallet"], 20)
+        self.assertEqual(self.host.party["native_quests"][sealed.QUEST]["wallet"], -15)
+        self.assertEqual(self.host.party["players"][CHARACTER]["quest_xp"], 1)
+        self.assertEqual(await self.packages._resolve(
+            self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY), {**self.receipt, "current_wallet": 20})
+        self.assertEqual(self.bridge.command.await_count, 5)
+        self.host.checkpoint_native.assert_not_awaited()
 
     async def test_intervening_open_keeps_receipt_and_rejects_changed_replay(self):
         scope = SAVE, BLACK_MARKET, HOST

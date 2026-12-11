@@ -7676,12 +7676,12 @@ namespace
         if (!claim_native_command(ticket, NativeCommand::resident_sealed_package, fields.size() == 10)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const bool recovering = fields[1] == "native-resident-sealed-package-recover";
-        items::SealedResult result{recovering ? "guest_missing_contact_package_refused_receipt_unavailable"
-                                             : "guest_missing_contact_package_refused_scope"};
+        items::SealedResult result{"guest_missing_contact_package_refused_scope"};
+        std::optional<int> current_wallet;
         struct Receipt
         {
-            RC::Unreal::FWeakObjectPtr world, pawn, save;
-            std::string scope, operation, guid, count, confirmed;
+            RC::Unreal::FWeakObjectPtr world, save;
+            std::string scope, pawn, character, operation, guid, count, confirmed;
             items::SealedResult result;
         };
         static thread_local std::deque<Receipt> receipts;
@@ -7693,8 +7693,27 @@ namespace
                 current->map == fields[3] && current->roster && current->connection && !current->connection->pawns.empty())
             {
                 const auto& local = current->connection->pawns.front();
+                std::erase_if(receipts, [&](const Receipt& row) {
+                    return row.world.Get() != world || row.scope != fields[2];
+                });
+                const auto matching = std::ranges::find_if(receipts, [&](const Receipt& row) {
+                    return row.pawn == fields[4] && row.character == fields[5] && row.operation == fields[6];
+                });
+                const auto read = [&]() -> items::SealedResult {
+                    return matching->guid == fields[7] && matching->count == fields[8] && matching->confirmed == fields[9]
+                        ? matching->result : items::SealedResult{"guest_missing_contact_package_refused_operation_conflict"};
+                };
                 RC::Unreal::UObject *pawn{}, *recipient{};
-                if (fields[5] == "host" && fields[4] == local.name)
+                if (recovering)
+                {
+                    // The receipt identified the exact owner before the mutation.
+                    // Reading it does not need the old pawn to remain attached.
+                    result = matching == receipts.end()
+                        ? items::SealedResult{"guest_missing_contact_package_refused_receipt_unavailable"} : read();
+                    if (result.status == "used")
+                        if (const auto wallet = wallets::Wallet::read_balances(local.save)) current_wallet = wallet->cash;
+                }
+                else if (fields[5] == "host" && fields[4] == local.name)
                 {
                     pawn = local.actor;
                     recipient = local.save;
@@ -7709,26 +7728,20 @@ namespace
                         recipient = guests::find_live(*roster, local.save, current->scope, fields[5], fields[4]);
                     }
                 }
-                if (pawn && recipient && (fields[5] == "host" || recipient != local.save))
+                if (!recovering && pawn && recipient && (fields[5] == "host" || recipient != local.save))
                 {
-                    std::erase_if(receipts, [&](const Receipt& row) {
-                        return row.world.Get() != world || row.scope != fields[2] || !row.pawn.Get() || !row.save.Get();
-                    });
-                    const auto matching = std::ranges::find_if(receipts, [&](const Receipt& row) {
-                        return row.pawn.Get() == pawn && row.save.Get() == recipient && row.operation == fields[6];
-                    });
                     if (matching != receipts.end())
                     {
-                        result = matching->guid == fields[7] && matching->count == fields[8] && matching->confirmed == fields[9] ?
-                            matching->result : items::SealedResult{"guest_missing_contact_package_refused_operation_conflict"};
+                        if (matching->save.Get() == recipient) result = read();
                     }
-                    else if (!recovering)
+                    else
                     {
                         result = items::open_resident_sealed_package(pawn, recipient, local.save, fields[7], *count, fields[9] == "1");
                         if (result.status == "used" || result.status.starts_with("mutation_unverified_"))
                         {
                             if (receipts.size() >= 32) receipts.pop_front();
-                            receipts.push_back({world, pawn, recipient, std::string{fields[2]}, std::string{fields[6]},
+                            receipts.push_back({world, recipient, std::string{fields[2]}, std::string{fields[4]},
+                                std::string{fields[5]}, std::string{fields[6]},
                                 std::string{fields[7]}, std::string{fields[8]}, std::string{fields[9]}, result});
                         }
                     }
@@ -7742,6 +7755,8 @@ namespace
             append_loot_columns(reply, {"failure", "-7", std::to_string(result.wallet), std::to_string(result.reputation)});
             for (const auto& item : result.awards)
                 append_loot_columns(reply, {item.guid, item.class_path, item.text});
+            if (current_wallet)
+                append_loot_columns(reply, {"current-wallet", std::to_string(*current_wallet)});
         }
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }

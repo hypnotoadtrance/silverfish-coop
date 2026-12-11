@@ -1022,6 +1022,8 @@ class Host:
             raise party.RuleError(native_finite_shop.PENDING)
         if getattr(self, "pending_board_contract", None) is not None:
             raise party.RuleError(native_board_contract.PENDING)
+        if (packages := getattr(self, "resident_sealed_packages", None)) and packages.pending:
+            raise party.RuleError(native_sealed_package.REPLY_UNAVAILABLE)
         if (barter := getattr(self, "resident_barter", None)) and barter.pending:
             raise party.RuleError(native_resident_barter.PENDING)
         # The live claim may already have copied the items while its ledger receipt is pending.
