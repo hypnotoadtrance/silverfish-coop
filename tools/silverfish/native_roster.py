@@ -239,7 +239,6 @@ class RosterEnrollment:
         self._next_id += 1
         reservation = Reservation(self._next_id, guest_id, character_id, current.driver)
         self._pending = _Pending(reservation, current.sequence)
-        self._departures.pop(guest_id, None)
         return EnrollmentResult("reserved", "ready_for_relay", reservation)
 
     def observe(self, game: dict | None, *, disconnected_guests: frozenset[str] = frozenset()) -> EnrollmentResult:
@@ -282,6 +281,9 @@ class RosterEnrollment:
 
         binding = Assignment(reservation.guest_id, reservation.character_id, current.driver, key,
                              connection.name, connection.controller, connection.pawn)
+        # A reservation can end before Unreal connects, for example when the
+        # guest lacks a map. Retire the old proof only once a new seat binds.
+        self._departures.pop(binding.guest_id, None)
         self._assignments[binding.guest_id] = binding
         self._pending = None
         return EnrollmentResult("bound", "new_connection_verified", reservation, binding, departed=departed)

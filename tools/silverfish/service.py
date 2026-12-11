@@ -628,8 +628,8 @@ class Host:
             self.control.event("guest_runtime_replacement_pending", **proof)
         return {"accepted": False, "reason": NATIVE_RUNTIME_RETIRING}
 
-    def report_guest_runtime_retired(self, guest_id: str) -> None:
-        if self.enrollment:
+    def report_guest_runtime_retired(self, guest_id: str, *, keep_departure=False) -> None:
+        if self.enrollment and not keep_departure:
             self.enrollment.clear_departure(guest_id)
         self.guest_disconnect_retention_failures.pop(guest_id, None)
         if proof := self.guest_runtime_replacements.pop(guest_id, None):
@@ -733,7 +733,7 @@ class Host:
         if not active["resumed"]:
             self.guest_pawn = None
         if previous and runtime.get("rotate_game_route"):
-            self.report_guest_runtime_retired(request["guest_id"])
+            self.report_guest_runtime_retired(request["guest_id"], keep_departure=True)
         else:
             self.guest_runtime_replacements.pop(request["guest_id"], None)
             self.guest_disconnect_retention_failures.pop(request["guest_id"], None)

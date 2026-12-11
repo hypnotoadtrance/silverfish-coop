@@ -310,6 +310,49 @@ class RuntimeAdmissionTests(unittest.TestCase):
 
 
 class QualifiedRuntimeDepartureTests(unittest.TestCase):
+    def test_abandoned_reservations_keep_a_verified_native_departure_for_the_next_runtime(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        host = MultiHost(store, Mock(), "build", None, "127.0.0.1", 0, False, None, max_guests=2,
+                         native_backend="cpp", native_events=True, native_guest=True, verify_native_roster=True,
+                         persist_native_guest=True, native_profile=object())
+        first = dict(store.issue_invitation("Guest", "Scout"), game_build="build", protocol_version=PROTOCOL,
+                     runtime_id="a" * 32)
+        guest_id = first["guest_id"]
+        host.last_game = snapshot(1)
+        self.assertTrue(host.admit(first)["accepted"])
+        host.last_game = snapshot(2, connection(1))
+        original = host.members.observe(host.last_game).assignment
+        host.members.mark_ready(guest_id, original)
+        lease = host.members.get(guest_id).lease_id
+        host.disconnected(guest_id)
+        host.last_game = snapshot(3)
+        host.members.observe(host.last_game)
+        host.last_seen = time.monotonic()
+        self.assertTrue(host.enrollment.departure_current(guest_id, first["character_id"], host.last_game))
+
+        for index, runtime_id in enumerate(("a" * 32, "b" * 32, "c" * 32), 4):
+            request = dict(first, runtime_id=runtime_id)
+            admitted = host.admit(request)
+            self.assertTrue(admitted["accepted"], admitted)
+            self.assertTrue(admitted["resumed"])
+            self.assertEqual(admitted.get("rotate_game_route", False), runtime_id != first["runtime_id"])
+            self.assertEqual(host.members.get(guest_id).lease_id, lease)
+            self.assertFalse(host.enrollment.departure_current(guest_id, first["character_id"], host.last_game))
+            if index < 6:
+                # Admission stopped before Unreal entered the world.
+                host.disconnected(guest_id)
+                self.assertIsNone(host.enrollment.pending)
+                host.last_game = snapshot(index)
+                host.members.observe(host.last_game)
+                host.last_seen = time.monotonic()
+
+        host.last_game = snapshot(6, connection(2))
+        rebound = host.members.observe(host.last_game).assignment
+        self.assertEqual(rebound.character_id, first["character_id"])
+        self.assertEqual(rebound.connection_id, "c2")
+        self.assertFalse(host.enrollment.departure_current(guest_id, first["character_id"], host.last_game))
+
     def test_replacement_resumes_before_grace_only_after_qualified_departure(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))

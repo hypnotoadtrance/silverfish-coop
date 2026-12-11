@@ -86,7 +86,7 @@ class MultiHost(Host):
         member = admitted.member
         member.runtime_id = request.get("runtime_id")
         if previous and runtime.get("rotate_game_route"):
-            self.report_guest_runtime_retired(member.guest_id)
+            self.report_guest_runtime_retired(member.guest_id, keep_departure=True)
             member.spawn_near_host = True
         else:
             self.guest_runtime_replacements.pop(member.guest_id, None)
