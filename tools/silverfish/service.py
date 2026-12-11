@@ -7502,6 +7502,7 @@ class Client:
         self.weather_lightning = native_weather_view.LightningPlayback()
         self.storm_ambience = native_storm_ambience.Projection()
         self.world_view_cursor = None
+        self.resident_world_view_job = None
         self.world_view_projected_at = 0.0
         self.anomaly_playback = native_anomaly_effects.Playback()
         self.acid_pool_playback = native_anomaly_effects.AcidPoolPlayback()
@@ -9465,14 +9466,22 @@ class Client:
                         self.next_resident_switch_projection = time.monotonic() + 0.5
                         self.control.event("native_stock_switch_projection_deferred", reason=str(error))
             host_world = self.gameplay.get("host_world", {})
-            if (host_world.get("native_world_view") and visit is not None and self.stock_interaction_scope() == visit
-                    and now >= self.next_resident_weather_projection):
+            local_world_view = self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is True
+            view_idle = self.resident_world_view_job is None or self.resident_world_view_job[1].done()
+            if (view_idle and host_world.get("native_world_view") and visit is not None
+                    and self.stock_interaction_scope() == visit and now >= self.next_resident_weather_projection):
                 try:
-                    await self.project_weather(host_world)
+                    if local_world_view:
+                        await self.project_weather(host_world, apply_view=False)
+                    else:
+                        await self.project_weather(host_world)
                 except (OSError, RuntimeError, ValueError) as error:
                     if self.stock_interaction_scope() == visit:
                         self.next_resident_weather_projection = time.monotonic() + 0.5
                         self.control.event("native_weather_projection_deferred", reason=str(error))
+            # A completed world update can supply the stock cue bindings. Let
+            # those cues finish before queueing another periodic world update.
+            await self.poll_resident_world_view(visit if local_world_view else None)
             if visit is not None and self.stock_interaction_scope() == visit and time.monotonic() - self.gameplay_seen < 3:
                 if self.guest_clock:
                     try:
@@ -9570,11 +9579,49 @@ class Client:
         if self.bridge.local_bridge is None and self.invite.get("native_loot_input"):
             await self.crate_lids.sync(self)
 
-    async def project_weather(self, world) -> None:
+    async def cancel_resident_world_view(self) -> None:
+        pending, self.resident_world_view_job = self.resident_world_view_job, None
+        if pending is not None:
+            task = pending[1]
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def poll_resident_world_view(self, scope) -> None:
+        save = self.last_game.get("save_scope")
+        binding = (scope, save) if scope is not None and save is not None else None
+        if self.resident_world_view_job is not None:
+            running, task = self.resident_world_view_job
+            if running != binding:
+                await self.cancel_resident_world_view()
+            elif task.done():
+                self.resident_world_view_job = None
+                await task
+            else:
+                return
+        if (binding is None or self.stock_interaction_scope() != scope
+                or time.monotonic() < self.next_resident_weather_projection
+                or self.pending_world_view(scope) is None):
+            return
+        self.resident_world_view_job = binding, asyncio.create_task(self.project_resident_world_view(*binding))
+
+    async def project_resident_world_view(self, scope, save) -> None:
+        if (self.stock_interaction_scope() != scope or self.last_game.get("save_scope") != save
+                or self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is not True):
+            return
+        try:
+            await self.project_world_view(resident_save=save)
+        except (OSError, RuntimeError, ValueError) as error:
+            if self.stock_interaction_scope() == scope and self.last_game.get("save_scope") == save:
+                self.next_resident_weather_projection = time.monotonic() + 0.5
+                self.control.event("native_weather_projection_deferred", reason=str(error))
+
+    async def project_weather(self, world, *, apply_view=True) -> None:
         scope = self.stock_interaction_scope()
         if scope is None:
             return
-        await self.project_world_view()
+        if apply_view:
+            await self.project_world_view()
         if self.stock_interaction_scope() != scope:
             return
         lightning = await self.weather_lightning.sync(
@@ -9598,32 +9645,40 @@ class Client:
         if self.stock_interaction_scope() == scope:
             self.last_game = sirens
 
-    async def project_world_view(self) -> None:
+    def pending_world_view(self, scope):
+        if time.monotonic() - self.gameplay_seen >= 2:
+            return None
+        frame = self.gameplay.get("host_world", {}).get("native_world_view")
+        if not isinstance(frame, dict) or frame.get("map") != scope[2] or frame.get("mode") != "sample":
+            return None
+        sequence = frame.get("sequence")
+        if (type(sequence) is not int or not 0 < sequence < 2**53
+                or self.world_view_cursor and self.world_view_cursor[0] == scope and self.world_view_cursor[1] >= sequence):
+            return None
+        return frame
+
+    async def project_world_view(self, *, resident_save=None) -> None:
         scope = self.stock_interaction_scope()
-        if scope is None:
+        if scope is None or (frame := self.pending_world_view(scope)) is None:
             return
         _, epoch, area, _ = scope
-        if time.monotonic() - self.gameplay_seen >= 2:
-            return
-        frame = self.gameplay.get("host_world", {}).get("native_world_view")
-        if not isinstance(frame, dict) or frame.get("map") != area or frame.get("mode") != "sample":
-            return
         expected_actor = frame.get("actor")
         native_apply = self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is True
         discovered = expected_actor != WORLD_VIEW_ACTORS.get(area)
         if (not native_weather_view.valid_day_actor(area, expected_actor)
                 or (discovered and not native_apply)):
             return
-        sequence = frame.get("sequence")
-        if type(sequence) is not int or not 0 < sequence < 2**53:
-            return
-        if self.world_view_cursor and self.world_view_cursor[0] == scope and self.world_view_cursor[1] >= sequence:
-            return
+        sequence = frame["sequence"]
         prior = self.last_game.get("native_world_view", {})
         same_view = (prior.get("map"), prior.get("actor"), prior.get("epoch")) == (area, expected_actor, epoch)
         if same_view and prior.get("sequence", 0) >= sequence:
             self.world_view_cursor = scope, prior["sequence"]
             return
+
+        def current_binding():
+            return (self.stock_interaction_scope() == scope
+                    and (resident_save is None or self.last_game.get("save_scope") == resident_save))
+
         keys = ("game_seconds", "pitch", "yaw", "roll", "sun_x", "sun_y", "sun_z", "sun_intensity")
         numeric = [frame.get(key) for key in keys]
         sky = [frame.get(key) for key in ("sky_r", "sky_g", "sky_b")]
@@ -9669,12 +9724,12 @@ class Client:
                                                            native_weather_view.COMPONENTS_UNAVAILABLE)
             if str(error) != native_weather_view.ALREADY_OBSERVED and not unavailable:
                 raise
-            if self.stock_interaction_scope() == scope:
+            if current_binding():
                 # A streamed controller or its scene may still be loading.
                 # An expired lease may also leave a sample we've already seen.
                 self.world_view_cursor = scope, sequence
             return
-        if self.stock_interaction_scope() != scope:
+        if not current_binding():
             return
         proof = snapshot.get("native_world_view", {})
         weather_verified = proof.get("weather_verified") is True and all(
@@ -9688,8 +9743,18 @@ class Client:
                 or weather_present and not weather_verified
                 or rain_present and not (proof.get("rain_verified") is True or rain_skipped)):
             raise RuntimeError("The connected guest did not verify the host's rendered world frame")
-        self.last_game = (self.bridge.remember_local_world_view(self.last_game, snapshot)
-                          if "native_world_view_local_scope" in snapshot else snapshot)
+        if "native_world_view_local_scope" in snapshot:
+            sequence_at_reply, reply_pawn = snapshot["native_world_view_local_scope"]
+            if reply_pawn != scope[3]:
+                raise RuntimeError("The resident world view receipt did not match the current guest")
+            # Another gameplay pass may already have read a newer native frame.
+            # Its other state stays current and the verified weather is in the engine.
+            if self.last_game.get("sequence", 0) <= sequence_at_reply:
+                self.last_game = self.bridge.remember_local_world_view(self.last_game, snapshot)
+        elif resident_save is None:
+            self.last_game = snapshot
+        else:
+            raise RuntimeError("The resident world view receipt did not identify its local pawn")
         self.world_view_cursor = scope, sequence
         self.world_view_projected_at = time.monotonic()
 
@@ -11076,6 +11141,7 @@ class Client:
             cleanup.push_async_callback(self.cancel_stock_inventory)
             cleanup.push_async_callback(self.resident_audio.close)
             cleanup.push_async_callback(self.resident_party.close)
+            cleanup.push_async_callback(self.cancel_resident_world_view)
             cleanup.push_async_callback(self.cancel_gameplay_snapshot)
             cleanup.callback(self.update_map_package_check, None)
             cleanup.push_async_callback(stop_background_workers, workers)

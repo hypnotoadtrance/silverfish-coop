@@ -903,7 +903,8 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(
             last_game=game, stock_interaction_scope=lambda: ("session", "visit", frame["map"], "pawn"),
             next_resident_door_projection=0, next_resident_switch_projection=0, next_projection=0,
-            project_resident_stock_doors=AsyncMock(),
+            project_resident_stock_doors=AsyncMock(), resident_world_view_job=None,
+            poll_resident_world_view=AsyncMock(),
             crate_unlock_view=service.native_loot.CrateUnlockView(),
             gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
             placed_pickup_frame=lambda: service.Client.placed_pickup_frame(client),
@@ -916,6 +917,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(service, "project_players", new_callable=AsyncMock) as legacy:
             await service.Client.project_gameplay(client)
         projection.assert_awaited_once_with(client, frame)
+        client.poll_resident_world_view.assert_awaited_once_with(None)
         self.assertIs(client.last_game, projected)
         legacy.assert_not_awaited()
         client.control.event.assert_not_called()

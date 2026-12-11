@@ -1147,6 +1147,101 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         client.weather_sirens.sync.assert_awaited_once()
         client.storm_ambience.sync.assert_awaited_once()
 
+    async def test_resident_world_reply_does_not_hold_gameplay_updates_or_replace_newer_reads(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        actor, epoch = service.WORLD_VIEW_ACTORS[area], uuid.uuid4().hex
+        weather = service.native_weather_view
+        source = dict(map=area, actor=actor, mode="sample", sequence=13, game_seconds=1000, pitch=20, yaw=40, roll=0,
+                      sun_x=0, sun_y=0, sun_z=1, sun_intensity=5, sun_visible=True)
+        pawn, save = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_1", uuid.uuid4().hex
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = object()
+        initial = {"state": "connected", "map": area, "sequence": 9, "pawns": {"local": {"name": pawn}},
+                   "save_scope": save, "native_resident_guest_status": True, weather.LOCAL_CAPABILITY: True}
+        client = self.client(bridge, area, epoch, source, initial)
+        client.guest_inventory_bootstrap = SimpleNamespace(ready=lambda _: True)
+        entered, reply = asyncio.Event(), asyncio.Event()
+        played = []
+
+        async def apply(action, given_epoch, sequence, *_args, **_options):
+            self.assertEqual((action, given_epoch), (weather.LOCAL_APPLY, epoch))
+            reading = dict(source, mode="applied", epoch=epoch, save_unchanged=True)
+            sample = client.last_game["sequence"]
+            if sequence == "13":
+                entered.set()
+                await reply.wait()
+            return {"native_world_view_local_scope": (sample, pawn), "native_world_view": reading}
+
+        async def play(_bridge, _control, game, *_args, **_options):
+            if "native_world_view" in game:
+                played.append(game["native_world_view"]["sequence"])
+            return game
+
+        bridge.command = AsyncMock(side_effect=apply)
+        client.weather_lightning.sync = AsyncMock(side_effect=play)
+        client.resident_avatar_view.sync = AsyncMock()
+        self.addAsyncCleanup(client.cancel_resident_world_view)
+        await asyncio.wait_for(client.project_gameplay(), .5)
+        await asyncio.wait_for(entered.wait(), .5)
+        self.assertEqual(client.resident_avatar_view.sync.await_count, 1)
+        first = client.resident_world_view_job[1]
+        source["sequence"] = 14
+        updated = {**initial, "sequence": 10, "unrelated_update": {"health": 85}}
+        client.last_game = updated
+        await asyncio.wait_for(client.project_gameplay(), .5)
+        self.assertEqual(client.resident_avatar_view.sync.await_count, 2)
+        self.assertIs(client.resident_world_view_job[1], first)
+        self.assertFalse(first.done())
+        bridge.command.assert_awaited_once()
+        self.assertEqual(played, [])
+
+        reply.set()
+        await asyncio.wait_for(first, .5)
+        self.assertIs(client.last_game, updated)
+        self.assertEqual(client.world_view_cursor, (client.stock_interaction_scope(), 13))
+        source["sequence"] = 15
+        await client.project_gameplay()
+        await asyncio.wait_for(client.resident_world_view_job[1], .5)
+        await client.project_gameplay()
+        self.assertEqual([entry.args[2] for entry in bridge.command.await_args_list], ["13", "15"])
+        self.assertEqual(played, [15])
+        self.assertEqual(client.last_game["unrelated_update"], {"health": 85})
+
+    async def test_queued_resident_world_update_cannot_cross_a_save_binding_change(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        actor, epoch = service.WORLD_VIEW_ACTORS[area], uuid.uuid4().hex
+        weather = service.native_weather_view
+        source = dict(map=area, actor=actor, mode="sample", sequence=13, game_seconds=1000, pitch=20, yaw=40, roll=0,
+                      sun_x=0, sun_y=0, sun_z=1, sun_intensity=5, sun_visible=True)
+        pawn, save = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_1", uuid.uuid4().hex
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = object()
+        initial = {"state": "connected", "map": area, "sequence": 9, "pawns": {"local": {"name": pawn}},
+                   "save_scope": save, "native_resident_guest_status": True, weather.LOCAL_CAPABILITY: True}
+        client = self.client(bridge, area, epoch, source, initial)
+        client.guest_inventory_bootstrap = SimpleNamespace(ready=lambda _: True)
+        entered = asyncio.Event()
+
+        async def apply(_action, _epoch, sequence, *_args, **_options):
+            if sequence == "13":
+                entered.set()
+                await asyncio.Future()
+            return {"native_world_view_local_scope": (9, pawn),
+                    "native_world_view": dict(source, mode="applied", epoch=epoch, save_unchanged=True)}
+
+        bridge.command = AsyncMock(side_effect=apply)
+        self.addAsyncCleanup(client.cancel_resident_world_view)
+        await client.poll_resident_world_view(client.stock_interaction_scope())
+        old = client.resident_world_view_job[1]
+        await asyncio.wait_for(entered.wait(), .5)
+        source["sequence"] = 14
+        client.last_game = {**initial, "save_scope": uuid.uuid4().hex}
+        await client.poll_resident_world_view(client.stock_interaction_scope())
+        self.assertTrue(old.cancelled())
+        await asyncio.wait_for(client.resident_world_view_job[1], .5)
+        self.assertEqual(client.last_game["native_world_view"]["sequence"], 14)
+        self.assertEqual(bridge.command.await_count, 2)
+
     async def test_the_fog_density_survives_the_snapshot_and_guest_bridge(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
         actor = service.WORLD_VIEW_ACTORS[area]
