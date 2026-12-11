@@ -11,6 +11,8 @@ from .native_guest_drop_record import valid_id, valid_position
 
 
 KEY = "native_voice"
+REPORT = "voice_events"
+ACK = "voice_events_ack"
 COMMAND = "native-sound-voice"
 RESIDENT_PLAY = "native-resident-voice-play"
 EVENTS = {"hurt", "cough", "gasp", "drown", "death", "stunned"}
@@ -58,33 +60,37 @@ class VoiceQueue:
                 self._add(game, pawn, event, kind, reported=False, replay_on_host=routed_hurt)
 
     def received(self, game, epoch, pawn, events):
-        if not self._qualify(game, epoch) or type(events) is not list or len(events) > LIMIT:
-            return
+        if not self._qualify(game, epoch) or type(events) is not list or not 0 < len(events) <= LIMIT:
+            return None
+        accepted = []
         for entry in events:
-            if type(entry) is list and len(entry) == 2:
-                self._add(game, pawn, *entry, reported=True, replay_on_host=True)
+            if (type(entry) is list and len(entry) == 2
+                    and self._add(game, pawn, *entry, reported=True, replay_on_host=True)):
+                accepted.append(entry[0])
+        return max(accepted) if len(accepted) == len(events) else None
 
     def _add(self, game, pawn, event, kind, *, reported, replay_on_host):
         if type(event) is not int or not 0 < event < 2**53 or not isinstance(kind, str) or kind not in EVENTS:
-            return
+            return False
         key = pawn, reported, event
         if key in self.seen:
-            return
+            return True
         voice = game.get("native_voice_speakers", {}).get(pawn)
         if not voice:
-            return
+            return False
         origin = voice[2] if len(voice) == 3 else next(
             (entry.get("location") for entry in game.get("pawns", {}).values() if entry.get("name") == pawn), None)
         if not valid_position(origin):
-            return
+            return False
         self.seen.append(key)
         now = time.monotonic()
         if now - self.previous.get((pawn, kind), -10) < 0.55:
-            return
+            return True
         self.previous = {key: seen for key, seen in self.previous.items() if now - seen < 3}
         self.previous[pawn, kind] = now
         self.events.append((now + 2.5, pawn, replay_on_host, [uuid.uuid4().hex, kind, *voice[:2], origin]))
         self.revision += 1
+        return True
 
     def frame(self, game, epoch, listener, *, host=False):
         if not listener or not self._qualify(game, epoch):

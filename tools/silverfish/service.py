@@ -3239,7 +3239,7 @@ class Host:
             return {"ok": False, "error": "guest_not_active"}
         role, character = identity
         if request.get("action") == "snapshot" and request.keys() <= {
-            "action", "voice_events", "avatar_aim", "sprinting", "zone_epoch", native_guest_clock.WORLD_START,
+            "action", native_voice.REPORT, "avatar_aim", "sprinting", "zone_epoch", native_guest_clock.WORLD_START,
             resident_avatar.REPORT,
             native_package_handoff_journal.ACK,
             native_board_contract.INVENTORY_ACK,
@@ -3256,12 +3256,14 @@ class Host:
             if self.map_preflight:
                 self.map_preflight.receive(character, request.get("zone_epoch"), request.get(native_map_preflight.VOTE))
             look_ack = None
+            voice_ack = None
             if request.get("zone_epoch") == self.zone_epoch and not self.transitioning:
                 member = self.native_recipients().get(character) if self.native_guest else None
                 if member and member["connected"] and time.monotonic() - self.last_seen < 2:
-                    if "voice_events" in request:
+                    if native_voice.REPORT in request:
                         self.voice_audio.observed(self.last_game, self.zone_epoch, resident=self.resident_native_host)
-                        self.voice_audio.received(self.last_game, self.zone_epoch, member["pawn"], request["voice_events"])
+                        voice_ack = self.voice_audio.received(
+                            self.last_game, self.zone_epoch, member["pawn"], request[native_voice.REPORT])
                     if self.resident_native_host and resident_avatar.REPORT in request:
                         look_ack = self.avatar_looks.receive(self, character, request[resident_avatar.REPORT])
                     if self.resident_native_host and native_package_handoff_journal.ACK in request:
@@ -3289,6 +3291,8 @@ class Host:
             reply = self.snapshot_for_guest(guest_id, role, world_start_only)
             if look_ack is not None:
                 reply[resident_avatar.ACK] = look_ack
+            if voice_ack is not None:
+                reply[native_voice.ACK] = voice_ack
             if (world_start and reply.get("travel_in_progress") is False
                     and (start := self.guest_world_start_frame(request.get("zone_epoch"))) is not None):
                 reply[native_guest_clock.WORLD_START] = start
@@ -7494,7 +7498,7 @@ class Client:
         self.avatar_motion_coverage = resident_avatar_motion.SnapshotCoverage()
         self.last_sprint_sent = None
         self.last_aim_sent = None
-        self.last_voice_sent = None
+        self.last_voice_attempt = self.last_voice_ack = None
         self.last_avatar_sent = None
         self.next_avatar_attempt = 0.
         self.last_lighter_sent = None
@@ -7656,7 +7660,7 @@ class Client:
         self.last_snapshot_started = float("-inf")
         self.avatar_motion_coverage.clear()
         self.last_sprint_sent = self.last_aim_sent = self.last_lighter_sent = self.last_visor_sent = None
-        self.last_voice_sent = None
+        self.last_voice_attempt = self.last_voice_ack = None
         self.last_avatar_sent = None
         self.next_avatar_attempt = 0.
         self.last_flashlight_sent = None
@@ -9108,20 +9112,28 @@ class Client:
         self.departure_ready = offer
         self._schedule_gameplay_snapshot(edges_only=True)
 
-    async def _request_gameplay_snapshot(self, request: dict) -> tuple[dict, float]:
-        avatar_binding = self.stock_interaction_scope(), self.last_game.get("save_scope")
+    async def _request_gameplay_snapshot(self, request: dict, *, voice_report=None) -> tuple[dict, float]:
+        binding = self.stock_interaction_scope(), self.last_game.get("save_scope")
+        if voice_report is not None and voice_report[0] != binding:
+            request.pop(native_voice.REPORT)
+            voice_report = None
         try:
             reply = await self.transport.request(request, timeout=2)
             row = request.get(resident_avatar.REPORT)
-            ack = reply.get(resident_avatar.ACK)
-            if (type(ack) is int and reply.get("ok") and reply.get("zone_epoch") == self.zone_epoch
-                    and avatar_binding[0] is not None and avatar_binding ==
+            avatar_ack = reply.get(resident_avatar.ACK)
+            voice_ack = reply.get(native_voice.ACK)
+            if ((type(avatar_ack) is int or type(voice_ack) is int)
+                    and reply.get("ok") is True and reply.get("zone_epoch") == self.zone_epoch
+                    and binding[0] is not None and binding ==
                     (self.stock_interaction_scope(), self.last_game.get("save_scope"))):
-                if ack == resident_avatar.REQUEST_LOOK and row is None:
+                if type(avatar_ack) is int and avatar_ack == resident_avatar.REQUEST_LOOK and row is None:
                     self.last_avatar_sent = None
-                elif (row is not None and request.get("zone_epoch") == self.zone_epoch
-                      and ack == resident_avatar.decode_row(row)[1]):
+                elif (type(avatar_ack) is int and row is not None and request.get("zone_epoch") == self.zone_epoch
+                      and avatar_ack == resident_avatar.decode_row(row)[1]):
                     self.last_avatar_sent = self.zone_epoch, row
+                if (type(voice_ack) is int and voice_report == (binding, voice_ack)
+                        and reply.get("zone") == binding[0][2] and not reply.get("travel_in_progress")):
+                    self.last_voice_ack = voice_report
             return reply, time.monotonic()
         finally:
             self.bridge.wake_guest_update()
@@ -9155,8 +9167,11 @@ class Client:
         departure = self.departure_ready if active and self.departure_ready == self.departure_offer else None
         events = native_voice.client_events(self.last_game) if active else []
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-        voice_edge = (self.zone_epoch, max(event for event, _ in events)) if resident and events else None
-        voice_changed = voice_edge is not None and voice_edge != self.last_voice_sent
+        voice_report = None
+        if resident and events and (scope := self.stock_interaction_scope()):
+            voice_report = (scope, self.last_game.get("save_scope")), max(event for event, _ in events)
+        voice_pending = voice_report is not None and voice_report != self.last_voice_ack
+        voice_changed = voice_pending and voice_report != self.last_voice_attempt
         avatar = None
         if (resident and active and self.last_game.get(resident_avatar.LOCAL) and now >= self.next_avatar_attempt
                 and (avatar_scope := self.stock_interaction_scope())):
@@ -9207,9 +9222,9 @@ class Client:
                         gameplay_snapshot.SCENE_FIELD_LEVEL if self.gameplay_snapshots.scene_field_updates else True
                     )
         if active:
-            if events and (not resident or voice_changed):
-                request.update(voice_events=events, zone_epoch=self.zone_epoch)
-                self.last_voice_sent = voice_edge
+            if events and (not resident or voice_pending):
+                request.update({native_voice.REPORT: events, "zone_epoch": self.zone_epoch})
+                self.last_voice_attempt = voice_report
             if avatar:
                 request.update({resident_avatar.REPORT: avatar, "zone_epoch": self.zone_epoch})
                 self.next_avatar_attempt = now + .25
@@ -9232,7 +9247,8 @@ class Client:
         self.last_flashlight_sent = flashlight_update
         self.last_lighter_sent = lighter_update
         self.last_visor_sent = visor_update
-        self.snapshot_request = asyncio.create_task(self._request_gameplay_snapshot(request))
+        self.snapshot_request = asyncio.create_task(
+            self._request_gameplay_snapshot(request, voice_report=voice_report if voice_pending else None))
         if capture := interaction_timing.active.get():
             capture.snapshot_started(trigger)
 

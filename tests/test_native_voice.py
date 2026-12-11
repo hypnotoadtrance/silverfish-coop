@@ -83,12 +83,25 @@ class NativeVoiceTests(unittest.IsolatedAsyncioTestCase):
             intercepted = queue.frame(game, epoch, "host", host=True)
             self.assertEqual([cue[1:] for cue in intercepted["cues"]], [["hurt", "Fem_02", 0.9, [7, 8, 9]]])
             queue.observed(game, epoch, resident=True)
-            queue.received(game, epoch, "guest", [[29, "hurt"]])
+            self.assertEqual(queue.received(game, epoch, "guest", [[29, "hurt"]]), 29)
             self.assertEqual(queue.frame(game, epoch, "host", host=True), intercepted)
             self.assertEqual([cue[1:3] for cue in queue.frame(game, epoch, "observer")["cues"]],
                              [["hurt", "Masc_01"], ["hurt", "Fem_02"], ["cough", "Fem_02"]])
             self.assertEqual([cue[1:3] for cue in queue.frame(game, epoch, "guest")["cues"]],
                              [["hurt", "Masc_01"]])
+
+    def test_voice_report_retries_until_the_host_knows_the_speaker_and_replays_once(self):
+        epoch = "a" * 32
+        report = [[11, "gasp"]]
+        game = {"state": "hosting", "map": OBSERVATORY}
+        queue = VoiceQueue()
+        self.assertIsNone(queue.received(game, epoch, "guest", report))
+        game["native_voice_speakers"] = {"guest": ["Fem_02", .9, [7, 8, 9]]}
+        self.assertEqual(queue.received(game, epoch, "guest", report), 11)
+        self.assertEqual(queue.received(game, epoch, "guest", report), 11)
+        self.assertEqual(len(queue.frame(game, epoch, "host", host=True)["cues"]), 1)
+        self.assertIsNone(queue.frame(game, epoch, "guest"))
+        self.assertIsNone(queue.received(game, epoch, "guest", [[11, "gasp"], [12, "invalid"]]))
 
     async def test_resident_voice_command_binds_visit_save_and_pawn_before_accepting_receipt(self):
         epoch, session, save, nonce = ("a" * 32, "b" * 32, "c" * 32, "d" * 32)
@@ -137,11 +150,12 @@ class NativeVoiceTests(unittest.IsolatedAsyncioTestCase):
                   f"native-resident-guest-status\t1\npawn\tlocal\t{pawn}\t100\t0\t0\t0\tController\t250\n"
                   "native-voice-event\t10\tcough\tPlayer_FP_C remote\n")
         rows = f"native-voice-event\t11\tdrown\t{pawn}\nnative-voice-event\t12\tunknown\t{pawn}\n"
-        request = AsyncMock(return_value={"ok": True})
+        request = AsyncMock(return_value={"ok": True, "zone_epoch": epoch, "zone": OBSERVATORY, "voice_events_ack": 11})
         connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None)
         client = service.Client(Mock(), connection, {"character_id": "guest"}, Mock())
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         client.zone_epoch, client.expected_zone = epoch, OBSERVATORY
+        self.enterContext(patch.object(client, "stock_interaction_scope", return_value=("s" * 32, epoch, OBSERVATORY, pawn)))
 
         client.last_game = bridge._parse_status(status)
         client._schedule_gameplay_snapshot(edges_only=True)
@@ -158,3 +172,35 @@ class NativeVoiceTests(unittest.IsolatedAsyncioTestCase):
         client._schedule_gameplay_snapshot(edges_only=True)
         self.assertIsNone(client.snapshot_request)
         request.assert_awaited_once()
+
+    async def test_unanswered_voice_report_retries_with_the_next_snapshot(self):
+        epoch, save = "a" * 32, "b" * 32
+        pawn = "Player_FP_C local"
+        request = AsyncMock(side_effect=[
+            TimeoutError("snapshot reply did not arrive"),
+            {"ok": True, "zone_epoch": epoch, "zone": "/Game/Other", "voice_events_ack": 11},
+            {"ok": True, "zone_epoch": epoch, "zone": OBSERVATORY, "voice_events_ack": 11},
+            {"ok": True, "zone_epoch": epoch},
+        ])
+        connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None)
+        client = service.Client(Mock(), connection, {"character_id": "guest"}, Mock())
+        self.addAsyncCleanup(client.cancel_gameplay_snapshot)
+        client.zone_epoch, client.expected_zone = epoch, OBSERVATORY
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
+                            service.NATIVE_RESIDENT_GUEST_STATUS: True,
+                            "pawns": {"local": {"name": pawn}}, "native_voice_events": [[11, "gasp", pawn]]}
+        self.enterContext(patch.object(client, "stock_interaction_scope", return_value=("s" * 32, epoch, OBSERVATORY, pawn)))
+
+        client._schedule_gameplay_snapshot(edges_only=True)
+        with self.assertRaises(TimeoutError):
+            await client.snapshot_request
+        await client.cancel_gameplay_snapshot()
+        client._schedule_gameplay_snapshot(edges_only=True)
+        self.assertIsNone(client.snapshot_request)
+        for _ in range(3):
+            client.next_snapshot = 0
+            client._schedule_gameplay_snapshot()
+            await client.snapshot_request
+            await client.cancel_gameplay_snapshot()
+        reports = [item.args[0].get("voice_events") for item in request.await_args_list]
+        self.assertEqual(reports, [[[11, "gasp"]]] * 3 + [None])
