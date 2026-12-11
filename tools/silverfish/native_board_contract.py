@@ -460,7 +460,12 @@ async def _command(host, bridge, verb, mode, area, pawn, board, quest, *argument
         if mode == "apply" and str(error) == NO_RECEIPT:
             raise LocalCommandReplyUnavailable(NO_RECEIPT) from error
         raise
-    proof = _proof(snapshot, command, verb, mode, area, pawn, board, quest)
+    try:
+        proof = _proof(snapshot, command, verb, mode, area, pawn, board, quest)
+    except (RuntimeError, ValueError, KeyError, TypeError) as error:
+        if mode != "apply" or getattr(bridge, "local_bridge", None) is None:
+            raise
+        raise LocalCommandReplyUnavailable(str(error)) from error
     if not snapshot.get(MENU_REPLY):
         host.last_game, host.last_seen = snapshot, time.monotonic()
     elif mode == "apply" and "native_wallet" in snapshot:
@@ -712,9 +717,15 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
 
         def finish(result, current_wallet=None):
             require_visit(host, visit)
-            if result["state"] == "already":
-                return remember(_present(result))
-            record = _receipt(actor, before, result)
+            try:
+                already = result["state"] == "already"
+                record = _present(result) if already else _receipt(actor, before, result)
+            except (RuntimeError, ValueError, KeyError, TypeError) as error:
+                if getattr(bridge, "local_bridge", None) is None:
+                    raise
+                raise LocalCommandReplyUnavailable(str(error)) from error
+            if already:
+                return remember(record)
             # A late receipt belongs to the captured recipients, but the party
             # can change while recovery is waiting on the game thread.
             candidate = party.load_party(host.party)
@@ -744,6 +755,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
         try:
             result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before),
                                     command=command, command_id=command_id)
+            receipt = finish(result, result.get("current_wallet"))
         except LocalCommandReplyUnavailable as error:
             if getattr(bridge, "local_bridge", None) is None:
                 raise
@@ -755,7 +767,6 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             with suppress(OSError):
                 host.control.event(PENDING, quest_id=quest, operation_id=operation, reason=str(error))
             raise party.RuleError(PENDING) from error
-        receipt = finish(result, result.get("current_wallet"))
         host.native_checkpoint_unsafe = False
         return receipt
     except (OSError, RuntimeError, ValueError, KeyError):

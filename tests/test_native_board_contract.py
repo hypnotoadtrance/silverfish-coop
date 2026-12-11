@@ -1010,6 +1010,45 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_resident_turnin_recovers_an_unverified_reply_after_the_guest_rebinds(self):
+        for mismatch in ("pawn", "cash"):
+            with self.subTest(mismatch=mismatch):
+                host = self.host()
+                host.control.generation = "73" * 16
+                host.last_game["save_scope"] = "a4" * 16
+                selection = EYE
+                operation = "5b" * 16
+                inspected = result(selection, "turnin", "inspect", 2, board.COMPLETE, cash=300, xp=1)
+                verified = result(selection, "turnin", "apply", 2, board.COMPLETE, cash=300, xp=1)
+                bad = {**verified, board.KEY: {**verified[board.KEY], mismatch: "OtherPawn" if mismatch == "pawn" else 301}}
+                for frame in (inspected, bad, verified):
+                    frame[board.MENU_REPLY] = True
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+                    inspected, bad, {**bad, "native_wallet": 317}, {**verified, "native_wallet": 317},
+                ]))
+                with self.assertRaisesRegex(party.RuleError, board.PENDING):
+                    await board.perform(host, bridge, "guest", "turnin", selection, visit=VISIT, operation=operation)
+                pending = host.pending_board_contract
+                self.assertIsNotNone(pending)
+                self.assertEqual(host.party.get("native_quests", {}), {})
+                self.assertFalse(host.stopping or host.transitioning or host.native_checkpoint_unsafe)
+
+                host.native_recipients = lambda: {"guest": {"pawn": "Player_FP_C Replacement", "connected": True}}
+                await board.reconcile(host, bridge)
+                self.assertIs(host.pending_board_contract, pending)
+                self.assertEqual(host.party.get("native_quests", {}), {})
+                pending.retry_at = 0.
+                await board.reconcile(host, bridge)
+                self.assertIsNone(host.pending_board_contract)
+                receipt = await board.perform(host, bridge, "guest", "turnin", selection, visit=VISIT,
+                                              operation=operation)
+                self.assertEqual((receipt["cash"], receipt["xp"], host.party["economy"]["wallet"]), (300, 1, 317))
+                self.assertEqual(host.party["players"]["guest"]["quest_xp"], 1)
+                calls = bridge.command.await_args_list
+                self.assertEqual([call.args[2] for call in calls], ["inspect", "apply", "recover", "recover"])
+                self.assertEqual({call.kwargs["command_id"] for call in calls[1:]}, {pending.command_id})
+                host.checkpoint_native.assert_not_awaited()
+
     async def test_host_objective_only_marks_deferred_typed_inventory_capture(self):
         host = self.host()
         host.last_game["pawns"] = {"local": {"name": PAWN}}
