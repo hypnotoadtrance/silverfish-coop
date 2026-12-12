@@ -1800,12 +1800,19 @@ class Host:
                 command, arguments = ("travel-party", departure_proof) if departure_proof else ("travel", authorization)
                 departure_args = [destination, *arguments]
             departure_sequence = self.last_game["sequence"] if resident_travel else None
+            departure_id = uuid.uuid4().hex if resident_travel else None
             departure_reply_lost = False
+            expected = "stock wipe recovery travel requested" if wipe_travel else "zone travel requested"
+            if resident_dream:
+                expected = "stock dream return requested" if returning else "stock dream travel requested"
+            elif resident_matrix:
+                expected = "stock Matrix travel requested"
             for attempt in range(pending_capacity + 1):
                 hold = transport.hold_game_routes() if transport else contextlib.nullcontext()
                 with hold:
                     try:
-                        departure = await bridge.command(command, *departure_args)
+                        options = {"command_id": departure_id} if resident_travel else {}
+                        departure = await bridge.command(command, *departure_args, **options)
                     except LocalCommandNotSubmitted as error:
                         if resident_travel:
                             return defer_departure(str(error))
@@ -1815,7 +1822,6 @@ class Host:
                             # OpenLevel may already be running. Use the native arrival
                             # observation to settle this departure without replaying it.
                             departure_reply_lost = True
-                            self.begin_zone_guests(transport)
                             self.control.event("zone_travel_departure_reply_lost", source=current,
                                                destination=destination, reason=str(error)[:256])
                             break
@@ -1841,16 +1847,12 @@ class Host:
                             return {"ok": False, "error": "travel_blocked",
                                     "blockers": [{"id": moving[message], "reason": "too_far"}]}
                     if message != native_enemy_loot.PENDING:
-                        self.begin_zone_guests(transport)
-                        expected = "stock wipe recovery travel requested" if wipe_travel else "zone travel requested"
-                        if resident_dream:
-                            expected = "stock dream return requested" if returning else "stock dream travel requested"
-                        elif resident_matrix:
-                            expected = "stock Matrix travel requested"
                         if message != expected:
                             raise RuntimeError("The game did not verify the checked party departure")
                         if resident_travel:
                             departure_sequence = departure["sequence"]
+                        else:
+                            self.begin_zone_guests(transport)
                         break
                 if attempt == pending_capacity:
                     return defer_departure(native_enemy_loot.PENDING)
@@ -1866,14 +1868,27 @@ class Host:
                 if not native_enemy_loot.pending(self) or await native_enemy_loot.observe(self, bridge):
                     return defer_departure(native_enemy_loot.PENDING)
             stage = "destination_listener"
+            departure_accepted = not departure_reply_lost
+            restored_reason = "stock_zone_travel_restored_source"
 
-            def destination_ready(game):
+            def travel_settled(game):
+                nonlocal departure_accepted
                 if resident_travel:
                     if game["sequence"] <= departure_sequence:
                         return False
                     self._raise_if_returned_to_title(game)
                     if game.get(NATIVE_RESIDENT_HOST_STATUS) is not True or game.get("save_scope") != self.native_profile.id:
                         return False
+                    ack = game.get("ack", {})
+                    if (ack.get("id"), ack.get("result"), ack.get("message")) == (departure_id, "accepted", expected):
+                        departure_accepted = True
+                    if game.get("map") == current and departure_accepted and game.get("diagnostic") == restored_reason:
+                        try:
+                            census = _census(game)
+                        except ValueError:
+                            return False
+                        local = game.get("pawns", {}).get("local", {})
+                        return (census.driver, local.get("name"), local.get("controller")) == departure_proof[2:5]
                 if game.get("state") != "hosting" or game.get("map") != destination:
                     return False
                 if not departure_reply_lost:
@@ -1888,8 +1903,20 @@ class Host:
                     return False
                 return census.driver != departure_proof[2] and not census.connections
 
-            observed = await bridge.wait_for(destination_ready, timeout=22)
+            # Keep the source admissions while stock travel is unresolved. Hold
+            # game traffic until the original listener returns or the new one is ready.
+            hold = transport.hold_game_routes() if resident_travel and transport else contextlib.nullcontext()
+            with hold:
+                observed = await bridge.wait_for(travel_settled, timeout=22)
+                if resident_travel and observed["map"] == destination:
+                    self.begin_zone_guests(transport)
             await asyncio.to_thread(verify_loopback_socket, bridge.process.pid, self.internal_port)
+            if resident_travel and observed["map"] == current:
+                self.last_game, self.last_seen = observed, time.monotonic()
+                if wipe_travel:
+                    wipe_travel.invalidate_checkpoint()
+                self.control.event("zone_travel_restored_source", source=current, destination=destination)
+                return defer_departure(restored_reason)
             stage = "arrival"
             if wipe_travel:
                 self.resident_wipe.confirm_arrival(observed, wipe_travel)

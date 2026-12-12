@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_enemy_loot, native_loot, native_map_preflight, native_session_exit, native_world_loot
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
@@ -566,6 +566,69 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(error=type(missing_reply).__name__):
                 await self.verify_resident_crossing(missing_reply)
 
+    async def test_resident_crossing_keeps_the_source_after_stock_restores_its_listener(self):
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply):
+                host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+                host.settle_checkpoint_reports = AsyncMock(return_value=True)
+                host.reopen_zone_guests = AsyncMock()
+                original_visit = host.zone_epoch
+                transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+                transport.restrict_game_routes({"peer"})
+                transport.refresh_game_routes = AsyncMock()
+                command_id = None
+                message = "zone travel requested"
+                restored_reason = "stock_zone_travel_restored_source"
+
+                async def checkpoint(_bridge, *, require_guest_frames):
+                    self.assertEqual(require_guest_frames, {guest_frame["character_id"]})
+                    host.last_game = source(2)
+                    return 10
+
+                async def depart(*args, **options):
+                    nonlocal command_id
+                    command_id = options.get("command_id")
+                    self.assertEqual(args, arguments)
+                    self.assertFalse(transport._native_route_permitted("peer"))
+                    if lost_reply:
+                        raise LocalCommandReplyUnavailable("the reply was lost")
+                    return {"sequence": 4, "ack": {"id": command_id, "result": "accepted", "message": message}}
+
+                async def wait_for(predicate, *, timeout):
+                    if bridge.wait_for.await_count == 1:
+                        self.assertTrue(predicate(source(3)))
+                        return source(3)
+                    restored = {**source(6), "diagnostic": restored_reason}
+                    accepted = {"id": command_id, "result": "accepted", "message": message}
+                    self.assertFalse(predicate(source(5)))
+                    self.assertFalse(predicate(dict(restored, save_scope="wrong")))
+                    self.assertFalse(predicate(dict(restored, native_roster=dict(restored["native_roster"], driver="d2"))))
+                    self.assertFalse(predicate(dict(restored, sequence=3)))
+                    self.assertFalse(transport._native_route_permitted("peer"))
+                    if lost_reply:
+                        self.assertFalse(predicate(dict(restored, ack=dict(accepted, id="f" * 32))))
+                        self.assertFalse(predicate(dict(restored, ack=dict(accepted, result="error"))))
+                        self.assertTrue(predicate(dict(restored, ack=accepted)))
+                        # A later bridge command can replace the generic status acknowledgement.
+                        restored["sequence"] += 1
+                    self.assertTrue(predicate(restored))
+                    return restored
+
+                host.checkpoint_native.side_effect = checkpoint
+                bridge.command.side_effect = depart
+                bridge.wait_for.side_effect = wait_for
+                with patch("tools.silverfish.service.verify_loopback_socket"):
+                    result = await host.travel_authored(bridge, transport, route, exit_crossing=17)
+                self.assertEqual(result, {"ok": False, "error": restored_reason})
+                self.assertEqual(host.last_game["map"], route.source)
+                self.assertEqual(host.zone_epoch, original_visit)
+                self.assertFalse(host.stopping or host.transitioning)
+                self.assertTrue(transport._native_route_permitted("peer"))
+                host.begin_zone_guests.assert_not_called()
+                host.reopen_zone_guests.assert_not_awaited()
+                transport.refresh_game_routes.assert_not_awaited()
+                host.checkpoint_native.assert_awaited_once()
+
     async def verify_resident_crossing(self, missing_reply=None):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
         host.expanded_zones = False
@@ -620,8 +683,9 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(predicate(arrival))
             return arrival
 
-        async def depart(*args):
+        async def depart(*args, command_id):
             self.assertEqual(args, arguments)
+            self.assertRegex(command_id, r"^[0-9a-f]{32}$")
             self.assertFalse(transport._native_route_permitted("peer"))
             host.pending_guest_saves[character] = (source_pawn, {"map": route.source})
             if missing_reply:
@@ -691,7 +755,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_awaited_once()
         host.reopen_zone_guests.assert_not_awaited()
         verify_listener.assert_not_called()
-        bridge.command.assert_awaited_once_with(*arguments)
+        bridge.command.assert_awaited_once_with(*arguments, command_id=ANY)
         failure, = [entry.kwargs for entry in host.control.event.call_args_list if entry.args == ("zone_travel_failed",)]
         self.assertEqual((failure["stage"], failure["observed_map"]), ("destination_listener", MENU))
 
@@ -734,7 +798,8 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         await host.service_authored_zone_requests(bridge, None)
 
         self.assertEqual(bridge.command.await_args_list, [
-            call(*arguments), call("native-resident-host-travel-release", host.native_profile.id, "17", timeout=3),
+            call(*arguments, command_id=ANY),
+            call("native-resident-host-travel-release", host.native_profile.id, "17", timeout=3),
         ])
         host.begin_zone_guests.assert_not_called()
         self.assertEqual(host.last_game["map"], route.source)

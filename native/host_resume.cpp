@@ -1232,6 +1232,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                 restore_ordinary_hosting(result.map);
                 adopt(std::move(*source));
                 result.phase = session::Phase::hosting;
+                ordinary->diagnostic = "stock_zone_travel_restored_source";
             }
         }
     }
