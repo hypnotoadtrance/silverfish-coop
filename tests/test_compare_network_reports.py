@@ -7,6 +7,27 @@ from tools import compare_network_reports as reports
 
 
 class DisplayPacingTests(unittest.TestCase):
+    def test_bandwidth_peaks_use_full_windows_and_the_selected_adapter_type(self):
+        wifi, ethernet = reports.METRICS["wifi"], reports.METRICS["ethernet"]
+        common = {"map": "Depot", "lobby_members": 3}
+        wifi_peak = {**common, reports.START: 1000, reports.END: 2000, wifi: 500_000, ethernet: 100}
+        ethernet_peak = {**common, reports.START: 2000, reports.END: 3000, wifi: 10_000, ethernet: 900_000}
+        loading = {reports.START: 3000, reports.END: 4000, "map": None, "lobby_members": None, wifi: 50_000}
+        shutdown = {**common, reports.START: 4000, reports.END: 4020, wifi: 100_000}
+        self.assertIs(reports.peak_window([wifi_peak, ethernet_peak, loading, shutdown], wifi), wifi_peak)
+        self.assertIs(reports.peak_window([wifi_peak, ethernet_peak, loading, shutdown], ethernet), ethernet_peak)
+        self.assertIs(reports.peak_window([loading, shutdown], wifi), loading)
+        self.assertIs(reports.peak_window([shutdown], wifi), shutdown)
+        self.assertIsNone(reports.peak_window([{**common, reports.START: 1, reports.END: 2}], wifi))
+
+        report = {"sample_timeline": {"omitted_intervals": 0}}
+        seats = [(Path("host.json"), report, [wifi_peak, ethernet_peak, loading, shutdown]),
+                 (Path("guest.json"), report, [{**wifi_peak, wifi: 120_000}])]
+        compared = reports.comparison(seats, None, "wifi")
+        self.assertEqual(compared["reports"][0]["receive_bps"]["adapter_wifi_peak_received"], 4_000_000)
+        self.assertEqual(compared["reports"][1]["receive_bps"]["adapter_wifi_peak_received"], 960_000)
+        self.assertEqual(reports.comparison(seats, 4001, "wifi")["reports"][0]["window"], shutdown)
+
     def test_presentation_uses_the_selected_windows_and_keeps_swapchains_separate(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         host, guest = folder / "host.json", folder / "guest.json"

@@ -2,6 +2,16 @@
 
 import ctypes as C
 from functools import cache
+from typing import NamedTuple
+
+
+class InterfaceCounters(NamedTuple):
+    sent: int
+    received: int
+    kind: str = "other"
+
+
+_INTERFACE_TYPES = {6: "ethernet", 71: "wifi"}
 
 
 class _Interface(C.Structure):
@@ -16,7 +26,9 @@ class _Interface(C.Structure):
         ("physical_address_length", C.c_uint32),
         ("physical_address", C.c_ubyte * 32),
         ("permanent_address", C.c_ubyte * 32),
-        ("interface_properties", C.c_uint32 * 7),
+        ("mtu", C.c_uint32),
+        ("interface_type", C.c_uint32),
+        ("interface_properties", C.c_uint32 * 5),
         ("flags", C.c_ubyte),
         ("oper_status", C.c_uint32),
         ("admin_status", C.c_uint32),
@@ -49,7 +61,7 @@ def _bindings():
     return read, free
 
 
-def byte_counters() -> dict[int, tuple[int, int]] | None:
+def byte_counters() -> dict[int, InterfaceCounters] | None:
     """Read sent and received octets for operational hardware interfaces."""
     if (bindings := _bindings()) is None:
         return None
@@ -62,7 +74,8 @@ def byte_counters() -> dict[int, tuple[int, int]] | None:
         rows = C.cast(C.byref(first, _InterfaceTable.first.offset), C.POINTER(_Interface))
         # IfOperStatusUp is 1. The low two flag bits identify hardware and
         # filter interfaces respectively. Ignore loopback and logical adapters.
-        return {row.luid: (row.sent_bytes, row.received_bytes)
+        return {row.luid: InterfaceCounters(row.sent_bytes, row.received_bytes,
+                                            _INTERFACE_TYPES.get(row.interface_type, "other"))
                 for index in range(first.count)
                 if (row := rows[index]).oper_status == 1 and row.flags & 3 == 1}
     finally:

@@ -13,13 +13,16 @@ END = "ended_unix_ms"
 CONTEXT = ("map", "lobby_members")
 METRICS = {
     "adapter": "adapter_peak_received_bytes",
+    "wifi": "adapter_wifi_peak_received_bytes",
+    "ethernet": "adapter_ethernet_peak_received_bytes",
     "steam": "steam_received_bytes",
+    "sdk": "sdk_received_bytes",
     "quic": "quic_received_bytes",
     "frame": "longest_frame_us",
     "heartbeat": "gameplay_heartbeat_max_rtt_us",
     "interaction": "guest_interaction_round_trip_max_us",
 }
-BYTE_FIELDS = ("adapter_peak_received_bytes", "steam_received_bytes", "sdk_received_bytes", "quic_received_bytes")
+BYTE_FIELDS = tuple(METRICS[metric] for metric in ("adapter", "wifi", "ethernet", "steam", "sdk", "quic"))
 PRESENTMON_FIELDS = {"Application", "ProcessID", "SwapChainAddress", "CPUStartQPCTime",
                     "FrameTime", "GPUBusy", "DisplayLatency", "DisplayedTime"}
 
@@ -65,6 +68,14 @@ def value(window, field):
     if type(sample) is not int or sample < 0:
         return None
     return round(sample * 8000 / (window[END] - window[START])) if field in BYTE_FIELDS else sample
+
+
+def peak_window(windows, field):
+    measured = [window for window in windows if value(window, field) is not None]
+    if field in BYTE_FIELDS:
+        full = [window for window in measured if window[END] - window[START] >= 1000]
+        measured = full or measured
+    return max(measured, key=lambda window: value(window, field), default=None)
 
 
 def utc_display(milliseconds):
@@ -133,8 +144,7 @@ def comparison(reports, at, metric, presentmon=None):
     _, _, windows = reports[0]
     field = METRICS[metric]
     if at is None:
-        reference = max((row for row in windows if value(row, field) is not None),
-                        key=lambda row: value(row, field), default=None)
+        reference = peak_window(windows, field)
         if reference is None:
             raise ValueError(f"the first report has no {metric} samples")
     else:

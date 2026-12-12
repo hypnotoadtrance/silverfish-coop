@@ -31,6 +31,7 @@ from tools.silverfish.title_join_forms import JoinForms
 from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings, _DraftError
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
 from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.windows_adapters import InterfaceCounters
 
 from tests.test_party_members import connection as native_connection, snapshot as native_census
 from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, OUTSIDER, VERSION, Inbox, Platform
@@ -117,12 +118,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         # The first boundary has no transport reading. Later deltas measure
         # scheduling independently of the confirmed heartbeat replies.
         peer.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_bytes": 0},
-                    adapter_counters={48192: (0, 0)})
+                    adapter_counters={48192: InterfaceCounters(0, 0, "wifi")})
         peer.sample(11, transport(10, 0, 0, 2), (1, 10, 9, 9_000, 4), {"sdk_receive_bytes": 12_000},
-                    adapter_counters={48192: (10, 16_000)},
+                    adapter_counters={48192: InterfaceCounters(10, 16_000, "wifi")},
                     frame_timing={"frames": 70, "longest": {"interval_us": 48_000}})
         peer.sample(12, transport(30, 0, 1, 5), (2, 32, 12, 10_000, 4), {"sdk_receive_bytes": 14_000},
-                    adapter_counters={48192: (32, 19_500)},
+                    adapter_counters={48192: InterfaceCounters(32, 19_500, "wifi")},
                     frame_timing={"frames": 71, "longest": {"interval_us": 17_000}},
                     heartbeat_window={"replies": 20, "max_rtt_us": 86_000, "replies_over_100_ms": 0},
                     interaction_window={"guest_interaction_replies": 2, "guest_interactions_over_100_ms": 1,
@@ -252,37 +253,50 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
         report.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_bytes": 0},
-                      adapter_counters={48192: (1000, 10_000), 67429: (7000, 20_000), 84620: (2, 2)})
+                      adapter_counters={48192: InterfaceCounters(1000, 10_000, "wifi"),
+                                        67429: InterfaceCounters(7000, 20_000, "ethernet"),
+                                        84620: InterfaceCounters(2, 2, "wifi")})
         report.sample(11, frame, (0, 0, 80, 85_000, 4), {"sdk_receive_bytes": 90_000},
-                      adapter_counters={48192: (4000, 60_000), 67429: (7100, 28_000), 84620: (7, 7)})
+                      adapter_counters={48192: InterfaceCounters(4000, 60_000, "wifi"),
+                                        67429: InterfaceCounters(7100, 28_000, "ethernet"),
+                                        84620: InterfaceCounters(7, 7, "wifi")})
         report.sample(12, frame, (0, 0, 140, 125_000, 4), {"sdk_receive_bytes": 140_000},
-                      adapter_counters={48192: (9000, 1_060_000), 67429: (100, 110), 30538: (200, 5_000_000)},
+                      adapter_counters={48192: InterfaceCounters(9000, 1_060_000, "wifi"),
+                                        67429: InterfaceCounters(100, 110, "ethernet"),
+                                        30538: InterfaceCounters(200, 5_000_000, "ethernet")},
                       frame_timing={"frames": 70, "longest": {"interval_us": 25_000}})
-        totals = report.result("host", VERSION)["overall"]
+        result = report.result("host", VERSION)
+        totals = result["overall"]
         self.assertEqual(totals["peak_receive_bps"], 680_000)
         self.assertEqual(totals["peak_adapter_receive_bps"], 8_000_000)
         window = totals["peak_adapter_receive_interval"]
         self.assertEqual(window["adapter_activity"], {
             "sampled_interfaces": 1, "received_bytes": 1_000_000, "sent_bytes": 5000,
-            "busiest_receive_bytes": 1_000_000,
+            "busiest_receive_bytes": 1_000_000, "busiest_receive_by_type": {"wifi": 1_000_000},
         })
         self.assertEqual(window["received_bytes"], 40_000)
         self.assertEqual(window["steam_activity"]["sdk_receive_bytes"], 50_000)
         self.assertEqual(window["frame_timing"]["longest"]["interval_us"], 25_000)
         self.assertEqual(totals["peak_receive_interval"]["adapter_activity"]["sampled_interfaces"], 3)
         self.assertEqual(totals["peak_adapter_receive_interval"], totals["slowest_frame_interval"])
+        timeline = result["sample_timeline"]
+        first, second = [dict(zip(timeline["columns"], values, strict=True)) for values in timeline["intervals"]]
+        self.assertEqual(first["adapter_wifi_peak_received_bytes"], 50_000)
+        self.assertEqual(first["adapter_ethernet_peak_received_bytes"], 8_000)
+        self.assertEqual(second["adapter_wifi_peak_received_bytes"], 1_000_000)
+        self.assertIsNone(second["adapter_ethernet_peak_received_bytes"])
 
     def test_missing_adapter_read_does_not_bridge_a_gap_or_drop_the_steam_report(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
-        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={1: (100, 100)})
+        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={1: InterfaceCounters(100, 100)})
         report.sample(11, frame, (0, 0, 1, 300, 2), {})
-        report.sample(12, frame, (0, 0, 2, 600, 2), {}, adapter_counters={1: (100, 2_000_000)})
+        report.sample(12, frame, (0, 0, 2, 600, 2), {}, adapter_counters={1: InterfaceCounters(100, 2_000_000)})
         overall = report.result("guest", VERSION)["overall"]
         self.assertNotIn("peak_adapter_receive_interval", overall)
         self.assertEqual(overall["received_bytes"], 600)
-        report.sample(13, frame, (0, 0, 3, 900, 2), {}, adapter_counters={1: (100, 2_000_100)})
+        report.sample(13, frame, (0, 0, 3, 900, 2), {}, adapter_counters={1: InterfaceCounters(100, 2_000_100)})
         self.assertEqual(report.result("guest", VERSION)["overall"]["peak_adapter_receive_bps"], 800)
 
     def test_network_report_keeps_heartbeat_timer_and_snapshot_deltas(self):
@@ -572,10 +586,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit", "transport": {counter: 10}}
         original, replacement = object(), object()
-        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={"adapter": (0, 0)})
-        report.sample(11, frame, (2, 250, 10, 180_000, 2), {}, adapter_counters={"adapter": (400, 720_000)},
+        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={"adapter": InterfaceCounters(0, 0)})
+        report.sample(11, frame, (2, 250, 10, 180_000, 2), {}, adapter_counters={"adapter": InterfaceCounters(400, 720_000)},
                       live_link=(original, 10.25, {counter: 175_000}))
-        report.sample(12, frame, (3, 500, 11, 182_000, 2), {}, adapter_counters={"adapter": (500, 722_400)},
+        report.sample(12, frame, (3, 500, 11, 182_000, 2), {}, adapter_counters={"adapter": InterfaceCounters(500, 722_400)},
                       live_link=(original, 10.25, {counter: 177_000}))
         report.sample(13, frame, (3, 500, 12, 183_000, 2), {}, live_link=(replacement, 12.5, {counter: 900_000}))
         report.sample(14, frame, (3, 500, 13, 185_000, 2), {}, live_link=(replacement, 12.5, {counter: 902_000}))
@@ -667,7 +681,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         def adapter_counters():
             reads()
             unblock_adapter.wait()
-            return {1: (0, 10_000_000)}
+            return {1: InterfaceCounters(0, 10_000_000, "wifi")}
 
         def steam_counters():
             counters = traffic()
@@ -713,7 +727,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             with (patch.object(steam_network_report, "content_root", return_value=self.directory),
                   patch.object(steam_network_report.SteamFrameTiming, "start", return_value=frames),
                   patch.object(steam_network_report.windows_adapters, "byte_counters",
-                               side_effect=[{1: (0, 0)}, {1: (10, 62_000)}]),
+                               side_effect=[{1: InterfaceCounters(0, 0)}, {1: InterfaceCounters(10, 62_000)}]),
                   patch.object(session.transport, "traffic_counters",
                                side_effect=[original, RuntimeError("message counters unavailable")])):
                 async with steam_network_report.capture(self.directory, control.run, session.transport, "host"):

@@ -63,6 +63,7 @@ TIMELINE_COLUMNS = (
     *_HEARTBEAT_TIMELINE_COUNTERS,
     *_STEAM_RECEIVE_TIMELINE_COUNTERS,
     *interaction_timing.LOCAL_BRIDGE_WINDOW_FIELDS,
+    "adapter_wifi_peak_received_bytes", "adapter_ethernet_peak_received_bytes",
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -318,16 +319,19 @@ def _adapter_activity(before, after):
     if before is None or after is None:
         return {}
     deltas = []
+    busiest_by_type = {}
     for interface in before.keys() & after.keys():
-        old_sent, old_received = before[interface]
-        sent, received = after[interface]
-        if sent >= old_sent and received >= old_received:
-            deltas.append((sent - old_sent, received - old_received))
+        old, new = before[interface], after[interface]
+        if old.kind != new.kind or new.sent < old.sent or new.received < old.received:
+            continue
+        received = new.received - old.received
+        deltas.append((new.sent - old.sent, received))
+        busiest_by_type[new.kind] = max(busiest_by_type.get(new.kind, 0), received)
     if not deltas:
         return {}
     sent, received = zip(*deltas, strict=True)
     return {"sampled_interfaces": len(deltas), "sent_bytes": sum(sent), "received_bytes": sum(received),
-            "busiest_receive_bytes": max(received)}
+            "busiest_receive_bytes": max(received), "busiest_receive_by_type": busiest_by_type}
 
 
 class _Report:
@@ -403,6 +407,7 @@ class _Report:
                 if type(sample) is int and sample > 0:
                     rtt = sample
         adapters = _adapter_activity(last_adapters, adapter_counters)
+        adapter_types = adapters.get("busiest_receive_by_type", {})
         if not (area or lobby_members or last_group[1] or any(delta or ()) or steam_activity or mix_activity
                 or frame_timing or heartbeat_window or snapshot_window or interaction_window or activity or adapters):
             return
@@ -453,6 +458,7 @@ class _Report:
             *(activity.get(field) for field in _HEARTBEAT_TIMELINE_COUNTERS),
             *(_counter_delta(last_pressure, pressure, field) for field in _STEAM_RECEIVE_TIMELINE_COUNTERS),
             *((interaction_window or {}).get(field) for field in interaction_timing.LOCAL_BRIDGE_WINDOW_FIELDS),
+            adapter_types.get("wifi"), adapter_types.get("ethernet"),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
