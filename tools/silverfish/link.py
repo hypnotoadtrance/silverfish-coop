@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from time import perf_counter_ns
 from typing import Any
 
@@ -219,6 +220,15 @@ _MAX_HOST_TASKS = 32
 _APP_ERROR = 0x100
 _SNAPSHOT_CANCELLED = 0x101
 _LOG = logging.getLogger(__name__)
+
+
+def _presentation_key(header: bytes, data: bytes) -> bytes | None:
+    if header == _DROP_POSE_HEADER:
+        return header + data[:_DROP_POSE_KEY_SIZE]
+    if header in _POSE_HEADERS or header == _GAMEPLAY_CHANGE_HEADER:
+        return header
+    return None
+
 
 Address = tuple[str, int]
 Admission = dict[str, Any]
@@ -1429,8 +1439,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                 self._game_enqueued.appendleft(now)
                 self._stats.relay_queue_max_frames = max(self._stats.relay_queue_max_frames, len(pending))
             return True
-        if header in _POSE_HEADERS or header == _GAMEPLAY_CHANGE_HEADER:
-            key = frame[:len(header) + _DROP_POSE_KEY_SIZE] if header == _DROP_POSE_HEADER else header
+        if (key := _presentation_key(header, data)) is not None:
             for index, queued in enumerate(pending):
                 if queued.startswith(key):
                     # Preserve the channel's queue position while discarding the older pose.
@@ -1602,7 +1611,8 @@ class _HostProtocol(_LinkProtocol):
         self._actions: dict[int, _IncomingAction] = {}
         self._end_ack: asyncio.Event | None = None
         self._end_ack_bytes = bytearray()
-        self._deferred_presentation: list[tuple[bytes, bytes, _GameRoute, int, float, Callable[[str], bool] | None]] = []
+        self._deferred_presentation: dict[object, tuple[bytes, bytes, float, Callable[[str], bool] | None]] = {}
+        self._deferred_route: tuple[_GameRoute, int] | None = None
         self._latest_heartbeat = 0
         self._latest_gameplay_notice: tuple[str, int, float] | None = None
 
@@ -1613,28 +1623,47 @@ class _HostProtocol(_LinkProtocol):
         if route is None:
             return False
         pending = self._deferred_presentation
-        before = len(pending)
         generation = self.host._game_route_generation
+        bound = self._deferred_route
+        if bound is None or bound[0] is not route or bound[1] != generation:
+            pending.clear()
+            self._deferred_route = route, generation
         queued_at = self._loop.time()
-        for frame in frames[:_MAX_QUEUED_FRAMES - before]:
-            if 0 < len(frame) <= _FRAGMENT_SIZE:
-                pending.append((header, frame, route, generation, queued_at, allowed))
-        if len(pending) > before:
+        accepted = False
+        for frame in frames[:_MAX_QUEUED_FRAMES]:
+            if not 0 < len(frame) <= _FRAGMENT_SIZE:
+                continue
+            key = _presentation_key(header, frame)
+            replaced = key in pending
+            if len(pending) == _MAX_QUEUED_FRAMES and not replaced:
+                if header != _GAMEPLAY_CHANGE_HEADER:
+                    continue
+                # A fresh world notice can replace one stale presentation sample.
+                del pending[next(iter(pending))]
+            if replaced:
+                if header == _PROP_POSE_HEADER:
+                    self._stats.prop_pose_datagrams_replaced += 1
+                elif header == _AVATAR_POSE_HEADER:
+                    self._stats.avatar_pose_datagrams_replaced += 1
+            pending[key if key is not None else object()] = header, frame, queued_at, allowed
+            accepted = True
+        if accepted:
             self._transmit_soon()
-            return True
-        return False
+        return accepted
 
     def transmit(self) -> None:
         if self._deferred_presentation:
-            pending, self._deferred_presentation = self._deferred_presentation, []
+            pending, self._deferred_presentation = self._deferred_presentation, {}
+            bound, self._deferred_route = self._deferred_route, None
             guest_id = self.guest_id
-            if (guest_id is not None and not self.host._closed and self.host._protocols.get(guest_id) is self
-                    and self.host._native_route_permitted(guest_id)):
-                route = self.host._guest_routes.get(guest_id)
+            if (guest_id is not None and bound is not None and not self.host._closed
+                    and self.host._protocols.get(guest_id) is self and self.host._native_route_permitted(guest_id)
+                    and bound[0] is self.host._guest_routes.get(guest_id) and bound[1] == self.host._game_route_generation):
                 now = self._loop.time()
-                for header, frame, original, generation, queued_at, allowed in pending:
-                    if (now < queued_at + _GAME_QUEUE_AGE and original is route and generation == self.host._game_route_generation
-                            and (allowed is None or allowed(guest_id))):
+                notice = pending.pop(_GAMEPLAY_CHANGE_HEADER, None)
+                frames = chain((notice,), pending.values()) if notice is not None else pending.values()
+                for header, frame, queued_at, allowed in frames:
+                    if now < queued_at + _GAME_QUEUE_AGE and (allowed is None or allowed(guest_id)):
                         self._queue_presentation(header, frame, queued_at=queued_at)
         super().transmit()
 

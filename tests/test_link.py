@@ -2549,9 +2549,9 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.host.send_loot_motion((b"owner eligibility lost",), lambda _: allowed)
         allowed = False
         self.host.send_loot_motion((b"live motion",), lambda _: True)
+        before = self.host.statistics()
         self.host.send_avatar_pose(b"superseded avatar", lambda _: True)
         self.assertEqual(self.host.send_avatar_views(lambda _: b"live avatar"), {guest_id})
-        before = self.host.statistics()
         self.host.send_weapon_shots((b"immediate cue",), lambda _: True)
         self.assertGreater(self.host.statistics()["quic_datagrams_sent"], before["quic_datagrams_sent"])
         self.assertEqual(self.host.statistics()["loot_motion_datagrams_queued"], before["loot_motion_datagrams_queued"] + 1)
@@ -2569,6 +2569,51 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(protocol._loop, "time", return_value=protocol._loop.time() + link._GAME_QUEUE_AGE + .001):
             protocol.transmit()
         self.assertEqual(self.host.statistics()["loot_motion_datagrams_queued"], before["loot_motion_datagrams_queued"])
+
+    async def test_deferred_pose_burst_delivers_latest_items_and_world_notice_on_next_flush(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        guest = self.request["guest_id"]
+        protocol = self.host._protocols[guest]
+        epoch = "a" * 32
+        pose = native_resident_inventory_drop.pack_pose
+        transform = {"position": [14, 165, -321], "rotation": [15, 25, 35], "scale": [1, 1, 1]}
+        other = pose(epoch, "c" * 32, 2, True, transform)
+        maximum = link._MAX_QUEUED_FRAMES
+        arrived = asyncio.Event()
+        self.client.set_gameplay_change_handler(arrived.set)
+        before = self.host.statistics()
+        for sequence in range(1, maximum + 2):
+            avatar = f"avatar sample {sequence}".encode()
+            latest = pose(epoch, "b" * 32, sequence, sequence <= maximum, transform)
+            self.host.send_avatar_pose(avatar, lambda _: True)
+            self.host.send_drop_poses(lambda _: (latest, other), lambda _: True)
+        self.host.send_gameplay_change(epoch)
+        self.assertEqual(len(protocol._deferred_presentation), 4)
+        await asyncio.wait_for(arrived.wait(), 1)
+        self.assertEqual(self.client.take_avatar_pose(), avatar)
+        self.assertEqual([frame for _, frame in self.client.take_drop_poses()], [latest, other])
+        self.assertTrue(self.client.gameplay_changed(epoch))
+        after = self.host.statistics()
+        self.assertEqual(after["avatar_pose_datagrams_queued"] - before["avatar_pose_datagrams_queued"], 1)
+        self.assertEqual(after["avatar_pose_datagrams_replaced"] - before["avatar_pose_datagrams_replaced"], maximum)
+
+    async def test_fresh_notice_displaces_one_queued_presentation_and_reclaims_retired_route_space(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.host._protocols[self.request["guest_id"]]
+        epoch = "a" * 32
+        maximum = link._MAX_QUEUED_FRAMES
+        motion = tuple(f"loot batch {index}".encode() for index in range(maximum))
+        self.host.send_loot_motion((b"old route",) * maximum, lambda _: True)
+        self.host.restrict_game_routes(set())
+        self.host.restrict_game_routes(None)
+        self.host.send_loot_motion(motion, lambda _: True)
+        self.host.send_gameplay_change(epoch)
+        self.assertEqual(len(protocol._deferred_presentation), maximum)
+        with patch.object(protocol, "_queue_presentation", wraps=protocol._queue_presentation) as queue:
+            protocol.transmit()
+        staged = [entry.args[:2] for entry in queue.call_args_list]
+        self.assertEqual(staged[0][0], link._GAMEPLAY_CHANGE_HEADER)
+        self.assertEqual(staged[1:], [(link._LOOT_MOTION_HEADER, frame) for frame in motion[1:]])
 
     async def test_application_invalid_body_and_handler_error_keep_link_usable(self):
         async def on_request(_, payload):
