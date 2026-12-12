@@ -895,6 +895,56 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[switches.KEY], {lamp: lamp_state, radio: radio_state})
         client.bridge.command.assert_awaited_once_with(*command[1:], timeout=.35, update_status=False, skip_if_busy=True)
 
+    async def test_room_reload_projects_last_confirmed_switch_after_snapshot_omission(self):
+        area, session, epoch, save = OBSERVATORY, *("1" * 32, "2" * 32, "3" * 32)
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        room = "/CommunityMaps/Outbuilding.Outbuilding:PersistentLevel."
+        radio = f"Prop_Radio01_C {room}Radio_1"
+        lamp = f"Prop_Lantern_01_C {room}Lamp_1"
+        on = {"powered": True, "media": "Current Song.wav", switches.OBSERVED: 12}
+        broken = {"powered": False, "lamp": "broken", switches.OBSERVED: 13}
+        frame = {"map": area, "epoch": epoch, "switches": {radio: on, lamp: broken}}
+        view = switches.GuestView()
+        sent = gameplay_snapshot.HostSnapshots()
+        received = gameplay_snapshot.ClientSnapshots()
+
+        def receive(payload):
+            wire = sent.encode("guest", "character", received.base or "",
+                               {"zone": area, "zone_epoch": epoch, "gameplay": payload},
+                               row_updates=True, field_updates=gameplay_snapshot.COMPACT_DELTA_LEVEL)
+            displayed = received.read(wire)
+            view.reconcile(displayed, area, epoch)
+            return displayed
+
+        receive({switches.KEY: frame})
+
+        # Native retires local presentation while the room is hidden. The
+        # newest bounded host snapshot can omit these devices altogether.
+        game = {"map": area, "state": "connected", "pawns": {"local": {"name": pawn}}, "sequence": 16,
+                "save_scope": save, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        reply = {**game, doors.LOCAL_SCOPE: pawn, switches.KEY: {radio: on, lamp: broken}}
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                 bridge=SimpleNamespace(command=AsyncMock(return_value=reply)))
+        gameplay = receive({})
+        projected = await view.project_resident(client, gameplay.get(switches.KEY))
+        self.assertEqual(projected[switches.KEY], {radio: on, lamp: broken})
+        self.assertIsNone(received.read_only_section(switches.KEY))
+        self.assertEqual(set(client.bridge.command.await_args.args[4:]),
+                         {f"{radio}|1|media=Current Song.wav|12", f"{lamp}|0|broken|13"})
+
+        # The next real observation supersedes the previous media and the
+        # lamp's exact retirement must survive omission of the retirement row.
+        off = {"powered": False, switches.OBSERVED: 16}
+        newer = {**frame, "switches": {radio: off}, "retired": {lamp: 15}}
+        displayed = receive({switches.KEY: newer})
+        self.assertEqual(displayed[switches.KEY]["switches"], {radio: off})
+        gameplay = receive({})
+        self.assertEqual(gameplay[switches.KEY]["switches"], {radio: off})
+        self.assertEqual(newer["switches"], {radio: off})
+        gameplay = {}
+        view.reconcile(gameplay, area, "4" * 32)
+        self.assertEqual(gameplay, {})
+
     async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
         frame = {"map": "/CommunityMaps/Shelter", "switches": {}}

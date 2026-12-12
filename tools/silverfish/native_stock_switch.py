@@ -2,7 +2,7 @@
 
 import re
 import time
-from itertools import chain
+from itertools import chain, islice
 
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
@@ -251,6 +251,7 @@ class GuestView:
     def __init__(self):
         self.scope = None
         self.receipts = {}
+        self.streamed = {}
         self.project_cursor = 0
         self.projection_retry = ProjectionRetry(_MAX_POWER_ROWS)
         self.media_clock = None
@@ -277,6 +278,7 @@ class GuestView:
         if (area, epoch) != self.scope:
             self.scope = area, epoch
             self.receipts.clear()
+            self.streamed.clear()
             self.project_cursor = 0
             self.projection_retry.bind(None)
 
@@ -303,20 +305,37 @@ class GuestView:
 
     def reconcile(self, gameplay, area, epoch):
         self._visit(area, epoch)
-        if not self.receipts:
-            return
         frame = gameplay.get(KEY, {"map": area, "epoch": epoch, "switches": {}})
-        if (frame.get("map"), frame.get("epoch")) != self.scope:
+        if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != self.scope
+                or not isinstance(rows := frame.get("switches"), dict)):
             return
-        rows = frame["switches"]
+        if "retired" in frame or "sequence" in frame:
+            for actor, row in tuple(self.streamed.items()):
+                if actor not in rows and _retired_version(frame, actor) >= row[OBSERVED]:
+                    del self.streamed[actor]
+        for actor, row in rows.items():
+            if (not isinstance(row, dict) or not _version(version := row.get(OBSERVED)) or not version
+                    or self.streamed.get(actor) == row or not isinstance(actor, str)
+                    or actor.partition(" ")[2].partition(".")[0] == area or not actor_package(actor)):
+                continue
+            self.streamed.pop(actor, None)
+            if len(self.streamed) == _MAX_POWER_ROWS:
+                del self.streamed[next(iter(self.streamed))]
+            self.streamed[actor] = row
         for actor, row in tuple(self.receipts.items()):
             current = rows.get(actor)
             observed = current.get(OBSERVED, 0) if current is not None else _retired_version(frame, actor)
             if observed >= row[OBSERVED]:
                 del self.receipts[actor]
-        if self.receipts:
+        current = rows | self.receipts if self.receipts else rows
+        # A bounded snapshot can omit a device while its local actor is unloaded.
+        # Keep recent streamed confirmations available when that actor returns.
+        room = max(0, 2 * _MAX_POWER_ROWS - len(current))
+        omitted = dict(islice(((actor, self.streamed[actor]) for actor in reversed(self.streamed)
+                               if actor not in current), room))
+        if omitted or self.receipts:
             # The wire decoder still needs the snapshot as sent for its next delta.
-            gameplay[KEY] = {**frame, "switches": rows | self.receipts}
+            gameplay[KEY] = {**frame, "switches": current | omitted}
 
     async def project_resident(self, client, frame, *, sequence=None, exact_actor=None, receipt_clock=None):
         game = client.last_game
@@ -327,7 +346,7 @@ class GuestView:
         session, epoch, area, pawn = visit
         save = scope[1]
         if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
-                # The host roster and immediate receipts each have their own bound.
+                # Leave room for immediate receipts and confirmed streamed devices.
                 or not isinstance(rows := frame.get("switches"), dict) or len(rows) > 2 * _MAX_POWER_ROWS
                 or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return game
