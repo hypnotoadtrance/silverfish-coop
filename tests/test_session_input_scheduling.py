@@ -1054,8 +1054,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await client.poll_stock_inventory(True, previews_only=True))
         self.assertIsNone(client.stock_inventory_job)
         self.assertEqual(calls, [combat.RELOAD])
-        self.assertTrue(combat.pending_inventory_ammo(client, {**view, "mode": "split", "guid": reserve}))
-        self.assertFalse(combat.pending_inventory_ammo(client, {**view, "guid": "D" * 32}))
+        self.assertTrue(combat.pending_inventory_combat(client, {**view, "mode": "split", "guid": reserve}))
+        self.assertFalse(combat.pending_inventory_combat(client, {**view, "guid": "D" * 32}))
 
         deliver.set()
         await client.leave_session("d" * 32)
@@ -1064,6 +1064,74 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.guest_ui.refresh.assert_not_awaited()
         client.bridge.command.assert_awaited_once_with("native-inventory-stock-drop-finish", epoch, "5",
                                                        "unequipped", "1", "8", timeout=5)
+
+    async def test_stock_drop_waits_for_the_same_weapons_already_captured_melee_hit(self):
+        combat, drop, record = (service.native_resident_combat, service.native_guest_drop,
+                                service.native_guest_drop_record)
+        epoch, session, guid = "b" * 32, "c" * 32, "A" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        scope = session, epoch, "guest-save", OBSERVATORY, pawn
+        body = f"{guid}|player:42;Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "-"])
+        contact = combat.MeleeContactInput(scope, 1, body)
+        started, settle = asyncio.Event(), asyncio.Event()
+        calls = []
+        carried = True
+
+        async def request(payload, *, timeout):
+            nonlocal carried
+            action, operation = payload["action"], payload["operation_id"]
+            calls.append(action)
+            if action == combat.MELEE:
+                started.set()
+                await settle.wait()
+                if not carried:
+                    return {"ok": False, "error": "reported_contact_carried_item"}
+                return {"ok": True, contact.result_key: {
+                    "character": "guest", "operation_id": operation, "session": session, "visit": epoch,
+                    "map": OBSERVATORY, "sequence": 1, "contact": body, "status": "applied", "effect": "hit",
+                }}
+            self.assertEqual(action, drop.DROP)
+            carried = False
+            return {"ok": True, drop.RESULT: {
+                "state": "dropped", "drop_id": operation, "owner": "guest", "guid": guid,
+                "quantity": 1, "map": OBSERVATORY, "location": [12, 34, 56],
+                "class_path": "/Game/Classes/Weapons/MeleeWeapons/MeleeWep_HeavyPipe.MeleeWep_HeavyPipe_C",
+            }}
+
+        client = self.guest(AsyncMock(side_effect=request))
+        self.addAsyncCleanup(client.guest_personal_actions.close)
+        self.addAsyncCleanup(client.cancel_stock_inventory)
+        client.transport.game_access = True
+        client.zone_epoch, client.host_session, client.expected_zone = epoch, session, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "sequence": 30, "save_scope": scope[2],
+                            service.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": pawn}}}
+        client.bridge.input_namespace = uuid.NAMESPACE_DNS
+        client.bridge.resident_personal_inputs.side_effect = ([contact], [], [])
+        client.bridge.resident_personal_input_pending.return_value = False
+        client.bridge.command = AsyncMock(return_value=client.last_game)
+        client.guest_ui.refresh = AsyncMock()
+
+        await client.guest_personal_actions.poll(client, True)
+        await asyncio.wait_for(started.wait(), .5)
+        view = {"area": OBSERVATORY, "pawn": pawn, "epoch": epoch, "sequence": 5, "mode": "drop",
+                "entry": "ctrl_click", "guid": guid, "count": 1, "expected": 0, "layout_preview": "dropped"}
+        client.last_game[record.STOCK_ACTION_KEY] = view
+        self.assertTrue(await client.poll_stock_inventory(True, previews_only=True))
+        self.assertIsNone(client.stock_inventory_job)
+        self.assertTrue(carried)
+        self.assertTrue(combat.pending_inventory_combat(client, {**view, "mode": "quick-drop"}))
+        self.assertFalse(combat.pending_inventory_combat(client, {**view, "guid": "D" * 32}))
+        self.assertFalse(combat.pending_inventory_combat(client, {**view, "mode": "unequip"}))
+
+        settle.set()
+        self.assertFalse(await client.guest_personal_actions.task)
+        self.assertFalse(await client.guest_personal_actions.poll(client, True))
+        self.assertTrue(await client.poll_stock_inventory(True, previews_only=True))
+        await client.stock_inventory_job[2]
+        self.assertEqual(calls, [combat.MELEE, drop.DROP])
+        self.assertFalse(carried)
+        self.assertIn("native_stock_inventory_action", [event.args[0] for event in client.control.event.call_args_list])
 
     async def test_backpack_report_cannot_finish_in_another_visit(self):
         drop, record = service.native_guest_drop, service.native_guest_drop_record

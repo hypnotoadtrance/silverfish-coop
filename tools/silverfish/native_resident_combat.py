@@ -162,7 +162,7 @@ class ReloadInput(native_inventory_layout.PersonalInput):
     body_key = "reload"
 
 
-def pending_inventory_ammo(client, action: dict) -> bool:
+def pending_inventory_combat(client, action: dict) -> bool:
     mode = action["mode"]
     if mode not in {"drop", "quick-drop", "equip", "unequip", "unload", "split", "merge"}:
         return False
@@ -179,6 +179,9 @@ def pending_inventory_ammo(client, action: dict) -> bool:
         if report.scope != scope:
             continue
         if isinstance(report, ShotInput) and report.body.partition("|")[0] in items:
+            return True
+        if (isinstance(report, MeleeContactInput) and mode in ("drop", "quick-drop")
+                and report.body.partition("|")[0] == action["guid"]):
             return True
         if isinstance(report, ReloadInput):
             fields = report.body.split("|")

@@ -9036,8 +9036,9 @@ class Client:
         if action is not None and (action["area"], action["pawn"]) != visit[2:]:
             action = None
         layout = action is not None and action.get("layout_preview") is not None
-        # A host inventory receipt can otherwise project the pre-shot or pre-reload count.
-        if action and native_resident_combat.pending_inventory_ammo(self, action):
+        # Settle captured ammo and hits before a competing backpack receipt
+        # can restore an old count or remove the weapon needed by the hit.
+        if action and native_resident_combat.pending_inventory_combat(self, action):
             return layout
         if action and (layout or not previews_only):
             work = native_guest_drop.service_stock_view(self, active, visit=visit)
