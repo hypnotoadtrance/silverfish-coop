@@ -125,6 +125,7 @@ namespace
     };
     std::array<H::GlobalCallbackId, 5> hooks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
     U::FName spawn_field, overlap, electrode, roaming_teleport, fixed_prop_name, update_storm_track, rain_lightning_strike;
+    U::FName starburst_name, vortex_name;
     U::FName gravity, gravity_graph, gravity_add_actors;
     U::FName radiation_source, radiation_graph, radiation_damage;
     U::FName glass_web, glass_thread, glass_generate, glass_overlap, glass_break;
@@ -909,18 +910,47 @@ namespace
         return stock_data_only_family(type, standing_tank_name, standing_tank_class);
     }
 
-    U::UClass* resident_electrode_family(U::UClass* type)
+    U::UClass* resident_blast_trap_family(U::UClass* type, U::FName name, const U::TCHAR* path,
+        U::FWeakObjectPtr& cached_family)
     {
         if (!type || !type->HasAnyClassFlags(U::CLASS_CompiledFromBlueprint)) return nullptr;
-        if (type->GetFName() == electrode && type->GetPathName() == electrode_class) return type;
-        static thread_local U::FWeakObjectPtr cached_family;
+        if (type->GetFName() == name && type->GetPathName() == path) return type;
         auto* family = U::Cast<U::UClass>(cached_family.Get());
         if (!family) cached_family = family =
-            U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, electrode_class);
+            U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, path);
         if (!family || !type->IsChildOf(family)) return nullptr;
         // The stock guest suppresses the inherited trigger graph, which is only
         // suitable when every intervening Blueprint adds data without a graph.
-        return stock_data_only_family(type, electrode, electrode_class);
+        return stock_data_only_family(type, name, path);
+    }
+
+    U::UClass* resident_electrode_family(U::UClass* type)
+    {
+        static thread_local U::FWeakObjectPtr family;
+        return resident_blast_trap_family(type, electrode, electrode_class, family);
+    }
+
+    U::UClass* resident_starburst_family(U::UClass* type)
+    {
+        static thread_local U::FWeakObjectPtr family;
+        return resident_blast_trap_family(type, starburst_name, starburst_class, family);
+    }
+
+    U::UClass* resident_vortex_family(U::UClass* type)
+    {
+        static thread_local U::FWeakObjectPtr family;
+        return resident_blast_trap_family(type, vortex_name, vortex_class, family);
+    }
+
+    bool inherited_resident_trap_event(U::UObject* actor, U::UClass* type, U::UFunction* function, U::FName name)
+    {
+        auto* owner = function->GetOuterPrivate();
+        if (!owner || owner == type || actor->GetFunctionByNameInChain(name) != function) return false;
+        const auto owner_name = owner->GetFName();
+        if (owner_name == electrode) return resident_electrode_family(type) == owner;
+        if (name != overlap || function->GetNumParms() != 6) return false;
+        if (owner_name == vortex_name) return resident_vortex_family(type) == owner;
+        return owner_name == starburst_name && resident_starburst_family(type) == owner;
     }
 
     bool fixed_prop_class(U::UObject* type)
@@ -2415,28 +2445,27 @@ namespace
         if (!field && !trap && !roaming && !gravity_well && !pyrogeist_body && !pyrogeist_jet &&
             !shadow_sphere && !angler_lamp && !observing && !canister && !fixed && !ball_radiation) return;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-        const bool inherited_electrode = trap && !guest_session && binding && binding != type && binding->GetFName() == electrode &&
-            resident_electrode_family(type) == binding && actor->GetFunctionByNameInChain(name) == function && guest_network_world(world);
+        const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        const bool inherited_trap = trap && !guest_session && resident_guest &&
+            inherited_resident_trap_event(actor, type, function, name);
         if (canister)
         {
             if (!canister_class(type) || !binding || (binding != type && binding->GetPathName() != physics_prop)) return;
             if ((drum || standing_tank) && (!actor->HasAnyFlags(U::RF_WasLoaded) || !world ||
                 object(world, STR("PersistentLevel")) != actor->GetOuterPrivate() || (name == receive_tick && binding != type))) return;
         }
-        else if (!fixed && !pyrogeist_jet && !inherited_electrode && binding != type) return;
+        else if (!fixed && !pyrogeist_jet && !inherited_trap && binding != type) return;
         if (field)
         {
             if (type->GetPathName() != field_class || function->GetNumParms() != 0 || !replicated_field(actor, world)) return;
         }
-        else if (!canister && !fixed && (class_name == electrode || inherited_electrode))
+        else if (!canister && !fixed && (class_name == electrode || (inherited_trap && binding->GetFName() == electrode)))
         {
             // Keep arming, blast creation, and queued graph continuations on the host.
-            if (!inherited_electrode && type->GetPathName() != electrode_class) return;
+            if (!inherited_trap && type->GetPathName() != electrode_class) return;
         }
         else if (!special && !canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
-                 (function->GetNumParms() != 6 || !trap_class(type))) return;
-        const bool resident_guest = inherited_electrode ||
-            (silverfish::native_guest_join::ordinary_active() && guest_network_world(world));
+                 (function->GetNumParms() != 6 || (!inherited_trap && !trap_class(type)))) return;
         if (special && !resident_guest && (!world || world->GetPathName() != crossroads_world)) return;
         const auto trap_path = resident_guest ? resident_trap_path(type) : std::wstring_view{};
         const bool resident_observer = observing && trap_path == observer_class &&
@@ -3410,6 +3439,8 @@ namespace silverfish::native_anomaly_fields
         radiation_graph = U::FName{STR("ExecuteUbergraph_RadSource_BP"), U::FNAME_Add};
         radiation_damage = U::FName{STR("FireDmg_Actor"), U::FNAME_Add};
         electrode = U::FName{STR("Electrode_BP_C"), U::FNAME_Add};
+        starburst_name = U::FName{STR("Starburst_BP_C"), U::FNAME_Add};
+        vortex_name = U::FName{STR("VortexTrap_BP_C"), U::FNAME_Add};
         burner_jet_name = U::FName{STR("Fire_Jet_BP_C"), U::FNAME_Add};
         burner_jet_overlap = U::FName{STR(
             "BndEvt__Fire_BP_Capsule_K2Node_ComponentBoundEvent_1_ComponentBeginOverlapSignature__DelegateSignature"), U::FNAME_Add};

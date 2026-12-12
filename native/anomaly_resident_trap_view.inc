@@ -286,7 +286,8 @@
         for (const auto& entry : resident_guest_traps.actors)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
-            if (!reflected::exact(actor, vortex_class) || !reflected::live_actor(actor, world) || actor->GetActorEnableCollision())
+            if (!reflected::live_actor(actor, world) || !resident_vortex_family(actor->GetClassPrivate()) ||
+                actor->GetActorEnableCollision())
                 continue;
             const auto point = owned_component_point(actor, STR("Sphere1"));
             auto* anim = object(actor, STR("Anim"));

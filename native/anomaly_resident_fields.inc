@@ -39,7 +39,10 @@
             const auto expected = resident_trap_classes[name - resident_trap_names.begin()];
             if (type->GetPathName() == expected) return expected;
         }
-        return resident_electrode_family(type) ? electrode_class : std::wstring_view{};
+        if (resident_electrode_family(type)) return electrode_class;
+        if (resident_vortex_family(type)) return vortex_class;
+        if (resident_starburst_family(type)) return starburst_class;
+        return {};
     }
 
     bool resident_placed_trap(std::wstring_view path)
@@ -237,8 +240,7 @@
                 std::vector<U::AActor*> actors;
                 U::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
                 for (auto* actor : actors)
-                    if (actor && (actor->GetClassPrivate() == family ||
-                            (family_path == electrode_class && resident_electrode_family(actor->GetClassPrivate()) == family)) &&
+                    if (actor && resident_trap_path(actor->GetClassPrivate()) == family_path &&
                         (actor->HasAnyFlags(U::RF_WasLoaded) ||
                             (!host && resident_trap_replica(actor)) ||
                             (host && (family_path == observer_class || family_path == shadow_class) &&

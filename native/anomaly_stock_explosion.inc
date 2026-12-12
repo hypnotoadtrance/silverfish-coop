@@ -273,11 +273,11 @@
         auto* source = single_explosion_source(explosion);
         if (!explosion_authority(source, world)) return false;
         if (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true) return false;
-        const auto path = source->GetClassPrivate()->GetPathName();
-        const auto vortex = path == vortex_class;
+        auto* type = source->GetClassPrivate();
+        const auto vortex = resident_vortex_family(type) != nullptr;
         const auto* media = vortex ? blast_media::find("vortex") :
-            path == starburst_class ? blast_media::find("blast") :
-            resident_electrode_family(source->GetClassPrivate()) ? blast_media::find("electrode") : nullptr;
+            resident_starburst_family(type) ? blast_media::find("blast") :
+            resident_electrode_family(type) ? blast_media::find("electrode") : nullptr;
         if (!media) return false;
         const auto blast = read_explosion(explosion, media);
         const auto center = owned_component_point(source, vortex ? STR("Sphere1") : STR("Sphere"));
