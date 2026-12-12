@@ -117,10 +117,15 @@
             !silverfish::native_host_resume::ordinary_active() || !reflected::live(actor) ||
             !resident_electrode_family(actor->GetClassPrivate()) ||
             !actor->HasAnyFlags(U::RF_WasLoaded)) return;
-        auto* world = actor->GetWorld();
-        if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
-        if (!destroyed && actor->GetLevel() == object(world, STR("PersistentLevel"))) return;
         auto& view = resident_electrodes;
+        auto* world = resident_anomaly_world(actor);
+        // EndPlay can follow removal of the streaming registration. Only reuse
+        // the world for this exact occurrence if it was already enrolled there.
+        if (!world && std::ranges::any_of(view.actors,
+            [actor](const TrapVisual& entry) { return entry.actor.Get() == actor; }))
+            world = U::Cast<U::UWorld>(view.world.Get());
+        if (!resident_listen_world(world) || !explosion_authority(actor, actor->GetWorld())) return;
+        if (!destroyed && actor->GetLevel() == object(world, STR("PersistentLevel"))) return;
         scope_trap_view(view, world);
         auto id = electrode_identity(actor);
         if (id.empty()) return;
@@ -160,12 +165,15 @@
         const auto now = Clock::now();
         if (now < view.next_sample) return view.frame;
         view.next_sample = now + std::chrono::milliseconds(125);
-        std::erase_if(view.actors, [world](const TrapVisual& row) { return !reflected::live_actor(row.actor.Get(), world); });
+        std::erase_if(view.actors, [world](const TrapVisual& row) {
+            return !live_resident_anomaly(U::Cast<U::AActor>(row.actor.Get()), world);
+        });
         std::vector<ElectrodePhase> snapshot;
         snapshot.reserve(view.actors.size() + view.phases.size());
         for (const auto& row : view.actors)
         {
             auto* actor = static_cast<U::AActor*>(row.actor.Get());
+            if (!silverfish::native_zone::visible_actor_level(actor, world)) continue;
             auto id = electrode_identity(actor);
             const auto triggered = reflected::flag(actor, STR("Triggered"));
             if (!id.empty() && triggered && resume_electrode_phase(view.phases, id))
@@ -255,7 +263,9 @@
         const auto now = Clock::now();
         if (now < view.next_sample) return;
         view.next_sample = now + std::chrono::milliseconds(125);
-        std::erase_if(view.actors, [world](const TrapVisual& entry) { return !reflected::live_actor(entry.actor.Get(), world); });
+        std::erase_if(view.actors, [world](const TrapVisual& entry) {
+            return !live_resident_anomaly(U::Cast<U::AActor>(entry.actor.Get()), world);
+        });
         if (view.phases.empty()) return;
         auto* family = reflected::find<U::UClass>(electrode_class);
         if (!family) return;
@@ -264,7 +274,7 @@
             auto* entry = find_passive_electrode(family, phase);
             if (!entry) continue;
             auto* actor = static_cast<U::AActor*>(entry->actor.Get());
-            if (entry->retired) continue;
+            if (entry->retired || !silverfish::native_zone::visible_actor_level(actor, world)) continue;
             if (phase.mode == '2')
             {
                 reflected::Call hide{actor, STR("/Script/Engine.Actor:SetActorHiddenInGame"), 1, 1};
@@ -286,7 +296,8 @@
         for (const auto& entry : resident_guest_traps.actors)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
-            if (!reflected::live_actor(actor, world) || !resident_vortex_family(actor->GetClassPrivate()) ||
+            if (!live_resident_anomaly(actor, world) || !silverfish::native_zone::visible_actor_level(actor, world) ||
+                !resident_vortex_family(actor->GetClassPrivate()) ||
                 actor->GetActorEnableCollision())
                 continue;
             const auto point = owned_component_point(actor, STR("Sphere1"));

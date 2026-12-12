@@ -1829,6 +1829,25 @@ namespace
     }
 
 #include "anomaly_acid.inc"
+
+    bool live_resident_anomaly(U::AActor* actor, U::UWorld* world)
+    {
+        return silverfish::native_zone::loaded_actor_level(actor, world) &&
+            silverfish::weather_reflection::flag(actor, STR("bActorIsBeingDestroyed")) == false;
+    }
+
+    U::UWorld* resident_anomaly_world(U::AActor* actor)
+    {
+        if (!silverfish::weather_reflection::live(actor)) return nullptr;
+        auto* reported = actor->GetWorld();
+        auto* owner = U::Cast<U::UWorld>(object(actor->GetLevel(), STR("OwningWorld")));
+        if (owner && owner != reported)
+            return silverfish::native_zone::loaded_actor_level(actor, owner) ? owner : nullptr;
+        if ((resident_listen_world(reported) || guest_network_world(reported)) &&
+            silverfish::native_zone::loaded_actor_level(actor, reported)) return reported;
+        return silverfish::native_zone::gameplay_world_for_actor(actor);
+    }
+
 #include "anomaly_fixed_props.inc"
 #include "anomaly_mobile_props.inc"
 #include "anomaly_drum_fire.inc"
@@ -2014,7 +2033,7 @@ namespace
                     continue;
                 }
                 if (!silverfish::native_zone::visible_actor_level(actor, world)) continue;
-                publish_resident_trap(actor, lingering_class, false);
+                publish_resident_trap(actor, world, lingering_class, false);
                 entry.published = reflected::flag(actor, STR("bReplicates")) == true &&
                     reflected::flag(actor, STR("bReplicateMovement")) == true;
             }
@@ -2445,7 +2464,13 @@ namespace
         if (!field && !trap && !roaming && !gravity_well && !pyrogeist_body && !pyrogeist_jet &&
             !shadow_sphere && !angler_lamp && !observing && !canister && !fixed && !ball_radiation) return;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-        const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        const bool ordinary_guest = silverfish::native_guest_join::ordinary_active();
+        bool resident_guest = ordinary_guest && guest_network_world(world);
+        if (!resident_guest && ordinary_guest && !guest_session && trap && !resident_trap_path(type).empty())
+        {
+            world = resident_anomaly_world(static_cast<U::AActor*>(actor));
+            resident_guest = guest_network_world(world);
+        }
         const bool inherited_trap = trap && !guest_session && resident_guest &&
             inherited_resident_trap_event(actor, type, function, name);
         if (canister)

@@ -114,7 +114,7 @@
         remember_trap_view(resident_guest_traps, actor, world);
     }
 
-    void publish_resident_trap(U::AActor* actor, std::wstring_view path, bool placed)
+    void publish_resident_trap(U::AActor* actor, U::UWorld* world, std::wstring_view path, bool placed)
     {
         auto* role = property<U::FByteProperty>(actor, STR("Role"));
         auto* frequency = property<U::FFloatProperty>(actor, STR("NetUpdateFrequency"));
@@ -134,9 +134,9 @@
         reflected::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
         if (reflected::flag(actor, STR("bReplicates")) == true)
         {
-            if (path == electrode_class) remember_trap_view(resident_electrodes, actor, actor->GetWorld());
-            if (path == observer_class) remember_resident_observer(actor, actor->GetWorld(), true);
-            if (path == angler_class) remember_resident_angler(actor, actor->GetWorld(), true);
+            if (path == electrode_class) remember_trap_view(resident_electrodes, actor, world);
+            if (path == observer_class) remember_resident_observer(actor, world, true);
+            if (path == angler_class) remember_resident_angler(actor, world, true);
         }
     }
 
@@ -153,7 +153,7 @@
         auto* type = reflected::live(actor) ? actor->GetClassPrivate() : nullptr;
         if (!stock_field || !type || function->GetOuterPrivate() != stock_field ||
             !type->IsChildOf(stock_field)) return;
-        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        auto* world = resident_anomaly_world(static_cast<U::AActor*>(actor));
         if (!world || (guest && !guest_network_world(world))) return;
         auto* roster = property<U::FArrayProperty>(actor, STR("Anomalies"));
         auto* entry = roster ? U::CastField<U::FClassProperty>(roster->GetInner()) : nullptr;
@@ -191,7 +191,7 @@
              !silverfish::native_host_resume::ordinary_active())) return;
         const auto path = resident_trap_path(actor->GetClassPrivate());
         if (path.empty() || !reflected::live(actor)) return;
-        auto* world = actor->GetWorld();
+        auto* world = resident_anomaly_world(actor);
         if (!world) return;
         const bool placed = actor->HasAnyFlags(U::RF_WasLoaded) && resident_placed_trap(path);
         if (silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
@@ -256,14 +256,13 @@
         {
             auto pending = resident_pending_traps.front();
             resident_pending_traps.pop_front();
-            auto* value = pending.actor.Get();
-            if (!reflected::live_actor(value, world)) continue;
+            auto* actor = U::Cast<U::AActor>(pending.actor.Get());
+            if (!live_resident_anomaly(actor, world)) continue;
             if (pending.retry > now)
             {
                 resident_pending_traps.push_back(std::move(pending));
                 continue;
             }
-            auto* actor = static_cast<U::AActor*>(value);
             const auto path = resident_trap_path(actor->GetClassPrivate());
             if (path.empty()) continue;
             // BeginPlay or the admission scan can see the actor before its
@@ -275,7 +274,7 @@
                 continue;
             }
             const bool placed = actor->HasAnyFlags(U::RF_WasLoaded) && resident_placed_trap(path);
-            if (host && (placed || resident_field_child(actor))) publish_resident_trap(actor, path, placed);
+            if (host && (placed || resident_field_child(actor))) publish_resident_trap(actor, world, path, placed);
             else if (!host && (placed || resident_trap_replica(actor)))
                 prepare_passive_trap(actor, world, path, false);
         }

@@ -34,13 +34,16 @@
             fn->GetNumParms() != 6 || fn->GetReturnProperty() || fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             !reflected::live(actor)) return;
         auto* type = actor->GetClassPrivate();
-        if (!type || type != fn->GetOuterPrivate() || actor->GetFunctionByNameInChain(overlap) != fn) return;
+        auto* binding = fn->GetOuterPrivate();
+        if (!type || !binding || actor->GetFunctionByNameInChain(overlap) != fn) return;
         const auto path = resident_trap_path(type);
-        const bool burner = path == burner_class;
-        if ((!burner && path != starburst_class) ||
+        const bool burner = path == burner_class && type == binding;
+        const bool starburst = path == starburst_class && resident_starburst_family(type) == binding;
+        if ((!burner && !starburst) ||
             (!actor->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(actor, STR("bReplicates")) != true)) return;
-        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-        if (!resident_listen_world(world) || !explosion_authority(actor, world) ||
+        auto* trap = static_cast<U::AActor*>(actor);
+        auto* world = resident_anomaly_world(trap);
+        if (!resident_listen_world(world) || !resident_anomaly_authority(trap, world) ||
             std::ranges::any_of(resident_trap_contacts, [actor](const auto& slot) { return slot.source.Get() == actor; }))
             return;
         if (!burner && starburst_radiation(actor) != 50.) return;
@@ -61,7 +64,7 @@
         auto* emitter = object(actor, STR("Emmiter"));
         auto* system = object(emitter, STR("Asset"));
         const auto* media = blast_media::find("charge");
-        if (!media || !explosion_authority(actor, world) || starburst_radiation(actor) != 2000. ||
+        if (!media || !resident_anomaly_authority(actor, world) || starburst_radiation(actor) != 2000. ||
             !reflected::exact(emitter, STR("/Script/Niagara.NiagaraComponent")) ||
             !reflected::exact(system, drum_particle_type) || system->GetPathName() != media->particle) return;
         const auto point = owned_component_point(actor, STR("Sphere"));

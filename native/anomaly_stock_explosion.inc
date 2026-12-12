@@ -54,6 +54,12 @@
             role && role->GetPropertyValueInContainer(actor) == 3;
     }
 
+    bool resident_anomaly_authority(U::AActor* actor, U::UWorld* world)
+    {
+        return silverfish::native_zone::loaded_actor_level(actor, world) &&
+            explosion_authority(actor, actor->GetWorld());
+    }
+
     bool close_explosion_point(const std::array<double, 3>& a, const std::array<double, 3>& b)
     {
         return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 3;
@@ -271,7 +277,7 @@
                 return true;
             }
         auto* source = single_explosion_source(explosion);
-        if (!explosion_authority(source, world)) return false;
+        if (!resident_anomaly_authority(source, world)) return false;
         if (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true) return false;
         auto* type = source->GetClassPrivate();
         const auto vortex = resident_vortex_family(type) != nullptr;
