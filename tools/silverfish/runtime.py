@@ -141,7 +141,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-friendly-fire",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
-    "native-resident-host-travel-release", *_NATIVE_RESIDENT_HOST_DEPARTURES,
+    "native-resident-host-travel-release",
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -5120,6 +5120,26 @@ class Bridge:
             status.update(mode="client", state="joining", map=MENU, server_connection=False, remote_clients=0)
         return status
 
+    async def _resident_departure_refusal(self, fields: tuple[str, ...]) -> str | None:
+        source_index = 4 if fields[1] == "native-resident-host-dream-travel" else 3
+        if len(fields) <= source_index:
+            return None
+        nonce, scope, source = fields[0], fields[2], fields[source_index]
+
+        def refused_in_source(game):
+            ack = game.get("ack", {})
+            return (game.get(NATIVE_RESIDENT_HOST_STATUS) is True
+                    and (game.get("mode"), game.get("state"), game.get("map"), game.get("save_scope"))
+                    == ("host", "hosting", source, scope)
+                    and (ack.get("id"), ack.get("result")) == (nonce, "error")
+                    and bool(ack.get("message")))
+
+        try:
+            status = await self.wait_for(refused_in_source, timeout=.35, interval=.025)
+        except (TimeoutError, RuntimeError):
+            return None
+        return status["ack"]["message"]
+
     @staticmethod
     def _local_spatial_cue_reply(raw: str, fields: tuple[str, ...]) -> dict:
         lightning = fields[1] == native_weather_view.LIGHTNING_PLAY
@@ -5338,12 +5358,23 @@ class Bridge:
                                              interval=.025, file_reply=True)
         else:
             payload = header + (catalog_body or b"")
-            if skip_if_busy:
-                raw = await self.local_bridge.command(payload, timeout, skip_if_busy=True, timing=timing)
-            elif timing is None:
-                raw = await self.local_bridge.command(payload, timeout)
-            else:
-                raw = await self.local_bridge.command(payload, timeout, timing=timing)
+            try:
+                if skip_if_busy:
+                    raw = await self.local_bridge.command(payload, timeout, skip_if_busy=True, timing=timing)
+                elif timing is None:
+                    raw = await self.local_bridge.command(payload, timeout)
+                else:
+                    raw = await self.local_bridge.command(payload, timeout, timing=timing)
+                if action in _NATIVE_RESIDENT_HOST_DEPARTURES:
+                    return self._local_resident_lifecycle_reply(raw, fields)
+            except (LocalCommandReplyUnavailable, TimeoutError):
+                # The host also publishes the command result on its status feed. A
+                # verified refusal keeps the source visit. Successful departures
+                # with a missing reply still require proof of destination arrival.
+                if action in _NATIVE_RESIDENT_HOST_DEPARTURES:
+                    if refusal := await self._resident_departure_refusal(fields):
+                        raise RuntimeError(refusal) from None
+                raise
             if action in native_flare.LOCAL_COMMANDS:
                 return native_flare.parse_resident_reply(raw, fields)
             if action in native_inventory_layout.LOCAL_COMMANDS:

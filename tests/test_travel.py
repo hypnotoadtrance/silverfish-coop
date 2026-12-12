@@ -169,12 +169,41 @@ class AuthoredCrossingEventTests(unittest.TestCase):
 
 
 class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lost_native_departure_refusal_is_recovered_from_the_host_status(self):
+        route = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")
+        scope, command_id = "b" * 32, "e" * 32
+        for loss in (TimeoutError("lost departure reply"), "unreadable reply"):
+            with self.subTest(loss=loss):
+                bridge = Bridge(Path("unused"), Mock())
+                bridge.process.poll.return_value = None
+                bridge.local_bridge = SimpleNamespace(command=AsyncMock(
+                    side_effect=loss if isinstance(loss, Exception) else None, return_value=loss))
+                refusal = {"id": command_id, "result": "error", "message": "exit_crossing_unavailable"}
+                frame = {
+                    "sequence": 7, NATIVE_RESIDENT_HOST_STATUS: True, "mode": "host", "state": "hosting",
+                    "map": route.source, "save_scope": scope, "ack": refusal,
+                }
+                bridge.snapshot = Mock(side_effect=(
+                    dict(frame, ack=dict(refusal, id="f" * 32)),
+                    dict(frame, save_scope="wrong"),
+                    dict(frame, map=route.destination),
+                    dict(frame, ack=dict(refusal, result="accepted")),
+                    frame,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "^exit_crossing_unavailable$") as recovered:
+                    await bridge.command("native-resident-host-travel", scope, route.source, route.destination,
+                                         command_id=command_id)
+                self.assertNotIsInstance(recovered.exception, LocalCommandReplyUnavailable)
+                bridge.local_bridge.command.assert_awaited_once()
+                self.assertEqual(bridge.snapshot.call_count, 5)
+
     async def test_native_departure_receipt_distinguishes_a_lost_ack_from_an_explicit_refusal(self):
         bridge = Bridge(Path("unused"), Mock())
         bridge.local_bridge = SimpleNamespace(command=AsyncMock())
+        bridge.wait_for = AsyncMock(side_effect=TimeoutError("no matching host status"))
 
         def reply(payload, _timeout, *, matching, result):
-            ticket, action, scope = payload.decode().strip().split("\t")
+            ticket, action, scope, *_ = payload.decode().strip().split("\t")
             if not matching:
                 ticket = "1" * 32
             return f"native-resident-host-reply\t1\t{ticket}\t{action}\t7\t{result}\t{scope}\texit_crossing_unavailable\n"
@@ -182,13 +211,16 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge.command.side_effect = lambda payload, timeout: reply(
             payload, timeout, matching=False, result="accepted")
         with self.assertRaises(LocalCommandReplyUnavailable):
-            await bridge.command("native-resident-host-travel", "scope")
+            await bridge.command("native-resident-host-travel", "scope", SOURCE, DESTINATION)
+        bridge.wait_for.assert_awaited_once()
+        bridge.wait_for.reset_mock()
 
         bridge.local_bridge.command.side_effect = lambda payload, timeout: reply(
             payload, timeout, matching=True, result="error")
         with self.assertRaisesRegex(RuntimeError, "^exit_crossing_unavailable$") as refusal:
-            await bridge.command("native-resident-host-travel", "scope")
+            await bridge.command("native-resident-host-travel", "scope", SOURCE, DESTINATION)
         self.assertNotIsInstance(refusal.exception, LocalCommandReplyUnavailable)
+        bridge.wait_for.assert_not_awaited()
 
     def host(self, source, destination):
         host = Host.__new__(Host)
