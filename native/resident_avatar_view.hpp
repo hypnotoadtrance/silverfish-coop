@@ -2,6 +2,8 @@
 
 #include "resident_avatar_appearance.hpp"
 
+#include <Unreal/FWeakObjectPtr.hpp>
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -20,6 +22,19 @@ namespace silverfish::resident_avatar_view
     void clear();
     void retire_component(RC::Unreal::UObject* component, RC::Unreal::AActor* pawn);
     bool keep_animation_updates_on_game_thread(RC::Unreal::UObject* component, RC::Unreal::AActor* pawn);
+
+    struct ComponentMount
+    {
+        ComponentMount(RC::Unreal::AActor* pawn, RC::Unreal::UObject* parent);
+        bool parent_current() const;
+        bool current() const;
+        void retire() const;
+
+        RC::Unreal::FWeakObjectPtr component;
+
+    private:
+        RC::Unreal::FWeakObjectPtr pawn_, parent_, movement_;
+    };
 
     struct Components
     {

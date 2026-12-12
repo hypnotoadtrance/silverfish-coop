@@ -295,7 +295,9 @@ namespace
         const U::TCHAR* type, bool mesh)
     {
         auto* component_class = reflect::find<U::UClass>(type);
-        if (!component_class || reflect::owner(parent) != pawn || !has_socket(parent, socket)) return nullptr;
+        silverfish::resident_avatar_view::ComponentMount mount{pawn, parent};
+        if (!component_class || !mount.parent_current() || !has_socket(parent, socket) || !mount.parent_current())
+            return nullptr;
         Transform identity;
         identity = U::FTransform{};
         Call begin{pawn, STR("/Script/Engine.Actor:AddComponentByClass"), 5};
@@ -305,9 +307,10 @@ namespace
             !begin.boolean(STR("bDeferredFinish"), true) || !finish.boolean(STR("bManualAttachment"), true) ||
             !finish.structure(STR("RelativeTransform"), transform_struct, identity)) return nullptr;
         auto* component = begin.object_result();
-        if (!reflect::live(component) || component->GetClassPrivate() != component_class ||
-            component->GetOuterPrivate() != pawn || reflect::owner(component) != pawn) return nullptr;
-        const auto fail = [&]() -> U::UObject* { retire_component(component, pawn); return nullptr; };
+        if (!reflect::live(component) || component->GetClassPrivate() != component_class) return nullptr;
+        mount.component = component;
+        const auto fail = [&]() -> U::UObject* { mount.retire(); return nullptr; };
+        if (!mount.current()) return fail();
         Call mobility{component, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
         if (!mobility.byte(STR("NewMobility"), 2) || !mobility.run()) return fail();
         if (mesh)
@@ -318,14 +321,14 @@ namespace
                 !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !overlap.run() ||
                 !reflect::set_visible(component, false)) return fail();
         }
-        if (!finish.reference(STR("Component"), component) || !finish.run()) return fail();
+        if (!finish.reference(STR("Component"), component) || !finish.run() || !mount.current()) return fail();
         Call tick{component, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};
         Call attach{component, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
-        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() ||
+        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() || !mount.current() ||
             !attach.reference(STR("Parent"), parent) || !attach.fname(STR("SocketName"), socket) ||
             !attach.byte(STR("LocationRule"), 2) || !attach.byte(STR("RotationRule"), 2) ||
             !attach.byte(STR("ScaleRule"), 0) || !attach.boolean(STR("bWeldSimulatedBodies"), false) ||
-            !attach.bool_result() || object(component, STR("AttachParent")) != parent)
+            !attach.bool_result() || !mount.current() || object(component, STR("AttachParent")) != parent)
             return fail();
         return component;
     }

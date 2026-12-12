@@ -174,17 +174,20 @@
     bool attach_component(U::UObject* child, U::UObject* parent, U::FName socket,
         std::uint8_t location_rule = 2, std::uint8_t rotation_rule = 2, std::uint8_t scale_rule = 0)
     {
+        const U::FWeakObjectPtr attached_child{child}, attached_parent{parent};
         Call attach{child, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
-        return attach.object(STR("Parent"), parent) && attach.name(STR("SocketName"), socket) &&
+        return reflect::live(parent) && attach.object(STR("Parent"), parent) && attach.name(STR("SocketName"), socket) &&
             attach.byte(STR("LocationRule"), location_rule) && attach.byte(STR("RotationRule"), rotation_rule) &&
             attach.byte(STR("ScaleRule"), scale_rule) && attach.boolean(STR("bWeldSimulatedBodies"), false) &&
-            attach.bool_result() && reflect::object_field(child, STR("AttachParent")) == parent;
+            attach.bool_result() && attached_child.Get() == child && attached_parent.Get() == parent &&
+            reflect::object_field(child, STR("AttachParent")) == parent;
     }
 
     U::UObject* bind_component(U::AActor* pawn, U::UObject* parent, const U::TCHAR* kind, U::FName socket)
     {
         auto* type = reflect::find<U::UClass>(kind);
-        if (!type || !reflect::live(parent) || owner(parent) != pawn || !has_socket(parent, socket)) return nullptr;
+        view::ComponentMount mount{pawn, parent};
+        if (!type || !mount.parent_current() || !has_socket(parent, socket) || !mount.parent_current()) return nullptr;
         Call add{pawn, STR("/Script/Engine.Actor:AddComponentByClass"), 5};
         Call finish{pawn, STR("/Script/Engine.Actor:FinishAddComponent"), 3};
         Transform transform;
@@ -195,9 +198,11 @@
             !finish.structure(STR("RelativeTransform"), transform_type, transform))
             return nullptr;
         auto* child = add.object_result();
-        if (!reflect::live(child) || child->GetClassPrivate() != type || child->GetOuterPrivate() != pawn || owner(child) != pawn)
+        if (!reflect::live(child) || child->GetClassPrivate() != type)
             return nullptr;
-        const auto fail = [&]() -> U::UObject* { U::FWeakObjectPtr weak{child}; destroy(weak, pawn); return nullptr; };
+        mount.component = child;
+        const auto fail = [&]() -> U::UObject* { mount.retire(); return nullptr; };
+        if (!mount.current()) return fail();
         if (reflect::flag(child, STR("bReplicates")) != false) return fail();
         Call collision{child, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1};
         Call overlap{child, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1};
@@ -208,7 +213,8 @@
         if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) || !mobility.run() ||
             (kind != scene_class && !visibility(child, false)) || !finish.run())
             return fail();
-        if (!attach_component(child, parent, socket)) return fail();
+        // FinishAddComponent can run component initialization and BeginPlay.
+        if (!mount.current() || !attach_component(child, parent, socket) || !mount.current()) return fail();
         return child;
     }
 

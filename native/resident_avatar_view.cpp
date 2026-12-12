@@ -797,6 +797,36 @@ void view::clear()
     frame = {};
 }
 
+view::ComponentMount::ComponentMount(U::AActor* pawn, U::UObject* parent)
+    : pawn_{pawn}, parent_{parent}, movement_{reflect::object_field(pawn, STR("Mesh"))}
+{
+}
+
+bool view::ComponentMount::parent_current() const
+{
+    auto* pawn = pawn_.Get();
+    auto* parent = parent_.Get();
+    auto* movement = movement_.Get();
+    return reflect::live(pawn) && reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+        reflect::live(movement) && reflect::object_field(pawn, STR("Mesh")) == movement &&
+        reflect::live(parent) && parent->GetOuterPrivate() == pawn && owner(parent) == pawn;
+}
+
+bool view::ComponentMount::current() const
+{
+    auto* child = component.Get();
+    auto* pawn = pawn_.Get();
+    return parent_current() && reflect::live(child) && child != movement_.Get() && child != parent_.Get() &&
+        child->GetOuterPrivate() == pawn && owner(child) == pawn;
+}
+
+void view::ComponentMount::retire() const
+{
+    auto* child = component.Get();
+    if (child && child != movement_.Get() && child != parent_.Get())
+        retire_component(child, U::Cast<U::AActor>(pawn_.Get()));
+}
+
 bool view::keep_animation_updates_on_game_thread(U::UObject* component, U::AActor* pawn)
 {
     if (!U::IsInGameThreadRaw() || !reflect::exact(component, skeletal_component) ||
