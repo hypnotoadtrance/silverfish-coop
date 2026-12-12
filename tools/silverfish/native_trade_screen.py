@@ -133,9 +133,9 @@ class GuestPresence:
                 self.retired.remove(task)
                 if not task.cancelled():
                     task.result()
-        for kind, task in tuple(self.tasks.items()):
+        for lane, task in tuple(self.tasks.items()):
             if task.done():
-                del self.tasks[kind]
+                del self.tasks[lane]
                 task.result()
         binding = projection_binding(client, visit)
         if binding is None:
@@ -179,18 +179,20 @@ class GuestPresence:
             self.window = observed
             self.next_touch = now + _RENEW_SECONDS
 
-        # The host keeps separate cash and barter reservations. Serialize
-        # each kind so delays in one cannot starve the other's lease.
+        # Serialize closes of the same kind. A touch can run independently:
+        # the host only renews the exact open sequence and never revives a close.
         for pending in self.pending_close.values():
-            kind = pending.window.kind
-            if kind not in self.tasks and not waiting(pending.window) and now >= pending.retry_at:
-                self.tasks[kind] = asyncio.create_task(self._send_close(client, pending, binding))
-        if self.window is not None and self.window.kind not in self.tasks and now >= self.next_touch:
-            self.tasks[self.window.kind] = asyncio.create_task(
-                self._send(client, self.window, "touch", uuid.uuid4().hex, binding))
-            self.next_touch = now + _RENEW_SECONDS
+            lane = pending.window.kind, "close"
+            if lane not in self.tasks and not waiting(pending.window) and now >= pending.retry_at:
+                self.tasks[lane] = asyncio.create_task(self._send_close(client, pending, binding))
+        if self.window is not None and now >= self.next_touch:
+            lane = self.window.kind, "touch"
+            if lane not in self.tasks:
+                self.tasks[lane] = asyncio.create_task(
+                    self._send(client, self.window, "touch", uuid.uuid4().hex, binding))
+                self.next_touch = now + _RENEW_SECONDS
         for pending in self.pending_close.values():
-            kind = pending.window.kind
-            if kind not in self.tasks and pending.window in settling and now >= pending.next_touch:
-                self.tasks[kind] = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex, binding))
+            lane = pending.window.kind, "touch"
+            if lane not in self.tasks and pending.window in settling and now >= pending.next_touch:
+                self.tasks[lane] = asyncio.create_task(self._send(client, pending.window, "touch", uuid.uuid4().hex, binding))
                 pending.next_touch = now + _RENEW_SECONDS

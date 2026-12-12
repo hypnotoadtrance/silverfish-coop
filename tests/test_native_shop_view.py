@@ -158,7 +158,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             send.assert_not_called()
             clock.return_value += native_trade_screen._RENEW_SECONDS
             view.poll(client, visit, ())
-            await view.tasks["shop"]
+            await view.tasks["shop", "touch"]
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@touch")
 
             client.last_game.clear()
@@ -170,11 +170,11 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 state="ready", screen=SimpleNamespace(opened=9, visit_key=visit)
             )
             view.poll(client, visit, ())
-            await view.tasks["shop"]
+            await view.tasks["shop", "close"]
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
             clock.return_value += native_trade_screen._RENEW_SECONDS
             view.poll(client, visit, ())
-            await view.tasks["barter"]
+            await view.tasks["barter", "touch"]
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@barter@9@touch")
 
     async def test_trade_close_recovers_the_same_release_after_guest_link_loss(self):
@@ -192,7 +192,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     view.poll(client, visit, ())
                     client.last_game.pop("native_shop_view")
                     view.poll(client, visit, ())
-                    await view.tasks["shop"]
+                    await view.tasks["shop", "close"]
                     close = send.await_args
                     self.assertEqual(close.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
                     view.poll(client, None, ())
@@ -202,8 +202,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     client.last_game["save_scope"] = next_save
                     view.poll(client, visit, ())
                     if next_save == "c" * 32:
-                        self.assertIn("shop", view.tasks)
-                        await view.tasks["shop"]
+                        self.assertIn(("shop", "close"), view.tasks)
+                        await view.tasks["shop", "close"]
                         self.assertEqual(send.await_args_list, [close, close])
                         view.poll(client, visit, ())
                         self.assertEqual(send.await_count, 2)
@@ -235,7 +235,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
 
             # A new barter confirmation must not retain the finished cash counter.
             view.poll(client, visit, (new,))
-            await view.tasks["shop"]
+            await view.tasks["shop", "close"]
             self.assertEqual(send.await_args.args[2], old.target("close"))
             self.assertEqual(send.await_count, 3)
 
@@ -262,13 +262,13 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
 
             clock.return_value += native_trade_screen._CLOSE_WINDOW_SECONDS + 1
             view.poll(client, visit, (old,))
-            await view.tasks["shop"]
+            await view.tasks["shop", "touch"]
             self.assertEqual(send.await_args.args[2], old.target("touch"))
             view.poll(client, visit, (barter,))
-            await view.tasks["shop"]
+            await view.tasks["shop", "close"]
             self.assertEqual(send.await_args.args[2], old.target("close"))
             view.poll(client, visit, (barter,))
-            await view.tasks["shop"]
+            await view.tasks["shop", "close"]
             self.assertEqual(send.await_args.args[2], new.target("close"))
 
     async def test_delayed_close_does_not_block_a_different_trade_kind(self):
@@ -318,6 +318,78 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertEqual(send.await_args.args[2], barter.target("touch"))
             self.assertEqual(send.await_count, 3)
+
+    async def test_older_cash_close_does_not_block_the_reopened_cash_window_renewal(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        save = "c" * 32
+        old = native_trade_screen.Window(visit, "shop", 3, save)
+        current = native_trade_screen.Window(visit, "shop", 5, save)
+        presence = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(presence.close)
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def action(_action, _operation, target):
+            if target == old.target("close"):
+                closing.set()
+                await release.wait()
+            else:
+                self.assertEqual(target, current.target("touch"))
+
+        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
+            "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
+        }}, gameplay_action=AsyncMock(side_effect=action), stock_interaction_scope=lambda: visit)
+        clock = Mock(return_value=100.)
+        with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+            presence.poll(client, visit, ())
+            client.last_game["native_shop_view"]["sequence"] = current.sequence
+            presence.poll(client, visit, ())
+            await asyncio.wait_for(closing.wait(), 1)
+            clock.return_value += native_trade_screen._RENEW_SECONDS
+            presence.poll(client, visit, ())
+            await asyncio.sleep(0)
+            self.assertEqual([call.args[2] for call in client.gameplay_action.await_args_list],
+                             [old.target("close"), current.target("touch")])
+            self.assertIn(old, presence.pending_close)
+            release.set()
+            await asyncio.gather(*presence.tasks.values())
+            self.assertEqual(presence.window, current)
+            self.assertFalse(presence.pending_close)
+
+    async def test_cash_close_can_release_while_the_previous_renewal_reply_is_pending(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        save = "c" * 32
+        window = native_trade_screen.Window(visit, "shop", 3, save)
+        presence = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(presence.close)
+        touching, reply = asyncio.Event(), asyncio.Event()
+
+        async def action(_action, _operation, target):
+            if target == window.target("touch"):
+                touching.set()
+                await reply.wait()
+            else:
+                self.assertEqual(target, window.target("close"))
+
+        client = SimpleNamespace(last_game={"save_scope": save, "native_shop_view": {
+            "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
+        }}, gameplay_action=AsyncMock(side_effect=action), stock_interaction_scope=lambda: visit)
+        clock = Mock(return_value=100.)
+        with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+            presence.poll(client, visit, ())
+            clock.return_value += native_trade_screen._RENEW_SECONDS
+            presence.poll(client, visit, ())
+            await asyncio.wait_for(touching.wait(), 1)
+            del client.last_game["native_shop_view"]
+            presence.poll(client, visit, ())
+            await asyncio.sleep(0)
+            self.assertEqual([call.args[2] for call in client.gameplay_action.await_args_list],
+                             [window.target("touch"), window.target("close")])
+            self.assertFalse(presence.pending_close)
+            reply.set()
+            await asyncio.gather(*presence.tasks.values())
+            presence.poll(client, visit, ())
+            self.assertIsNone(presence.window)
+            self.assertFalse(presence.tasks)
 
     async def test_delayed_close_retires_when_the_guest_binding_changes(self):
         visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
@@ -377,7 +449,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         client.last_game.clear()
         view.poll(client, visit, ())
         client.stock_join_generation = 2
-        await view.tasks["shop"]
+        await view.tasks["shop", "close"]
         client.gameplay_action.assert_not_awaited()
 
     async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
