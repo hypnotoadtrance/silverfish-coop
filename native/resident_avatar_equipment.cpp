@@ -312,14 +312,14 @@ namespace
         const auto fail = [&]() -> U::UObject* { mount.retire(); return nullptr; };
         if (!mount.current()) return fail();
         Call mobility{component, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
-        if (!mobility.byte(STR("NewMobility"), 2) || !mobility.run()) return fail();
+        if (!mobility.byte(STR("NewMobility"), 2) || !mobility.run() || !mount.current()) return fail();
         if (mesh)
         {
             Call collision{component, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1};
             Call overlap{component, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1};
-            if (!collision.byte(STR("NewType"), 0) || !collision.run() ||
-                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !overlap.run() ||
-                !reflect::set_visible(component, false)) return fail();
+            if (!collision.byte(STR("NewType"), 0) || !collision.run() || !mount.current() ||
+                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !overlap.run() || !mount.current() ||
+                !reflect::set_visible(component, false) || !mount.current()) return fail();
         }
         if (!finish.reference(STR("Component"), component) || !finish.run() || !mount.current()) return fail();
         Call tick{component, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};

@@ -513,6 +513,7 @@ namespace
     bool apply(Peer& entry, U::AActor* pawn, U::UObject* movement,
         const Assets& selected, const appearance::Appearance& profile)
     {
+        view::ComponentMount body_mount{pawn, movement};
         auto* body = entry.body.Get();
         const bool new_body = !body;
         if (new_body)
@@ -523,14 +524,17 @@ namespace
         }
         else if (!attached(body, movement) &&
             (!attach_component(body, movement, U::FName{}) || !center_body(pawn, movement, body))) return false;
+        body_mount.component = body;
+        const auto body_current = [&] { return body_mount.current() && attached(body, movement); };
         const bool body_changed = reference(body, STR("SkinnedAsset")) != selected.body;
         // A new mesh can change the socket bindings while keeping this component alive.
         // The equipment pass will remount against the new mesh in this frame.
         if (body_changed && !new_body) silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
-        if (!set_mesh(body, selected.body, true) || !view::keep_animation_updates_on_game_thread(body, pawn)) return false;
+        if (!body_current() || !set_mesh(body, selected.body, true) || !body_current() ||
+            !view::keep_animation_updates_on_game_thread(body, pawn)) return false;
         // Selecting the stock idle can replace the animation instance.
         if (body_changed &&
-            (!play_stock_idle(body, movement, selected) ||
+            (!play_stock_idle(body, movement, selected) || !body_current() ||
              !view::keep_animation_updates_on_game_thread(body, pawn))) return false;
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
         entry.eyes.restore(entry.head.Get());
@@ -798,18 +802,24 @@ void view::clear()
 }
 
 view::ComponentMount::ComponentMount(U::AActor* pawn, U::UObject* parent)
-    : pawn_{pawn}, parent_{parent}, movement_{reflect::object_field(pawn, STR("Mesh"))}
+    : pawn_{pawn}, parent_{parent}, movement_{reflect::object_field(pawn, STR("Mesh"))},
+      world_{reflect::live(pawn) ? pawn->GetWorld() : nullptr},
+      parent_link_{reflect::object_field(parent, STR("AttachParent"))}, had_parent_link_{parent_link_.Get() != nullptr}
 {
 }
 
 bool view::ComponentMount::parent_current() const
 {
-    auto* pawn = pawn_.Get();
+    auto* pawn = U::Cast<U::AActor>(pawn_.Get());
     auto* parent = parent_.Get();
     auto* movement = movement_.Get();
-    return reflect::live(pawn) && reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+    auto* world = world_.Get();
+    auto* parent_link = parent_link_.Get();
+    return reflect::live(pawn) && world && pawn->GetWorld() == world &&
+        reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
         reflect::live(movement) && reflect::object_field(pawn, STR("Mesh")) == movement &&
-        reflect::live(parent) && parent->GetOuterPrivate() == pawn && owner(parent) == pawn;
+        reflect::live(parent) && parent->GetOuterPrivate() == pawn && owner(parent) == pawn &&
+        (!had_parent_link_ || parent_link) && reflect::object_field(parent, STR("AttachParent")) == parent_link;
 }
 
 bool view::ComponentMount::current() const
@@ -822,9 +832,12 @@ bool view::ComponentMount::current() const
 
 void view::ComponentMount::retire() const
 {
+    auto* pawn = U::Cast<U::AActor>(pawn_.Get());
+    auto* world = world_.Get();
     auto* child = component.Get();
-    if (child && child != movement_.Get() && child != parent_.Get())
-        retire_component(child, U::Cast<U::AActor>(pawn_.Get()));
+    if (reflect::live(pawn) && world && pawn->GetWorld() == world &&
+        child && child != movement_.Get() && child != parent_.Get())
+        retire_component(child, pawn);
 }
 
 bool view::keep_animation_updates_on_game_thread(U::UObject* component, U::AActor* pawn)

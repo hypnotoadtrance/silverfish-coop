@@ -33,7 +33,8 @@ namespace silverfish::resident_avatar_view
         RC::Unreal::FWeakObjectPtr component;
 
     private:
-        RC::Unreal::FWeakObjectPtr pawn_, parent_, movement_;
+        RC::Unreal::FWeakObjectPtr pawn_, parent_, movement_, world_, parent_link_;
+        bool had_parent_link_{};
     };
 
     struct Components

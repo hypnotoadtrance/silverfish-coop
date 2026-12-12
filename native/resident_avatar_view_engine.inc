@@ -208,10 +208,12 @@
         Call overlap{child, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1};
         Call mobility{child, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
         if (kind != scene_class && (!collision.byte(STR("NewType"), 0) ||
-                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !collision.run() || !overlap.run()))
+                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !collision.run() || !mount.current() ||
+                !overlap.run() || !mount.current()))
             return fail();
-        if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) || !mobility.run() ||
-            (kind != scene_class && !visibility(child, false)) || !finish.run())
+        if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) ||
+            !mobility.run() || !mount.current() ||
+            (kind != scene_class && (!visibility(child, false) || !mount.current())) || !finish.run())
             return fail();
         // FinishAddComponent can run component initialization and BeginPlay.
         if (!mount.current() || !attach_component(child, parent, socket) || !mount.current()) return fail();
