@@ -162,6 +162,35 @@ class ReloadInput(native_inventory_layout.PersonalInput):
     body_key = "reload"
 
 
+def pending_inventory_ammo(client, action: dict) -> bool:
+    mode = action["mode"]
+    if mode not in {"drop", "quick-drop", "equip", "unequip", "unload", "split", "merge"}:
+        return False
+    scope = native_inventory_layout.GuestPersonalActions.current_scope(client)
+    if scope is None:
+        return False
+    if client.bridge.resident_personal_input_pending():
+        # The native queue can still contain a report behind a full worker backlog.
+        return True
+    items = {action["guid"]}
+    if mode in ("equip", "merge") and (destination := action.get("layout_preview")):
+        items.add(destination)
+    for report in client.guest_personal_actions.pending:
+        if report.scope != scope:
+            continue
+        if isinstance(report, ShotInput) and report.body.partition("|")[0] in items:
+            return True
+        if isinstance(report, ReloadInput):
+            fields = report.body.split("|")
+            if fields[0] in items:
+                return True
+            debits = fields[6]
+            credits = fields[9] if len(fields) == 10 else ""
+            if any(row.partition(",")[0] in items for rows in (debits, credits) for row in rows.split(";")):
+                return True
+    return False
+
+
 _REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput, DIG: DigInput, RELOAD: ReloadInput}
 
 

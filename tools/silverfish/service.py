@@ -8290,6 +8290,14 @@ class Client:
             await self.wire_board.poll_guest(self, active=True)
             await self.wire_board.flush_mutation(scope)
         await self.guest_personal_actions.flush(self)
+        if scope is not None and self.stock_interaction_scope() == scope:
+            # A locally completed move can still be waiting for its ammo report.
+            if native_guest_drop.pending_stock_action(self, True):
+                await self.poll_stock_inventory(True)
+                if self.stock_inventory_job is not None and self.stock_inventory_job[0] == scope:
+                    await self.stock_inventory_job[2]
+                if native_guest_drop.pending_stock_action(self, True):
+                    raise party.RuleError("native_personal_inventory_checkpoint_pending")
         if self.check_host_end() or self.stopping or not self.transport.game_access or not self.host_session or not self.zone_epoch:
             raise party.RuleError("native_session_leave_unavailable")
         if self.last_game.get("state") != "connected" or self.needs_travel or self.server_transitioning:
@@ -9010,6 +9018,9 @@ class Client:
         if action is not None and (action["area"], action["pawn"]) != visit[2:]:
             action = None
         layout = action is not None and action.get("layout_preview") is not None
+        # A host inventory receipt can otherwise project the pre-shot or pre-reload count.
+        if action and native_resident_combat.pending_inventory_ammo(self, action):
+            return layout
         if action and (layout or not previews_only):
             work = native_guest_drop.service_stock_view(self, active, visit=visit)
         elif not previews_only and (requests := self.bridge.native_inventory_view_requests()):

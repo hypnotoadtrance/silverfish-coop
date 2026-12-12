@@ -1000,6 +1000,71 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 client.bridge.command.assert_awaited_once_with(
                     "native-inventory-stock-drop-finish", epoch, "5", "0", timeout=5)
 
+    async def test_save_and_quit_relays_completed_reload_before_stock_unequip(self):
+        combat, inventory, record = (service.native_resident_combat, service.native_inventory,
+                                     service.native_guest_drop_record)
+        epoch, session, guid, reserve = "b" * 32, "c" * 32, "A" * 32, "B" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
+        scope = session, epoch, "guest-save", OBSERVATORY, pawn
+        reload = combat.ReloadInput(scope, 2, f"{guid}|{ammo}|3|8|5|0|{reserve},5,0")
+        started, deliver = asyncio.Event(), asyncio.Event()
+        calls = []
+        rounds = 3
+
+        async def request(payload, *, timeout):
+            nonlocal rounds
+            action = payload["action"]
+            calls.append(action)
+            operation = payload["operation_id"]
+            if action == combat.RELOAD:
+                started.set()
+                await deliver.wait()
+                rounds = 8
+                return {"ok": True, reload.result_key: {"character": "guest", "operation_id": operation,
+                        "session": session, "visit": epoch, "map": OBSERVATORY, "sequence": 2,
+                        "reload": reload.body, "status": "applied"}}
+            if action == inventory.UNEQUIP:
+                return {"ok": True, inventory.UNEQUIP_KEY: {"state": "unequipped", "owner": "guest",
+                        "map": OBSERVATORY, "guid": guid, "slot": 1, "ammo": rounds}}
+            receipt = {"session_id": session, "zone_epoch": epoch, "character_id": "guest",
+                       "operation_id": operation, "revision": 17}
+            return {"ok": True, "guest_leave": receipt}
+
+        client = self.guest(AsyncMock(side_effect=request))
+        self.addAsyncCleanup(client.guest_personal_actions.close)
+        self.addAsyncCleanup(client.cancel_stock_inventory)
+        client.transport.game_access = True
+        client.zone_epoch, client.host_session, client.expected_zone = epoch, session, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.gameplay[inventory.UNEQUIP_CAPABILITY] = 1
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "sequence": 30, "save_scope": scope[2],
+                            service.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": pawn}}}
+        client.bridge.input_namespace = uuid.NAMESPACE_DNS
+        client.bridge.resident_personal_inputs.side_effect = ([reload], [], [], [])
+        client.bridge.resident_personal_input_pending.return_value = False
+        client.bridge.command = AsyncMock(return_value=client.last_game)
+        client.guest_ui.refresh = AsyncMock()
+
+        await client.guest_personal_actions.poll(client, True)
+        await asyncio.wait_for(started.wait(), .5)
+        view = {"area": OBSERVATORY, "pawn": pawn, "epoch": epoch, "sequence": 5, "mode": "unequip",
+                "entry": "unequip", "guid": guid, "count": 1, "expected": 2, "layout_preview": 8}
+        client.last_game[record.STOCK_ACTION_KEY] = view
+        self.assertTrue(await client.poll_stock_inventory(True, previews_only=True))
+        self.assertIsNone(client.stock_inventory_job)
+        self.assertEqual(calls, [combat.RELOAD])
+        self.assertTrue(combat.pending_inventory_ammo(client, {**view, "mode": "split", "guid": reserve}))
+        self.assertFalse(combat.pending_inventory_ammo(client, {**view, "guid": "D" * 32}))
+
+        deliver.set()
+        await client.leave_session("d" * 32)
+        self.assertEqual(calls, [combat.RELOAD, inventory.UNEQUIP, service.link.GUEST_LEAVE,
+                                 service.link.GUEST_LEAVE_CONFIRM])
+        client.guest_ui.refresh.assert_not_awaited()
+        client.bridge.command.assert_awaited_once_with("native-inventory-stock-drop-finish", epoch, "5",
+                                                       "unequipped", "1", "8", timeout=5)
+
     async def test_backpack_report_cannot_finish_in_another_visit(self):
         drop, record = service.native_guest_drop, service.native_guest_drop_record
         started = asyncio.Event()
