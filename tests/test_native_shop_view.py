@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_finite_shop, native_inventory, native_shop_view, native_trade_screen, party, runtime
+from tools.silverfish import native_resident_combat as combat
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
 from tools.silverfish.link import ActionTimeout
 from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
@@ -581,7 +582,9 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 weapon = "/Game/Classes/Items/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
                 command = AsyncMock(return_value={"new_guid": ammo_guid, "weapon_class": weapon, "class_path": BALL_AMMO})
                 client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
-                                         bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID),
+                                         bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID,
+                                                                resident_personal_input_pending=lambda: False),
+                                         guest_personal_actions=SimpleNamespace(pending=[]),
                                          stock_interaction_scope=lambda: visit, control=Mock())
 
                 async def refuse(*_args):
@@ -1191,6 +1194,51 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending.cancelled())
         bridge.command.assert_not_awaited()
         client.gameplay_action.assert_awaited_once()
+
+    async def test_sale_waits_for_the_same_weapons_hit_and_can_be_cancelled(self):
+        actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
+        session, visit, save, guid = "1" * 32, "2" * 32, "3" * 32, "A" * 32
+        scope = session, visit, GUNSMITH, pawn
+        screen = {"sequence": 1, "map": GUNSMITH, "pawn": pawn, "actor": actor}
+        selling = (2, 1, "sell", GUNSMITH, pawn, actor, guid, "100")
+        hit = combat.MeleeContactInput((session, visit, save, GUNSMITH, pawn), 4, f"{guid}|contact")
+        result = {"native_finite_sale": {"guid": guid}}
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                bridge = SimpleNamespace(native_shop_view_requests=Mock(return_value=[selling]),
+                                         resident_personal_input_pending=Mock(return_value=False),
+                                         input_namespace=uuid.UUID(int=1), command=AsyncMock())
+                game = {"map": GUNSMITH, "pawns": {"local": {"name": pawn}}, "save_scope": save,
+                        "native_resident_guest_status": True,
+                        "native_shop_view": {**screen, "stock": True, "state": "selling", "guid": guid, "price": 100},
+                        "native_shop_view_request": {**screen, "pending_event": 2}}
+                personal = SimpleNamespace(pending=[hit])
+                client = SimpleNamespace(bridge=bridge, last_game=game, host_session=session, zone_epoch=visit,
+                                         stopping=False, control=Mock(), gameplay_action=AsyncMock(return_value=result),
+                                         guest_personal_actions=personal, stock_interaction_scope=lambda: scope)
+                view = ShopView()
+                self.addAsyncCleanup(view.close)
+                view.rendered = ((session, visit, 1, GUNSMITH, pawn, actor, save), {})
+                view._project_transfer = AsyncMock()
+                view._render = AsyncMock()
+
+                await view.poll(client, True)
+                await asyncio.sleep(0)
+                client.gameplay_action.assert_not_awaited()
+                self.assertTrue(view.mutation_pending(client, scope))
+                self.assertFalse(view.task.done())
+                if cancel:
+                    del game["native_shop_view_request"]
+                # Keep an unrelated hit in flight after the matching one settles.
+                personal.pending[:] = [combat.MeleeContactInput(hit.scope, 5, f"{'B' * 32}|contact")]
+                await asyncio.wait_for(view.task, .5)
+                if cancel:
+                    client.gameplay_action.assert_not_awaited()
+                else:
+                    client.gameplay_action.assert_awaited_once()
+                    self.assertEqual(client.gameplay_action.await_args.args[0], "native-finite-shop-sell")
+                    view._project_transfer.assert_awaited_once()
 
     async def test_inflight_sale_settles_after_screen_closes_without_repainting(self):
         actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"

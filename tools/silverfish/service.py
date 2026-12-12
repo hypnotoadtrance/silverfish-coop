@@ -8300,16 +8300,17 @@ class Client:
         if self.stock_inventory_job is not None and self.stock_inventory_job[0] == scope:
             # An intentional save-and-leave includes the pending backpack mutation.
             await self.stock_inventory_job[2]
+        if self.wire_board and scope and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            await self.wire_board.poll_guest(self, active=True)
+            await self.wire_board.flush_mutation(scope)
+        # Trade settlements can depend on captured item state in this queue.
+        await self.guest_personal_actions.flush(self)
         if self.shop_view:
             await self.shop_view.flush_mutation(self, scope)
         if self.resident_barter_view:
             await self.resident_barter_view.flush_mutation(scope)
-        if self.wire_board and scope and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
-            await self.wire_board.poll_guest(self, active=True)
-            await self.wire_board.flush_mutation(scope)
-        await self.guest_personal_actions.flush(self)
         if scope is not None and self.stock_interaction_scope() == scope:
-            # A locally completed move can still be waiting for its ammo report.
+            # A locally completed move can still be waiting for its item report.
             if native_guest_drop.pending_stock_action(self, True):
                 await self.poll_stock_inventory(True)
                 if self.stock_inventory_job is not None and self.stock_inventory_job[0] == scope:

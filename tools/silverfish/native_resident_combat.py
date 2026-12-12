@@ -166,22 +166,28 @@ def pending_inventory_combat(client, action: dict) -> bool:
     mode = action["mode"]
     if mode not in {"drop", "quick-drop", "equip", "unequip", "unload", "split", "merge"}:
         return False
+    items = {action["guid"]}
+    if mode in ("equip", "merge") and (destination := action.get("layout_preview")):
+        items.add(destination)
+    return pending_item_combat(client, items, removing=mode in ("drop", "quick-drop"))
+
+
+def pending_item_combat(client, items, *, removing: bool) -> bool:
+    if not items or not client.last_game.get("save_scope"):
+        return False
     scope = native_inventory_layout.GuestPersonalActions.current_scope(client)
     if scope is None:
         return False
     if client.bridge.resident_personal_input_pending():
         # The native queue can still contain a report behind a full worker backlog.
         return True
-    items = {action["guid"]}
-    if mode in ("equip", "merge") and (destination := action.get("layout_preview")):
-        items.add(destination)
     for report in client.guest_personal_actions.pending:
         if report.scope != scope:
             continue
         if isinstance(report, ShotInput) and report.body.partition("|")[0] in items:
             return True
-        if (isinstance(report, MeleeContactInput) and mode in ("drop", "quick-drop")
-                and report.body.partition("|")[0] == action["guid"]):
+        if (removing and isinstance(report, (MeleeContactInput, DigInput))
+                and report.body.partition("|")[0] in items):
             return True
         if isinstance(report, ReloadInput):
             fields = report.body.split("|")
@@ -191,6 +197,16 @@ def pending_inventory_combat(client, action: dict) -> bool:
             credits = fields[9] if len(fields) == 10 else ""
             if any(row.partition(",")[0] in items for rows in (debits, credits) for row in rows.split(";")):
                 return True
+    return False
+
+
+async def wait_for_item_combat(client, visit, items, *, removing: bool, screen_current):
+    """Hold an exact stock menu transfer while its earlier item reports settle."""
+    while screen_current():
+        if (client.stock_interaction_scope() == visit
+                and not pending_item_combat(client, items, removing=removing)):
+            return True
+        await asyncio.sleep(.05)
     return False
 
 

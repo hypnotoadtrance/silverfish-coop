@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_npc_barter as stock, native_resident_barter as host
 from tools.silverfish import native_resident_barter_guest as guest
+from tools.silverfish import native_resident_combat as combat
 from tools.silverfish import party, runtime
 
 from test_native_resident_barter import (
@@ -99,6 +100,24 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.gameplay_action.await_args.kwargs, {"screen": 3})
         self.client.bridge.command.assert_awaited_once()
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
+
+    async def test_barter_waits_for_the_hit_of_an_offered_weapon(self):
+        await self.open_view()
+        self.client.last_game["native_resident_guest_status"] = True
+        self.client.bridge.resident_personal_input_pending = Mock(return_value=False)
+        scope = SESSION, VISIT, SAVE, OBSERVATORY, PAWN
+        personal = SimpleNamespace(pending=[combat.MeleeContactInput(scope, 1, f"{GIVE}|contact")])
+        self.client.guest_personal_actions = personal
+
+        await self.confirmation()
+        await asyncio.sleep(0)
+        self.client.gameplay_action.assert_not_awaited()
+        self.assertTrue(self.view.mutation_pending(self.client.stock_interaction_scope()))
+        personal.pending[:] = [combat.MeleeContactInput(scope, 2, f"{'E' * 32}|contact")]
+        await asyncio.wait_for(self.view.task, .5)
+        self.client.gameplay_action.assert_awaited_once()
+        self.assertEqual(self.client.gameplay_action.await_args.args[0], host.EXCHANGE)
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.SETTLE)
 
     async def test_catalog_does_not_block_gameplay_and_close_cancels_old_reply(self):
         waiting = asyncio.Event()

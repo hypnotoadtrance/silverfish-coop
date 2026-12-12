@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from . import native_npc_barter as stock
 from . import native_resident_barter as host
-from . import native_trade_screen, party
+from . import native_resident_combat, native_trade_screen, party
 from .native_gold import valid_guid
 
 
@@ -410,6 +410,7 @@ class GuestBarter:
         operation = menu.operation("exchange", confirmation.sequence)
         target = "@".join((menu.screen.target, confirmation.stock_id, confirmation.give,
                            confirmation.receive, confirmation.cash))
+        offered = stock.selection(confirmation.give)
         body = None
         refusal = None
         while _same_visit(client, menu) or _waiting_for_link(client, menu):
@@ -417,6 +418,12 @@ class GuestBarter:
                 await asyncio.sleep(.25)
                 continue
             if body is None and refusal is None:
+                if offered and native_resident_combat.pending_item_combat(client, offered, removing=True):
+                    if not _still_current(client, menu, "confirming"):
+                        return
+                    await asyncio.sleep(.05)
+                    continue
+                offered = None
                 try:
                     report = await _proof(client, host.EXCHANGE, menu, operation, target)
                 except (OSError, RuntimeError, ValueError) as error:

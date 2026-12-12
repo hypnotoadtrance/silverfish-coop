@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 
-from . import native_inventory, native_menu_transaction, native_trade_screen, party
+from . import native_inventory, native_menu_transaction, native_resident_combat, native_trade_screen, party
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
@@ -311,6 +311,15 @@ class ShopView:
             visit = (*epoch, area, pawn)
             if kind != "open":
                 self.settling_window = native_trade_screen.Window(visit, "shop", sequence, save)
+            if resident and kind in ("sell", "unload"):
+                if not await native_resident_combat.wait_for_item_combat(
+                        client, visit, {guid}, removing=kind == "sell",
+                        screen_current=lambda: (
+                            self._screen_current(client, scope)
+                            and client.last_game.get("native_shop_view_request", {}).get("pending_event") == event
+                            and client.last_game["native_shop_view"].get("state") == WAITING[kind]
+                        )):
+                    return
             if kind == "unload":
                 await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
                 return
