@@ -28,6 +28,7 @@ namespace silverfish::resident_avatar_view
         ComponentMount(RC::Unreal::AActor* pawn, RC::Unreal::UObject* parent);
         bool parent_current() const;
         bool current() const;
+        bool attached_current() const;
         void retire() const;
 
         RC::Unreal::FWeakObjectPtr component;

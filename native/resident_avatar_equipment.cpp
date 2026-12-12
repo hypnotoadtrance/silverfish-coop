@@ -31,6 +31,7 @@ namespace
     namespace reflect = silverfish::weather_reflection;
     namespace equipment = silverfish::resident_avatar_equipment;
     using silverfish::resident_avatar_view::retire_component;
+    using silverfish::resident_avatar_view::ComponentMount;
     namespace appearance = silverfish::resident_avatar_appearance;
     using Vector = std::array<double, 3>;
     using Transform = U::FTransform_As500Plus;
@@ -251,14 +252,17 @@ namespace
         return Pose{*location, *rotation, *scale};
     }
 
-    bool move(U::UObject* component, const Pose& pose)
+    bool move(U::UObject* component, const Pose& pose, const ComponentMount* mount = nullptr)
     {
+        const auto current = [&] { return !mount || mount->attached_current(); };
+        if (!current()) return false;
         Call placement{component, STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"), 5};
         Call scale{component, STR("/Script/Engine.SceneComponent:SetRelativeScale3D"), 1};
         return placement.structure(STR("NewLocation"), vector_struct, pose.location) &&
             placement.structure(STR("NewRotation"), rotator_struct, pose.rotation) &&
             placement.boolean(STR("bSweep"), false) && placement.boolean(STR("bTeleport"), true) &&
-            scale.structure(STR("NewScale3D"), vector_struct, pose.scale) && placement.run() && scale.run();
+            scale.structure(STR("NewScale3D"), vector_struct, pose.scale) &&
+            placement.run() && current() && scale.run() && current();
     }
 
     bool has_socket(U::UObject* parent, U::FName socket)
@@ -333,32 +337,44 @@ namespace
         return component;
     }
 
-    bool mesh_asset(U::UObject* component, U::UObject* template_mesh, bool skeletal)
+    bool mesh_asset(const ComponentMount& mount, U::UObject* template_mesh, bool skeletal)
     {
+        if (!mount.attached_current()) return false;
+        auto* component = mount.component.Get();
         const auto* field = skeletal ? STR("SkinnedAsset") : STR("StaticMesh");
         auto* asset = object(template_mesh, field);
-        if (!reflect::valid(asset)) return false;
+        if (!reflect::live(asset)) return false;
+        const U::FWeakObjectPtr expected_asset{asset};
+        const auto asset_current = [&] {
+            return mount.attached_current() && expected_asset.Get() == asset && object(component, field) == asset;
+        };
+        // Copy the stock overrides before the mesh setter calls back into Unreal.
+        // A callback can invalidate either the source array or the display mount.
+        std::vector<std::pair<int, U::FWeakObjectPtr>> materials;
+        each_object(template_mesh, STR("OverrideMaterials"), 32, [&](U::UObject* material, int index)
+        {
+            if (material) materials.emplace_back(index, material);
+        });
         if (skeletal)
         {
             Call set{component, STR("/Script/Engine.SkeletalMeshComponent:SetSkeletalMeshAsset"), 1};
-            if (!set.reference(STR("NewMesh"), asset) || !set.run() ||
+            if (!set.reference(STR("NewMesh"), asset) || !set.run() || !asset_current() ||
                 !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
                     component, U::Cast<U::AActor>(reflect::owner(component)))) return false;
         }
         else
         {
             Call set{component, STR("/Script/Engine.StaticMeshComponent:SetStaticMesh"), 2};
-            if (!set.reference(STR("NewMesh"), asset) || !set.bool_result()) return false;
+            if (!set.reference(STR("NewMesh"), asset) || !set.bool_result() || !asset_current()) return false;
         }
-        if (object(component, field) != asset) return false;
-        bool material_ok = true;
-        each_object(template_mesh, STR("OverrideMaterials"), 32, [&](U::UObject* material, int index)
+        for (const auto& [index, handle] : materials)
         {
-            if (!material) return;
+            auto* material = handle.Get();
             Call set{component, STR("/Script/Engine.PrimitiveComponent:SetMaterial"), 2};
-            material_ok &= set.integer(STR("ElementIndex"), index) && set.reference(STR("Material"), material) && set.run();
-        });
-        return material_ok;
+            if (!reflect::live(material) || !set.integer(STR("ElementIndex"), index) ||
+                !set.reference(STR("Material"), material) || !set.run() || !asset_current()) return false;
+        }
+        return true;
     }
 
     using Guid = std::array<std::uint32_t, 4>;
@@ -767,7 +783,7 @@ namespace
         const auto hand = literal(STR("Weapon_Socket01"));
         if (hand.IsNone() || !has_socket(body, hand)) return false;
         std::vector<U::UObject*> mounted(nodes.size());
-        std::vector<U::UObject*> visible;
+        std::vector<ComponentMount> visible;
         const auto attach_node = [&](auto&& self, std::size_t index) -> U::UObject*
         {
             if (mounted[index]) return mounted[index];
@@ -790,18 +806,20 @@ namespace
             }
             const bool mesh = node.visible || node.skeletal;
             const auto* kind = node.skeletal ? skeletal_component : mesh ? static_component : scene_class;
+            ComponentMount model_mount{pawn, parent};
             auto* component = add_component(pawn, parent, rig ? hand : node.socket, kind, mesh);
             if (!component) return nullptr;
+            model_mount.component = component;
             view.components.emplace_back(component);
-            if ((mesh && !mesh_asset(component, node.component, node.skeletal)) ||
-                (rig && melee && !center_grip(component, *pose)) || !move(component, *pose)) return nullptr;
+            if ((mesh && !mesh_asset(model_mount, node.component, node.skeletal)) ||
+                (rig && melee && !center_grip(component, *pose)) || !move(component, *pose, &model_mount)) return nullptr;
             if (mesh) view.mesh_fields.push_back(node.variable);
             if (rig && node.skeletal)
             {
                 view.weapon_rig = component;
                 view.weapon_rest = *pose;
             }
-            if (node.visible) visible.push_back(component);
+            if (node.visible) visible.push_back(model_mount);
             return mounted[index] = component;
         };
 
@@ -819,12 +837,14 @@ namespace
             const auto before = view.components.size();
             const auto field_count = view.mesh_fields.size();
             auto* pivot = attach_node(attach_node, i);
+            ComponentMount optic_mount{pawn, pivot};
             auto* exterior = pivot ? add_component(pawn, pivot, {}, static_component, true) : nullptr;
             if (exterior) view.components.emplace_back(exterior);
-            if (exterior && mesh_asset(exterior, node.optics_exterior, false) && move(exterior, *pose))
+            optic_mount.component = exterior;
+            if (exterior && mesh_asset(optic_mount, node.optics_exterior, false) && move(exterior, *pose, &optic_mount))
             {
                 view.optics.push_back({node.variable, node.optics_type});
-                visible.push_back(exterior);
+                visible.push_back(optic_mount);
                 continue;
             }
             // An unsupported mount must not remove the main held item or
@@ -855,7 +875,9 @@ namespace
             }
         }
         mask_stock(view, type);
-        return std::ranges::all_of(visible, [](auto* component) { return reflect::set_visible(component, true); });
+        return std::ranges::all_of(visible, [](const ComponentMount& mount) {
+            return mount.attached_current() && reflect::set_visible(mount.component.Get(), true) && mount.attached_current();
+        });
     }
 
     void project_flashlights(View& view, flashlight::State state)

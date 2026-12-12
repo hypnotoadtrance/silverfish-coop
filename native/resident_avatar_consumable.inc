@@ -201,16 +201,19 @@
         if (!pose || !is_a(display_mesh, STR("/Script/Engine.StaticMesh")) ||
             !std::isfinite(duration) || duration <= 0 || duration > maximum_duration) return false;
         stop_use(slot);
+        ComponentMount mount{pawn, parent};
         auto* prop = add_component(pawn, parent, socket, static_component, true);
         if (!prop) return false;
+        mount.component = prop;
         slot = {world, pawn, parent, prop, std::string{visit}, id, *pose, duration, Clock::now()};
         const auto refuse = [&] {
             stop_use(slot);
             return false;
         };
-        if (!mesh_asset(prop, authored, false) || !move(prop, Pose{{}, {}, pose->scale})) return refuse();
+        if (!mesh_asset(mount, authored, false) || !move(prop, Pose{{}, {}, pose->scale}, &mount)) return refuse();
         if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot.authored)) return refuse();
-        if (!move(prop, Pose{{}, {}, slot.authored.scale}) || !reflect::set_visible(prop, true)) return refuse();
+        if (!move(prop, Pose{{}, {}, slot.authored.scale}, &mount) ||
+            !reflect::set_visible(prop, true) || !mount.attached_current()) return refuse();
         return true;
     }
 

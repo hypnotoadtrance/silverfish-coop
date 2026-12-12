@@ -830,6 +830,11 @@ bool view::ComponentMount::current() const
         child->GetOuterPrivate() == pawn && owner(child) == pawn;
 }
 
+bool view::ComponentMount::attached_current() const
+{
+    return current() && reflect::object_field(component.Get(), STR("AttachParent")) == parent_.Get();
+}
+
 void view::ComponentMount::retire() const
 {
     auto* pawn = U::Cast<U::AActor>(pawn_.Get());
