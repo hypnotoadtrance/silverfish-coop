@@ -829,25 +829,29 @@ bool view::keep_animation_updates_on_game_thread(U::UObject* component, U::AActo
 
 void view::retire_component(U::UObject* component, U::AActor* pawn)
 {
-    if (!U::IsInGameThreadRaw() || !reflect::live(component) || !reflect::live(pawn) ||
-        reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false ||
-        component->GetOuterPrivate() != pawn || owner(component) != pawn) return;
+    if (!U::IsInGameThreadRaw() || !reflect::live(component) || !reflect::live(pawn)) return;
     const U::FWeakObjectPtr retained_component{component}, retained_pawn{pawn};
+    const auto still_owned = [&] {
+        return retained_component.Get() == component && retained_pawn.Get() == pawn &&
+            component->GetOuterPrivate() == pawn && owner(component) == pawn &&
+            reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+            reflect::object_field(pawn, STR("Mesh")) != component;
+    };
+    if (!still_owned()) return;
     visibility(component, false);
-    if (retained_component.Get() != component || retained_pawn.Get() != pawn) return;
+    if (!still_owned()) return;
 
     auto* skeletal = reflect::find<U::UClass>(skeletal_component);
-    if (skeletal && component->IsA(skeletal) && reflect::object_field(component, STR("SkinnedAsset")))
+    if (skeletal && component->IsA(skeletal))
     {
-        // Stop future animation ticks and release through the stock mesh setter
-        // before forcibly removing a presentation component.
+        // A component without a mesh can still retain animation instances.
+        // Disable future ticks, then qualify any layers left by the mesh setter.
         Call tick{component, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};
-        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() ||
-            retained_component.Get() != component || retained_pawn.Get() != pawn ||
-            !set_mesh(component, nullptr, true)) return;
+        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() || !still_owned()) return;
+        if (reflect::object_field(component, STR("SkinnedAsset")) && !set_mesh(component, nullptr, true)) return;
+        if (!still_owned() || !keep_animation_updates_on_game_thread(component, pawn)) return;
     }
-    if (retained_component.Get() != component || retained_pawn.Get() != pawn ||
-        reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false) return;
+    if (!still_owned()) return;
     Call destroy{component, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1};
     if (destroy.object(STR("Object"), pawn)) destroy.run();
 }
