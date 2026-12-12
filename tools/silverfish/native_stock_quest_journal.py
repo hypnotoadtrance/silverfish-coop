@@ -62,6 +62,7 @@ class PhotoInput(native_inventory_layout.PersonalInput):
     result_key = PHOTO_RESULT
     body_key = "target"
     affects_quest_journal = True
+    template_wait = "stock_photo_template_pending"
 
 
 class DialogueInput(native_inventory_layout.PersonalInput):
@@ -69,6 +70,7 @@ class DialogueInput(native_inventory_layout.PersonalInput):
     result_key = DIALOGUE_RESULT
     body_key = "activation"
     affects_quest_journal = True
+    template_wait = "stock_dialogue_template_pending"
 
     @property
     def journal_note(self):

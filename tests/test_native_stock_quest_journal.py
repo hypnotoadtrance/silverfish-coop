@@ -972,7 +972,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await relay.poll(client, True))
 
                 self.assertFalse(await relay.poll(client, True))
-                self.assertEqual(relay.dialogue_template_attempts, 0)
+                self.assertEqual(relay.quest_template_attempts, 0)
                 operation = record.operation(UUID(CHARACTER))
                 expected = call(journal.DIALOGUE, PHOTO_MAP, operation, record.body, *PHOTO_BINDING,
                                 timeout=2, update_status=False)
@@ -982,23 +982,34 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                     client, record.sequence, revision)
 
     async def test_waiting_for_a_quest_table_releases_inventory_but_keeps_quest_order(self):
+        table = "/CustomCampaign/Quests/Shared.Shared"
+        room = "/CustomCampaign/Maps/Room.Room:PersistentLevel"
+        for blocked in (
+            journal.DialogueInput(PHOTO_SCOPE, 7, f"CustomContact|{table}|1"),
+            journal.DialogueInput(PHOTO_SCOPE, 7, f"!step|{room}.Quest_Trigger_BP_C_1|CustomContact|1|2|{table}||1"),
+            journal.PhotoInput(PHOTO_SCOPE, 7, f"{room}.StaticMeshActor_1|CameraTarget_BP|CustomContact#{table};1,1,1,1,m;-;-"),
+        ):
+            with self.subTest(blocked=blocked):
+                await self.check_quest_template_wait_keeps_order(blocked)
+
+    async def check_quest_template_wait_keeps_order(self, blocked):
         relay = layout.GuestPersonalActions()
         self.addAsyncCleanup(relay.close)
-        activation = journal.DialogueInput(PHOTO_SCOPE, 7, "CustomContact|/CustomCampaign/Quests/Shared.Shared|1")
         photo = journal.PhotoInput(PHOTO_SCOPE, 8, PHOTO_BODY)
         edit = layout.LayoutInput(PHOTO_SCOPE, 1, "0:-:0123456789ABCDEF0123456789ABCDEF")
-        records = iter(([activation, photo], [edit]))
+        records = iter(([blocked, photo], [edit]))
         namespace = UUID(CHARACTER)
         requests = []
         template_available = False
         inventory_available = False
 
         async def deliver(action, operation, target):
-            record = next(record for record in (activation, photo, edit) if record.operation(namespace) == operation)
+            record = next(record for record in (blocked, photo, edit) if record.operation(namespace) == operation)
             self.assertEqual((action, target), (record.action, record.target))
             requests.append(record)
-            if record is activation and not template_available:
-                raise party.RuleError("stock_dialogue_template_pending")
+            if record is blocked and not template_available:
+                raise party.RuleError("stock_photo_template_pending" if record.action == journal.PHOTO
+                                      else "stock_dialogue_template_pending")
             if record is edit and not inventory_available:
                 raise party.RuleError("game_snapshot_unavailable")
             return {record.result_key: {
@@ -1024,7 +1035,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(relay.task, "The inventory edit should run while the quest waits for its table")
             self.assertTrue(await relay.task)
             await relay.poll(client, True)
-            self.assertEqual(requests, [activation, edit])
+            self.assertEqual(requests, [blocked, edit])
             self.assertTrue(relay.inventory_pending)
 
             template_available = inventory_available = True
@@ -1036,9 +1047,12 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await relay.poll(client, True)
             self.assertFalse(await relay.task)
             self.assertFalse(await relay.poll(client, True))
-            self.assertEqual(requests, [activation, edit, edit, activation, photo])
+            self.assertEqual(requests, [blocked, edit, edit, blocked, photo])
             self.assertFalse(relay.inventory_pending)
-            client.stock_quest_journal.settle_activation.assert_called_once_with(client, activation.sequence, 1)
+            if blocked.quest_activation:
+                client.stock_quest_journal.settle_activation.assert_called_once_with(client, blocked.sequence, 1)
+            else:
+                client.stock_quest_journal.settle_activation.assert_not_called()
 
     async def test_dialogue_turnin_keeps_the_selection_and_visit_through_stock_settlement(self):
         speaker = f"NPC_Guide_C {PHOTO_LEVEL}.NPC_Guide_C_1"

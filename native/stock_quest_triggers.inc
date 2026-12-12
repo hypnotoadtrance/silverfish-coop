@@ -600,9 +600,12 @@
 
     struct StreamedTrigger
     {
+        std::string_view actor;
         std::string_view occurrence;
         int required;
     };
+
+    bool inactive_quest_level(U::UWorld* world, std::string_view path);
 
     std::string_view settle_reported_trigger(U::UWorld* world, U::UObject* save, std::string_view id, int before, int after,
         std::string_view table, std::string_view effects, std::optional<StreamedTrigger> streamed = {})
@@ -613,11 +616,20 @@
         std::optional<int> xp;
         if (!decode_runtime_trigger_rewards(effects, forced, rewards, xp)) return "stock_dialogue_trigger_invalid";
         QuestMap journal;
+        if (!journal.bind(save)) return unavailable;
+        const void* definition{};
+        if (!table.empty())
+        {
+            const auto status = resolve_reported_template(world, save, journal, id, table, definition);
+            if (status == TemplateStatus::pending) return "stock_dialogue_template_pending";
+            if (status == TemplateStatus::scope_changed) return "stock_dialogue_scope_unavailable";
+            if (status != TemplateStatus::ready) return unavailable;
+            if (streamed && !inactive_quest_level(world, streamed->actor)) return "stock_dialogue_template_pending";
+        }
         const auto key = known_name(id);
-        if (!key || !journal.bind(save)) return unavailable;
-        const auto* stock = stock_table(journal);
-        const auto* definition = table.empty() ? (stock ? stock->FindRowUnchecked(*key) : nullptr) :
-            journal::loaded_template(journal.type, id, table);
+        if (!key) return unavailable;
+        if (table.empty())
+            if (const auto* stock = stock_table(journal)) definition = stock->FindRowUnchecked(*key);
         auto* row = journal.entries.find_value(journal.entries.data(save), *key);
         if (!definition || (row && !journal.same_definition(row, definition)) || has_world_objective_handler(*key, table))
             return unavailable;
@@ -718,7 +730,8 @@
         if (!actor)
         {
             if (required && inactive_quest_level(world, path))
-                return settle_reported_trigger(world, save, id, *before, *after, table, rewards, StreamedTrigger{occurrence, *required});
+                return settle_reported_trigger(world, save, id, *before, *after, table, rewards,
+                    StreamedTrigger{path, occurrence, *required});
             return "stock_dialogue_trigger_unavailable";
         }
         QuestMap journal;

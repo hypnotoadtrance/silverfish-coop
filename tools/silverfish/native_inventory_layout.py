@@ -35,7 +35,7 @@ _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
 _PERSONAL_RETRY_DELAY = .75
 _EQUIPMENT_WAIT_SECONDS = 2.0
 _ROOM_CONTACT_RETRY_DELAY = .05
-_DIALOGUE_TEMPLATE_ATTEMPTS = 3
+_QUEST_TEMPLATE_ATTEMPTS = 3
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
@@ -178,6 +178,7 @@ class PersonalInput:
     affects_quest_journal: ClassVar[bool] = False
     journal_note: ClassVar[bool] = False
     quest_activation: ClassVar[bool] = False
+    template_wait: ClassVar[str | None] = None
     scope: tuple[str, str, str, str, str]
     sequence: int
     body: str
@@ -351,7 +352,7 @@ class GuestPersonalActions:
         self.pending_projection = None
         self.last_sequences = {}
         self.next_retry = 0.0
-        self.dialogue_template_attempts = 0
+        self.quest_template_attempts = 0
         self._waiting_for_template = False
         self._bypass = None
         self._bypass_retry_at = 0.0
@@ -378,7 +379,7 @@ class GuestPersonalActions:
         self.scope = None
         self.last_sequences.clear()
         self.next_retry = 0.0
-        self.dialogue_template_attempts = 0
+        self.quest_template_attempts = 0
         self._waiting_for_template = False
         self._bypass = None
         self._bypass_retry_at = 0.0
@@ -440,7 +441,7 @@ class GuestPersonalActions:
                 else:
                     self.pending.popleft()
                     self.next_retry = 0.0
-                    self.dialogue_template_attempts = 0
+                    self.quest_template_attempts = 0
         room = _PERSONAL_BACKLOG_LIMIT - len(self.pending)
         if room:
             # A delayed receipt must not leave personal inputs clogging the shared native queue.
@@ -516,9 +517,9 @@ class GuestPersonalActions:
             if reason in _RETRYABLE or (reason == "stock_guest_dig_equipment_changed"
                                         and self._waiting_for_equipment(client, record)):
                 return True
-            if record.quest_activation and reason == "stock_dialogue_template_pending":
-                self.dialogue_template_attempts += 1
-                if self.dialogue_template_attempts < _DIALOGUE_TEMPLATE_ATTEMPTS:
+            if reason == record.template_wait:
+                self.quest_template_attempts += 1
+                if self.quest_template_attempts < _QUEST_TEMPLATE_ATTEMPTS:
                     # The host definitively declined before changing the journal.
                     self._waiting_for_template = True
                     return True

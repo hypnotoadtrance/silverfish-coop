@@ -12,6 +12,27 @@ namespace
         return photo_guest.world.Get() == world && photo_guest.save.Get() == save ? save : nullptr;
     }
 
+    enum class TemplateStatus { ready, unavailable, pending, scope_changed };
+
+    TemplateStatus resolve_reported_template(U::UWorld* world, U::UObject* save, QuestMap& quests,
+        std::string_view id, std::string_view path, const void*& definition)
+    {
+        definition = journal::loaded_template(quests.type, id, path);
+        if (definition) return TemplateStatus::ready;
+        const auto object_path = RC::to_wstring(path);
+        if (find<U::UObject>(object_path.c_str())) return TemplateStatus::unavailable;
+
+        // Only an explicit gameplay report can load a cooked quest table here.
+        const auto visit = photo_host.visit;
+        const auto* loaded = load_cooked_quest_table(path);
+        if (photo_host.visit != visit || photo_host.world.Get() != world ||
+            current_photo_host_save(world) != save || !quests.bind(save)) return TemplateStatus::scope_changed;
+        if (!loaded)
+            return find<U::UObject>(object_path.c_str()) ? TemplateStatus::unavailable : TemplateStatus::pending;
+        definition = journal::loaded_template(quests.type, id, path);
+        return definition ? TemplateStatus::ready : TemplateStatus::unavailable;
+    }
+
     void* insert_quest(QuestMap& quests, U::FScriptMap* active, const U::FName& key, const void* source, int step)
     {
         if (active->Num() >= sparse_limit) return nullptr;
@@ -294,22 +315,12 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
 
     QuestMap quests;
     if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
-    const auto* source = loaded_template(quests.type, id, path);
-    if (!source)
-    {
-        const auto object_path = RC::to_wstring(path);
-        if (find<U::UObject>(object_path.c_str())) return "stock_dialogue_template_unavailable";
-        // Resolve the one installed table requested by this activation. Ordinary
-        // journal snapshots and board previews never load packages on demand.
-        if (!load_cooked_quest_table(path))
-            return find<U::UObject>(object_path.c_str()) ? "stock_dialogue_template_unavailable" :
-                "stock_dialogue_template_pending";
-        if (host_save(host) != save || photo_host.visit != visit || photo_host.save.Get() != save ||
-            photo_host.world.Get() != host.world) return "stock_dialogue_scope_unavailable";
-        if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
-        source = loaded_template(quests.type, id, path);
-        if (!source) return "stock_dialogue_template_unavailable";
-    }
+    const void* source{};
+    const auto template_status = resolve_reported_template(host.world, save, quests, id, path, source);
+    if (template_status == TemplateStatus::pending) return "stock_dialogue_template_pending";
+    if (template_status == TemplateStatus::scope_changed) return "stock_dialogue_scope_unavailable";
+    if (template_status != TemplateStatus::ready) return "stock_dialogue_template_unavailable";
+    if (host_save(host) != save) return "stock_dialogue_scope_unavailable";
     const auto key = known_name(id);
     if (!key || *step > quests.final->GetPropertyValueInContainer(source))
         return "stock_dialogue_template_unavailable";

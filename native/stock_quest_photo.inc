@@ -170,7 +170,7 @@
     }
 
     std::optional<PhotoObjective> reported_photo(QuestMap& quests, U::UObject* save, std::string_view reference,
-        const PhotoReport& report)
+        const PhotoReport& report, const void* mounted_definition)
     {
         if (reference == photo_flag_reference) return PhotoObjective{std::string{reference}, {}};
         const auto source = reference.find('#');
@@ -178,8 +178,7 @@
         const auto key = known_name(id);
         if (!key) return {};
         auto* table = source == reference.npos ? stock_table(quests) : nullptr;
-        const auto* recipe = source == reference.npos ? (table ? table->FindRowUnchecked(*key) : nullptr) :
-            journal::loaded_template(quests.type, id, reference.substr(source + 1));
+        const auto* recipe = table ? table->FindRowUnchecked(*key) : mounted_definition;
         if (!photo_definition(quests, recipe)) return {};
         auto* row = quests.entries.find_value(quests.entries.data(save), *key);
         if (!row || !quests.same_definition(recipe, row)) return {};

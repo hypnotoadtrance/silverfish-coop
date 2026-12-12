@@ -179,7 +179,20 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
 
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";
-    const auto objective = loaded ? photo_objective(target, save, quests) : reported_photo(quests, save, reference, *report);
+    const void* mounted_definition{};
+    if (const auto source = reference.find('#'); !loaded && source != reference.npos)
+    {
+        const auto status = resolve_reported_template(host.world, save, quests, reference.substr(0, source),
+            reference.substr(source + 1), mounted_definition);
+        if (status == TemplateStatus::pending) return "stock_photo_template_pending";
+        if (status == TemplateStatus::scope_changed) return "stock_photo_scope_unavailable";
+        if (status != TemplateStatus::ready) return "stock_photo_objective_unavailable";
+        if (!inactive_quest_level(host.world, actor)) return "stock_photo_template_pending";
+        if (!flags.bind(save)) return "stock_photo_flags_unavailable";
+        if (marker.spent(flags)) return "stock_photo_target_consumed";
+    }
+    const auto objective = loaded ? photo_objective(target, save, quests) :
+        reported_photo(quests, save, reference, *report, mounted_definition);
     if (!objective || objective->reference != reference ||
         (!objective->flag_only() && !objective->can_advance()))
         return "stock_photo_objective_unavailable";

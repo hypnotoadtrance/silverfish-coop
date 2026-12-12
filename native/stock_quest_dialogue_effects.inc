@@ -196,7 +196,8 @@
         const bool aggression = body.starts_with("!aggro|");
         if (aggression || body.starts_with("!step|"))
         {
-            photo_host.dialogue_receipts.push_back({std::string{operation}, std::string{body}});
+            constexpr std::string_view pending = "stock_dialogue_scope_unavailable";
+            photo_host.dialogue_receipts.push_back({std::string{operation}, std::string{body}, pending});
             constexpr std::string_view unverified = "stock_dialogue_trigger_unverified";
             auto result = aggression ? unverified : "stock_dialogue_trigger_unavailable";
             try
@@ -205,8 +206,13 @@
                     settle_quest_trigger(host.world, save, body.substr(6));
             }
             catch (const std::exception&) {}
-            if (result == unverified) photo_host.dialogue_receipts.back().replay = result;
-            else if (result != "applied" && result != "already-applied") photo_host.dialogue_receipts.pop_back();
+            if (photo_host.visit != visit || photo_host.world.Get() != host.world ||
+                photo_host.save.Get() != save) return pending;
+            const auto reserved = std::ranges::find(photo_host.dialogue_receipts, operation, &PhotoHost::DialogueReceipt::operation);
+            if (reserved == photo_host.dialogue_receipts.end()) return pending;
+            if (result == unverified) reserved->replay = result;
+            else if (result == "applied" || result == "already-applied") reserved->replay = "already-applied";
+            else photo_host.dialogue_receipts.erase(reserved);
             if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
             return result;
         }
