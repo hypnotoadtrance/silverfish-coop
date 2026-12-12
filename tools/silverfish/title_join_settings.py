@@ -500,8 +500,12 @@ class TitleJoinSettings:
             if not reply["ok"]:
                 if reply.get("reason") == "guest_already_connected":
                     raise _DraftError("guest_already_connected")
-                if isinstance(draft, _Direct) and name is not None and reply.get("error") == "host_stopping":
-                    raise _DraftError("catalog_unavailable")
+                if isinstance(draft, _Direct):
+                    if reply.get("reason") in ("host_unavailable", "catalog_capacity"):
+                        raise _DraftError("catalog_unavailable")
+                    if name is not None and reply.get("error") in ("host_stopping", "native_checkpoint_unsafe"):
+                        # The game worker can refuse before Steam signals the lobby closure.
+                        raise _DraftError("catalog_unavailable")
                 raise _DraftError(refusal)
             return reply
 

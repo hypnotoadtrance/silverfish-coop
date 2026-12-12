@@ -7534,8 +7534,11 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
         result = await open_admission(client, invite, admission, timeout=6)
         if not result.get("accepted") or result.get("game_access") is not False:
             refusal = {"ok": False, "error": "The host declined character catalog access"}
-            if result.get("reason") == "guest_already_connected":
+            reason = result.get("reason")
+            if reason == "guest_already_connected":
                 refusal.update(reason="guest_already_connected", error="The host still sees your previous connection.")
+            elif reason in ("host_unavailable", "catalog_capacity"):
+                refusal["reason"] = reason
             return refusal
         if name is None:
             return await client.request({"action": "characters"})

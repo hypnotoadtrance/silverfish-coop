@@ -3310,6 +3310,83 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.focus, "character-" + attempts[1][3])
         self.assertEqual([choice.label for choice in replay.choices].count("Saved"), 1)
 
+    async def test_finished_steam_capture_survives_host_shutdown_before_the_lobby_closes(self):
+        self.enterContext(patch.object(service, "staged_build", return_value=BUILD))
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        campaign = self.directory / "closing-campaign"
+        store = self.enterContext(CampaignStore(campaign))
+        control = self.enterContext(Control(self.directory / "closing-worker", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True},
+                                          "", steam_profile=host.transport.peer_profile)
+        requests = []
+        reject_creation = False
+
+        def handle(guest_id, request):
+            if request["action"] == "create-character":
+                requests.append((guest_id, request.copy()))
+                if reject_creation:
+                    authority.stopping = authority.native_checkpoint_unsafe = True
+                    try:
+                        return authority.guest_request(guest_id, request)
+                    finally:
+                        authority.stopping = authority.native_checkpoint_unsafe = False
+            return authority.guest_request(guest_id, request)
+
+        generation, attempt = "a" * 32, "b" * 32
+        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=mailbox, native_title=True,
+                                     endpoint_fingerprint=guest.fingerprint_for, timeout=5)
+        self.addAsyncCleanup(settings.close)
+        forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+
+        async def invite(lobby):
+            server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, authority.admit,
+                                           authority.disconnected, on_request=handle, enroll=enrollment)
+            self.addAsyncCleanup(server.close)
+            with patch("tests.test_steam_transport.LOBBY", lobby):
+                await host.transport.host(server.address[1], fingerprint=fingerprint, access="invite")
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", lobby, HOST), 0))
+            await self.ready(guest.title_join.poll_invite)
+            return server, await forms.open("steam-invite")
+
+        server, catalogue = await invite(LOBBY)
+        self.assertEqual(catalogue.name, "join-catalogue")
+        await forms.handle("new-character", {})
+        capture = GuestCharacter("Mara", "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3",
+                                 "kit0|-|1.0000|-|-|-||-")
+        authority.stopping = True
+        refused = await forms.resume_creator(generation, attempt, capture)
+        self.assertEqual(guest.transport.lobby, LOBBY)
+        self.assertEqual((refused.name, refused.focus), ("join-catalogue", "retry-create"))
+        self.assertFalse(requests)
+
+        authority.stopping = False
+        reject_creation = True
+        interrupted = await forms.handle("retry-create", {})
+        self.assertEqual((interrupted.name, interrupted.focus), ("join-catalogue", "retry-create"))
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(store.status()["characters"])
+
+        host.transport.leave()
+        await server.close()
+        departure = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
+        guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+        self.assertIsNone(guest.transport.lobby)
+        reject_creation = False
+        _, resumed = await invite(LOBBY + 1)
+        self.assertEqual(resumed.focus, "retry-create")
+        created = await forms.handle("retry-create", {})
+        self.assertEqual([choice.label for choice in created.choices].count(capture.name), 1)
+        self.assertEqual(requests, [requests[0], requests[0]])
+        self.assertEqual(requests[0][1]["operation_id"], attempt)
+        character_id, = CampaignStore.read_existing(campaign)["characters"]
+        self.assertEqual(created.focus, f"character-{character_id}")
+
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
         host_api, host, host_bridge = await self.start(HOST)
         guest_api, guest, guest_bridge = await self.start(GUEST)
