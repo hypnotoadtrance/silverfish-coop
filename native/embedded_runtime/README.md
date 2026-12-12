@@ -1,18 +1,16 @@
 # Embedded co-op runtime add-on
 
-`SilverfishCoopEmbeddedRuntime` starts the packaged Python session worker inside the isolated Project Silverfish process. Once the engine tick hook runs on the game thread, it starts one worker thread. Python owns the typed startup request and acquires the exact host or guest engine lease before issuing gameplay commands. Native startup reads the launch environment and verifies the runtime package.
-
-The staged host game starts without `-MULTIHOME` or `-port`. The campaign service passes the selected private UDP port to Unreal when it starts hosting, and verifies the socket belongs to that game and binds only to loopback. The guest still starts with `-MULTIHOME=127.0.0.1` and connects to its own local relay.
+`SilverfishCoopEmbeddedRuntime` starts the packaged Python session worker on a background thread inside Project Silverfish. The native game thread qualifies startup. The worker acquires the host or guest engine lease before issuing gameplay commands. [Release build guide](../../docs/RELEASING.md)
 
 ## Build and layout
 
 Build this CMake target with the pinned x64 UE4SS toolchain. Supply the UE4SS checkout as `SILVERFISH_UE4SS_SOURCE_DIR`, the exact CPython 3.14 runtime's headers as `SILVERFISH_CPYTHON_INCLUDE_DIR`, and the lowercase SHA-256 of its package's `runtime-manifest.json` as `SILVERFISH_RUNTIME_MANIFEST_SHA256`. An unpinned build remains inactive. The DLL resolves the necessary Python exports when it loads the verified interpreter at runtime.
 
 ```text
-stage/SilverFish/Binaries/Win64/ue4ss/Mods/
+SilverFish/Binaries/Win64/ue4ss/Mods/
   SilverfishCoopEmbeddedRuntime/
     dlls/main.dll
-    runtime/
+    runtime-<manifest hash prefix>/
       runtime-manifest.json
       python314.dll
       python314.zip
@@ -21,20 +19,16 @@ stage/SilverFish/Binaries/Win64/ue4ss/Mods/
       app/tools/silverfish/embedded_startup.py
 ```
 
-From the repository root, cache the locked Windows x64 packages, then build the runtime from the exact co-op revision used for the windowless coordinator. The build uses the local cache and prints the SHA-256 needed by the CMake target.
+From the repository root, cache the locked Windows x64 packages and build the runtime from the same committed revision as the native add-ons. The build uses the local cache and prints the SHA-256 needed by the CMake target.
 
 ```powershell
 python -m bootstrap.embedded_runtime_build fetch --cache $dependencyCache
 python -m bootstrap.embedded_runtime_build build --cache $dependencyCache --source $releaseCheckout --revision $commit --output $runtimePayload
 ```
 
-Switch to that same co-op checkout before installing the matched package in an existing private C++ stage.
+Use the versioned runtime directory for the foreground ZIP. Private native-only replicas use the `runtime/` directory with an explicit activation descriptor. The older staged installer remains available for legacy labs. [Current private activation](../../bootstrap/README.md#private-native-only-replicas) · [Earlier staged installer](https://github.com/hypnotoadtrance/silverfish-coop/blob/faa3d8db7efcacb66a7518781ad429b7cd720229/native/embedded_runtime/README.md#build-and-layout)
 
-```powershell
-python -m bootstrap.install_stage --work $workspace --embedded-addon $embeddedDll --embedded-runtime $runtimePayload
-```
-
-To create a new stage in the same command, add `--game $steamGame --ue4ss $ue4ssRelease --signatures $silverfishSignatures --cpp-addon $gameplayDll`. The stage copies stock game files from the local install and needs space for a full copy. The setup checks the runtime manifest against the native DLL's pin, verifies the payload and the matching Python and Lua sources, and publishes the enabled module. A repeat with the same package validates the existing installation. Keep an existing stage idle during setup. The module verifies the manifest pin, its Windows x64 and CPython build fields, and every payload file against the manifest before importing Python. Extra files, missing files, reparse points, an unexpected `._pth`, or altered contents refuse startup.
+The native module checks the manifest pin, platform and interpreter fields, and each payload file before importing Python. Extra files, missing files, reparse points, an unexpected `._pth`, or altered contents cause startup to refuse.
 
 ## Game datagram framing and reassembly
 
@@ -49,6 +43,8 @@ The worker compares ordinary typed snapshot values, builds changed rows and remo
 Build the [snapshot test shim](../../tests/fixtures/native_snapshot_compare_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_snapshot_compare_v1.pyd`. Add its directory to `PYTHONPATH` and run `python -B -m unittest tests.test_native_snapshot_compare tests.test_session_input_scheduling`.
 
 ## Startup
+
+The foreground package starts from the stock title and checks the installed game and its runtime. The settings below describe scoped staged diagnostics. [Foreground and private activation](../../bootstrap/README.md#maintainer-setup-for-test-layouts)
 
 The staged engine needs the exact shipping image, a stage manifest, and the bridge under the same workspace's `campaigns/<name>/run/game-bridge/<id>` or `clients/<name>/run/game-bridge/<id>`. `SILVERFISH_COOP_EMBEDDED_STARTUP` is that nonzero lowercase 32-character ID, `SILVERFISH_COOP_BRIDGE` is the full bridge directory, and `SILVERFISH_COOP_EMBEDDED_ENGINE` is `1`. The engine must have started with the same profile's `-userdir`. The guest role requires the loopback bind argument, and the host role chooses its private listener during campaign start.
 

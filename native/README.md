@@ -1,6 +1,6 @@
-# Native C++ playtest
+# Native gameplay add-on
 
-The C++ add-on hooks the stock `Player_FP_C:Die` Blueprint function in a stage built with the original game packages. The explicit diagnostic arms one authority pawn for one call. The paired playtest renews a short-lived scope for the exact host and authenticated guest after their native health becomes independent.
+The C++ gameplay add-on implements co-op title, session, and stock gameplay integration through UE4SS. Build it with the embedded runtime from the same revision for a player ZIP. The staged smoke commands below exercise native behavior against the original game packages. [Release build guide](../docs/RELEASING.md) · [Native verification](../docs/NATIVE-INTEGRATION.md)
 
 ## Build the matched runtime and add-on
 
@@ -16,27 +16,25 @@ $sfCppRuntime = Join-Path $sfConfig 'bin\UE4SS.dll'
 $sfCppAddon = Join-Path $sfConfig 'SilverfishCoopNative\main.dll'
 ```
 
-Use the current `SilverfishCoopNative` CMake target output as the release ZIP's gameplay DLL.
+This command builds the gameplay DLL for a local stage. Follow the release build guide to add provenance and build both DLLs for a release ZIP. [Windows release build](../docs/RELEASING.md#build-the-zip-on-windows)
 
-## Travel URL dispatch
+<a id="experimental-object-index-check"></a>
 
-The UE4SS `LoadMap` detour borrows its entry URL while dispatching callbacks. Registered callbacks and the original engine call still receive their by-value URL arguments. The entry parameter remains owned by the detour and is destroyed there. This removes the extra internal copies at detour entry and at the pre- and post-callback loop boundaries. Apply the patch after the object-index patches and rebuild the loader with the same Windows x64 UE4SS v4.0.0 toolchain. Check the export names and ordinals, then verify the pinned DLL on the isolated paired travel route. [Travel dispatch patch](patches/ue4ss-v4-loadmap-url-dispatch.patch)
+## Bundled UE4SS patches
 
-Apply the map callback isolation patch after the travel dispatch patch. During `LoadMap`, the loader logs and retires a callback that throws a C++ exception, then continues to later callbacks in the same phase. [Map callback isolation patch](patches/ue4ss-v4-loadmap-callback-isolation.patch)
+The foreground release packages use a pinned UE4SS v4.0.0 build. The patches qualify the object index against Unreal's object array, allow a bounded retry while startup populations settle, and reduce copying during travel callback dispatch. A failing map callback can be retired so later callbacks still run.
 
-## Experimental object-index check
+Apply the patches in this order:
 
-A cold isolated launch of the rc-f1633ae test package reported 1,534 actors in UE4SS's object index and 1,468 in the object array. The loader disabled the index, so the co-op title never became ready. The array scan omits unreachable object slots. The index scan in the pinned loader counts those slots.
+1. Apply object-index verification in the UE4SS checkout's `deps/first/Unreal` directory at `6f8683ffb1be2425e649fc3817189b99316cad0f`. [Object-index verification patch](patches/ue4ss-v4-object-index-verification.patch)
+2. Apply the engine-tick recheck from the root of the UE4SS checkout at `30afe5fff94a94c2313e220b2002059a080da9a0`. [Engine-tick patch](patches/ue4ss-v4-object-index-engine-tick.patch)
+3. Apply URL dispatch and then map callback isolation from the UE4SS checkout root. [Travel URL patch](patches/ue4ss-v4-loadmap-url-dispatch.patch) · [Map callback isolation patch](patches/ue4ss-v4-loadmap-callback-isolation.patch)
 
-The patch applies the array's lifetime rule to the index counts and requires each indexed object to match the pointer in its array slot. If only the actor counts disagree, the loader compares exact actor memberships and can repeat complete validation on later engine ticks. It allows up to three additional checks spaced 150 ms apart. The loader bundled with `rc-539d184` uses a 750 ms window. The development patch extends that window to five seconds so a slow startup frame can reach the first recheck. Structural failures and unresolved counts retain the array fallback. The patched Windows x64 DLL matches the official loader's 4,511 export names and ordinals. In a cold replay, the first scans counted 1,533 versus 1,468 live actors. Three immediate membership samples agreed on all 1,534 actors, and the first retry passed. The result confirms the initial counts sampled different startup populations in that run. [Index verification patch](patches/ue4ss-v4-object-index-verification.patch) · [Engine tick patch](patches/ue4ss-v4-object-index-engine-tick.patch)
-
-The rebuilt loader with the five-second window passed 22 grouped Direct IP checks across two isolated executable launches. The pair completed manual reload, ammunition switching, ordinary travel, link recovery, and party wipe recovery. Both copied and original save baselines matched afterward.
-
-To reproduce the bundled loader, apply the index verification patch with Git from the UE4SS checkout's `deps/first/Unreal` directory at `6f8683ffb1be2425e649fc3817189b99316cad0f`. Apply the engine tick patch from the root of the `30afe5fff94a94c2313e220b2002059a080da9a0` UE4SS checkout. Build with the pinned toolchain above and verify in an isolated game replica. The `rc-a7f34de` ZIP uses the patched loader. [Release and package](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261130.064958.0-rc.ga7f34de)
+Build with the pinned x64 toolchain. Compare the DLL's export names and ordinals with the official loader and verify isolated startup and travel before updating the package pin. Keep the upstream proxy, settings, and license with the patched DLL. [Packager](../bootstrap/resident_drop.py) · [Earlier startup evidence](https://github.com/hypnotoadtrance/silverfish-coop/blob/faa3d8db7efcacb66a7518781ad429b7cd720229/native/README.md#experimental-object-index-check)
 
 ## Stage and verify
 
-Select a new workspace for `$sfCppLab`. The stage manifest records both DLL hashes and gives the C++ lab a distinct compatibility fingerprint. Use the UE4SS release folder and Silverfish signatures described in the main README for the loader package and configuration.
+Select a new workspace for `$sfCppLab`. The stage manifest records both DLL hashes and gives the C++ lab a distinct compatibility fingerprint. Use the pinned UE4SS release and matching game signatures for this legacy staging command. The native-only replica setup is the current release verification path. [Isolated replica setup](../bootstrap/README.md#private-native-only-replicas)
 
 Keep two dedicated executable paths for repeated Windows release tests. Reuse those replicas and give each run its own isolated save workspace. Windows Firewall's app rules apply to the executable path, so a new replica can raise a new prompt. The isolated portable title runs its Direct IP listener on `127.0.0.1`.
 

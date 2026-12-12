@@ -1,6 +1,6 @@
 # Project Silverfish Co-op Design
 
-The rules below describe the intended co-op behavior. The trusted-participant changes in rules 4, 9, 10, and 16 are being implemented.
+The rules below describe the intended co-op behavior. See the current candidate's [known issues](KNOWN-ISSUES.md) for verification and gaps.
 
 Project Silverfish co-op is a shared, host-run campaign. The party shares the world and wallet. Each player controls a character with their own inventory in that campaign.
 
@@ -109,18 +109,11 @@ A co-op seat keeps the stock bed guard active throughout its admitted session. T
 
 ## Native game-thread migration
 
-Current prereleases start, host, join, and play through the UE4SS C++ interface with the SilverfishCoop Lua module absent. C++ owns co-op game startup, game-thread bridge commands, and the migrated stock hooks. The embedded Python worker coordinates multiplayer. The first combined private run verified 26 paired gameplay checks. Later grouped runs expanded stock gameplay coverage. [Native module entry point](../native/native_death.cpp) · [Grouped verification](NATIVE-INTEGRATION.md#private-package-without-lua)
+The player package starts and runs through the UE4SS C++ interface. C++ owns stock title and gameplay hooks, game-thread dispatch, and status publication on the process-local bridge. The embedded Python worker owns networking, session coordination, and durable writes. [Native entry point](../native/native_death.cpp) · [Current verification](NATIVE-INTEGRATION.md#private-package-without-lua)
 
-1. Move recurring input, actor observations, and status generation into C++. Start with the session observation and status path. A completed native path samples the current world, builds its data, and publishes it through the in-memory bridge without handing each record back to Lua. Compare exact inputs and outputs with the current path, then measure game-thread time and allocations in the same session.
-2. Move the game-thread scheduler and bridge dispatch into C++. Give the native module ownership of startup, shutdown, and the current session generation. Keep a single owner for title, join, travel, and save transitions as features migrate. Tie every queued mutation to the current map, pawn, connection, and campaign, and distinguish commands that were canceled from commands already claimed. Restore the stock save scope when co-op releases it. Keep the 20 Hz transport heartbeat independent of game frames, and keep network and durable save work on the background worker.
-3. Prove a native session with the co-op Lua module absent. Batch the remaining stock UI and gameplay callbacks through the same session owner. Reuse one isolated Direct IP host and one guest to bind the guest’s private character, travel, reconnect, and Save and Quit while restoring the stock singleplayer save scope. Remove retired Lua callbacks and their dispatch entries after the C++ paths pass the stock entry point, shared result, and recovery checks.
-4. Move any data the production path still loads from Lua into ordinary data files or native tables. Replace capability checks based on script presence with an explicit native capability report and build fingerprint. Verify a package with the co-op Lua module disabled. Run normal singleplayer, host and guest startup, Steam and Direct IP joining, travel, pickup and inventory, combat, reconnect, and stock save boundaries before removing the Lua module from the release bundle.
+Keep queued mutations tied to the qualified visit, pawn, connection, and campaign. A cancellation releases unclaimed work. For work already claimed, recover the exact receipt before retrying or reconciling it. Keep startup, join, travel, and save transitions under one session owner, and restore the stock save scope when co-op exits. Transport pacing runs independently of game frames. [Native bridge](../native/local_bridge.cpp)
 
-The title worker requires two fresh native startup samples. The ordinary bridge matches that title and uses its sequence for command acknowledgments. The selectable native host and guest paths own the private save binding, title return, inventory bootstrap, and checkpointed stock travels. They support switching between host and guest in one process. Current prereleases use the native C++ gameplay integration and the embedded Python networking worker. [Ordinary bridge](../native/local_bridge.cpp) · [Grouped native role and travel checks](../tests/native_stock_zone_travel.py)
-
-The resident build reads the authored container catalog from C++. Lua callers receive the requested static row or the ordered rows for one map. Runtime crate discovery still uses live stock class and world checks. The source generator retains the Lua catalog for legacy developer fixtures. [Native loot catalog](../native/loot_catalog.cpp) · [Authored loot generator](../tools/silverfish/generate_authored_loot_registry.py)
-
-UE4SS still supplies access to the shipped game's reflected objects and functions. The transport and campaign worker can have its own C++ migration based on background CPU, queue, and network measurements. Measure whole-frame pacing separately from the cost of each migrated callback. In the `rc-09aec6b` offscreen Crossroads sample, a 35.7 ms host interval coincided with a 7.4 MiB Lua heap drop. A separate 34.6 ms interval spent 34.2 ms inside Unreal’s tick bracket with flat sampled Lua heap and no timed co-op Lua call. The tick bracket measures aggregate time across stock and native work. [UE4SS C++ mod guide](https://docs.ue4ss.com/guides/creating-a-c%2B%2B-mod.html)
+The authored container catalog lives in C++. Runtime crate discovery uses live stock class and world checks. Older Lua catalogs support their matching developer fixtures. [Native loot catalog](../native/loot_catalog.cpp) · [Catalog generator](../tools/silverfish/generate_authored_loot_registry.py)
 
 ### Python worker migration
 
@@ -304,28 +297,7 @@ For remote avatars, reuse the stock NPC poses and animations for actions that NP
 
 ## Implementation milestones
 
-### Physical world loot
-
-- Players use the stock Interact action on individual world items throughout the campaign. This applies to container contents, enemy drops, player drops, and loose items placed in a level. All nearby items remain visible together.
-- The host records each item's identity, stock class, payload, and world transform. Replicas use the stock item appearance at the host's position. The host settles the first eligible pickup once, updates the recipient's inventory or the shared wallet, and removes that item for everyone.
-- Use the stock container, death, drop, and item-interaction paths to discover sources by type and live world identity. A supported source type must work across authored placements without a separate per-crate, per-item, or per-map opt-in.
-- Test representative stock classes and placement cases through the common paths. Cover contested pickup, multiple items in one location, late join, reconnect, travel and revisit, restart, and loading existing co-op saves. Keep structured item and claim status available for automation.
-
-### First prototype
-
-- Run a two-player Direct IP listen session on the shipped test map. A client can join by address and host-selected port and take control of a separate character.
-- Persist host-owned co-op character and session state under an isolated co-op save path. Validate loading after restart and check that single-player save files retain their contents.
-- Exercise a brief disconnect and reconnect against the same host with the same character. Check that a returning character reclaims its slot, the original pawn or saved state required by the reconnect path, and any persistent data already covered by the prototype.
-- Verify two processes locally first. The next network check is two separate PCs, including whether they can see each other move during play.
-- Provide machine-readable status, diagnostic events, and a documented local control interface for this prototype.
-
-### First playable slice and campaign work
-
-- Add one contested pickup and one revive to the two-player session. Both clients should agree on the outcome, including after reconnect.
-- Validate Steam invite integration on the supported Steam build. Test a reachable Direct IP path separately from relay availability and route switching.
-- Extend the first slice to campaign travel, shop and quest interactions, shared economy, world events, inventory persistence, and the complete downed and party wipe rules.
-- **Disguise handling for individual players.** Store disguise state per character in the host campaign. Apply each disguise change only to that character's appearance and resolve NPC recognition separately for each player. The Conscript Uniform and Standard Infantry helmet passed this check in Dead Bridge. [Stock disguise trial](../tests/live_guest_armor_smoke.py)
-- The active carrier drives a held physics object's position. The host validates the carrier, object, and reach for each update, and returns the object to stock physics when the hold ends. Positions while held may move abruptly or appear to pass through geometry on another peer.
+The early prototype, first campaign slice, and stock loot work are recorded in the earlier design notes. The current gameplay path audit describes the checks to use for ongoing work. [Archived milestone notes](https://github.com/hypnotoadtrance/silverfish-coop/blob/faa3d8db7efcacb66a7518781ad429b7cd720229/docs/DESIGN.md#implementation-milestones)
 
 ## Steam title and save routing
 

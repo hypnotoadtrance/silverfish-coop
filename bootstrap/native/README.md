@@ -1,4 +1,6 @@
-# Native title bootstrap bridge
+# Historical F7 title bootstrap bridge
+
+Use this module for the earlier F7 coordinator lab. The current Windows package starts co-op directly from the stock title. [Current installation](../README.md#current-steam-installation)
 
 The optional C++ module implements the title-only Lua coordinator callbacks. A verified F7 selection queues one launch of the packaged coordinator. The module reads the live standalone title and checks the originating game window and F7 state before consuming its one-use offer.
 
@@ -12,7 +14,7 @@ On its first qualified title read, the module resolves its own loaded DLL and ve
 
 ## Launch contract
 
-`SilverfishReadCoopBootstrapOffer()` and `SilverfishRequestCoopBootstrapOpen(generation, request_id)` use the [title contract](../README.md). The executable receives this exact 78-byte ASCII record followed by EOF via its standard input handle.
+`SilverfishReadCoopBootstrapOffer()` and `SilverfishRequestCoopBootstrapOpen(generation, request_id)` use the [historical title contract](https://github.com/hypnotoadtrance/silverfish-coop/blob/faa3d8db7efcacb66a7518781ad429b7cd720229/bootstrap/README.md#coordinator-calls). The executable receives this exact 78-byte ASCII record followed by EOF via its standard input handle.
 
 ```text
 1<TAB>open-coop<TAB><32 lowercase hex digits><TAB><32 lowercase hex digits><LF>
@@ -34,7 +36,7 @@ The native worker waits up to 120 seconds on its private pipe and the exact coor
 
 For the headless handoff test, build a second adapter with `SILVERFISH_BOOTSTRAP_HEADLESS_PROOF=ON` and the same coordinator SHA-256. Put that adapter only on an isolated stock-layout replica. The stock installer rejects this adapter. The test publishes its private input marker only after the stock title offers co-op. The matched coordinator opens the private title and role with rendering, sound, mouse capture, and mouse lock disabled. The test still exercises the real coordinator process, both pipe records, the stock Quit action, and the staged gameplay startup. [Handoff smoke](../../tests/live_stock_handoff_smoke.py)
 
-Use a stock-layout replica and fresh isolated `-userdir` as described in the [bootstrap check](../README.md). Verify the title remains usable with the coordinator absent, a wrong hash, or a reparse point at the expected sibling. For a positive test, install the exact packaged worker, focus the replica, and press F7 once. Confirm one launch, the exact two IDs at the worker, stdin receipt EOF, the later readiness record, and the absence of an extra console window. A held key or repeated press for that generation leaves the process count steady.
+Use a stock-layout replica and fresh isolated `-userdir` as described in the [historical stock-layout check](https://github.com/hypnotoadtrance/silverfish-coop/blob/faa3d8db7efcacb66a7518781ad429b7cd720229/bootstrap/README.md#isolated-stock-layout-check). Verify the title remains usable with the coordinator absent, a wrong hash, or a reparse point at the expected sibling. For a positive test, install the exact packaged worker, focus the replica, and press F7 once. Confirm one launch, the exact two IDs at the worker, stdin receipt EOF, the later readiness record, and the absence of an extra console window. A held key or repeated press for that generation leaves the process count steady.
 
 For readiness refusals, exercise a partial record, wrong identity, extra data, a process exit before readiness, and a live coordinator with no record. These paths leave the original title available and give the resumed coordinator responsibility for its own shutdown.
 

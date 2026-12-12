@@ -1,31 +1,18 @@
-# Contribute with a coding agent
+# Contributing
 
-This project supports agent-assisted contributions from Codex and other coding tools. The repository gives agents test guidance in [AGENTS.md](AGENTS.md), the co-op rules in [DESIGN.md](docs/DESIGN.md), and the current gaps in the [integration notes](docs/IN-GAME-INTEGRATION.md). The mod’s [machine-readable controls](docs/PLAYING-COOP.md#machine-readable-controls) are a separate interface for operating an isolated playtest.
+Start with a reproducible issue. Include the release tag, map, host or guest role, steps, and what each player saw. Check the known issues before filing a new report. [Open issues](https://github.com/hypnotoadtrance/silverfish-coop/issues) · [Known issues](docs/KNOWN-ISSUES.md)
 
-## Work from a local clone
+## Submit a change
 
-The repository is public. Fork it on GitHub if you plan to submit changes. Clone your fork and create a branch from the project’s `main`. [GitHub fork guide](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/fork-a-repo)
+1. Fork the repository and branch from the project’s `main`.
+2. Read the gameplay and testing rules before changing integration code. [AGENTS.md](AGENTS.md) · [Design](docs/DESIGN.md) · [Integration status](docs/IN-GAME-INTEGRATION.md)
+3. Run focused tests for the affected path. Group related live checks in muted, isolated replicas with copied saves.
+4. Open a pull request against `main`. Describe the player-visible change, affected roles and maps, tests run, and what still needs a human playtest. Identify material AI assistance.
 
-```powershell
-git clone https://github.com/YOUR-USERNAME/silverfish-coop.git
-Set-Location silverfish-coop
-git remote add upstream https://github.com/hypnotoadtrance/silverfish-coop.git
-git fetch upstream
-git switch -c fix/short-description upstream/main
-```
+Keep game files, extracted assets, private saves, passwords, invitations, and build output out of Git and public reports.
 
-Open the cloned folder in your desktop or editor agent. With the Codex CLI, run `codex` from that folder and sign in when prompted. Other local coding agents can use the same checkout and your existing Git authentication for pushes. [Codex CLI setup](https://learn.chatgpt.com/docs/codex/cli)
+## Build and test
 
-For a hosted agent such as Codex Cloud, connect your GitHub account, grant the integration access to your fork, and select the fork in the task environment. If the fork is missing, check the repositories available to the integration. Cloud tasks are suitable for documentation, source review, and portable tests. Live Silverfish checks and the native Windows release build require an authorized Windows workspace with the game and pinned dependencies. [Codex Cloud setup](https://learn.chatgpt.com/docs/cloud) · [Native build guide](native/README.md)
+Use the stock game, the pinned dependencies, and a Windows checkout for native builds and live tests. Source reviews, documentation changes, and portable tests can run in an ordinary clone. [Test staging](docs/PLAYING-COOP.md#stage-the-development-build) · [Native build guide](native/README.md) · [Release verification](docs/RELEASING.md)
 
-## Open a pull request
-
-Start with an [open issue](https://github.com/hypnotoadtrance/silverfish-coop/issues) or [file a new one](https://github.com/hypnotoadtrance/silverfish-coop/issues/new) with the build and reproduction steps. Maintainers can use that issue as the coding agent’s task and link the resulting draft PR back to it.
-
-Give the agent a specific issue, the map or feature involved, and the expected result. For example:
-
-> Read `AGENTS.md`, `docs/DESIGN.md`, and the relevant integration notes. Fix the reported guest inventory regression on this branch. Run focused tests for the affected path. Use muted replicas and copied saves for live checks. Summarize what ran and what still needs a human check. Push the branch and open a draft pull request targeting `main` for review.
-
-Review the diff and the test evidence. If your agent has write access to your fork and PR tools, it can push the branch and open the draft PR. You can also push the branch to your fork and use **Compare & pull request** on GitHub. Select `hypnotoadtrance/silverfish-coop` and `main` as the base, then select your fork and change branch as the compare branch. [Create a pull request from a fork](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/creating-a-pull-request-from-a-fork)
-
-In the PR, describe the player-visible change, affected roles and maps, tests actually run, remaining limitations, and any human playtest results. Identify material AI assistance. Have a maintainer review before merging or publishing a build. Keep extracted game files, private saves, passwords, invitation files, credentials, and build intermediates out of the branch and PR.
+If you use a coding agent, start it in the checkout and give it the issue, expected behavior, and affected role or map. Review its diff and test evidence before opening a pull request. Isolated playtest operators can read session state and submit supported actions through the local command interface. [Machine-readable controls](docs/PLAYING-COOP.md#machine-readable-controls)
