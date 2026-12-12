@@ -499,6 +499,24 @@ namespace
             return current() && read(player.current, node.Get()) == asset;
         }
 
+        bool prepare_pose_write(U::UObject* asset) const
+        {
+            return playing(asset) &&
+                view::keep_animation_updates_on_game_thread(body.Get(), U::Cast<U::AActor>(pawn.Get()));
+        }
+
+        bool seek(U::UObject* asset, float time) const
+        {
+            return prepare_pose_write(asset) && set_swing_position(body.Get(), time) && playing(asset);
+        }
+
+        bool blend(U::UObject* asset, Clip clip, double value) const
+        {
+            if (!prepare_pose_write(asset)) return false;
+            player.axis(node.Get(), clip, value);
+            return playing(asset);
+        }
+
         bool select(U::UObject* asset) const
         {
             if (!current()) return false;
@@ -694,6 +712,9 @@ namespace
         auto* mesh = read(player.skin, rig.body);
         auto* node = player.single_node(rig.body);
         if (!live(mesh) || !node) return;
+        const auto binding = [&] {
+            return PlaybackBinding{rig.pawn->GetWorld(), rig.pawn, rig.body, mesh, node, peer.player_id};
+        };
         pose.held = peer.held;
         if (pose.swing)
         {
@@ -701,8 +722,8 @@ namespace
             const auto age = std::chrono::duration<double>(now - swing.start).count();
             if (pose.held == avatar::Held::utility && age < swing.duration && swing.mesh.Get() == mesh &&
                 swing.instance.Get() == node &&
-                swing.clip.Get() && read(player.current, node) == swing.clip.Get() &&
-                set_swing_position(rig.body, static_cast<float>(swing.first + (swing.length - swing.first) * age / swing.duration)))
+                swing.clip.Get() &&
+                binding().seek(swing.clip.Get(), static_cast<float>(swing.first + (swing.length - swing.first) * age / swing.duration)))
                 return;
             pose.swing.reset();
         }
@@ -714,13 +735,13 @@ namespace
         const bool changed = resolve || (chosen && read(player.current, node) != chosen);
         if (changed)
         {
-            const PlaybackBinding binding{rig.pawn->GetWorld(), rig.pawn, rig.body, mesh, node, peer.player_id};
+            const auto playback = binding();
             if (resolve) chosen = animation(*requested, now);
             // Loading a stock asset can run engine work. Only apply it to the
             // mesh and animation instance that requested it.
-            if (!chosen || !binding.select(chosen)) return;
+            if (!chosen || !playback.select(chosen)) return;
             player.start_loop(rig.body);
-            if (!binding.playing(chosen)) return;
+            if (!playback.playing(chosen)) return;
             if (swapped_rig || !pose.clip || *pose.clip > Clip::aimed || elapsed >= .25) pose.axis = goal;
             pose.mesh = mesh;
             pose.instance = node;
@@ -729,11 +750,8 @@ namespace
         if (!chosen || !blend) return;
         const double travel = std::clamp(elapsed, 0., .2) * 10.;
         const double next = pose.axis + std::clamp(goal - pose.axis, -travel, travel);
-        if (changed || next != pose.axis)
-        {
-            player.axis(node, *requested, next);
+        if ((changed || next != pose.axis) && binding().blend(chosen, *requested, next))
             pose.axis = next;
-        }
     }
 }
 
@@ -775,7 +793,7 @@ bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t p
     if (!binding.select(asset)) return false;
     const auto first = length * fraction;
     if (!reflect::invoke_empty(rig->body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
-        !binding.playing(asset) || !set_swing_position(rig->body, static_cast<float>(first)) || !binding.playing(asset)) return false;
+        !binding.seek(asset, static_cast<float>(first))) return false;
     pose->swing = Swing{asset, mesh, node, now, duration, first, length};
     return true;
 }
