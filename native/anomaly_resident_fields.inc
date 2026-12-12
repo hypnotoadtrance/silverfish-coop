@@ -43,6 +43,7 @@
         if (resident_vortex_family(type)) return vortex_class;
         if (resident_starburst_family(type)) return starburst_class;
         if (resident_burner_family(type)) return burner_class;
+        if (resident_wandering_family(type)) return roaming_teleport_class;
         return {};
     }
 

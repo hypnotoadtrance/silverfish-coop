@@ -910,7 +910,7 @@ namespace
         return stock_data_only_family(type, standing_tank_name, standing_tank_class);
     }
 
-    U::UClass* resident_blast_trap_family(U::UClass* type, U::FName name, const U::TCHAR* path,
+    U::UClass* resident_stock_trap_family(U::UClass* type, U::FName name, const U::TCHAR* path,
         U::FWeakObjectPtr& cached_family)
     {
         if (!type || !type->HasAnyClassFlags(U::CLASS_CompiledFromBlueprint)) return nullptr;
@@ -927,25 +927,31 @@ namespace
     U::UClass* resident_electrode_family(U::UClass* type)
     {
         static thread_local U::FWeakObjectPtr family;
-        return resident_blast_trap_family(type, electrode, electrode_class, family);
+        return resident_stock_trap_family(type, electrode, electrode_class, family);
     }
 
     U::UClass* resident_starburst_family(U::UClass* type)
     {
         static thread_local U::FWeakObjectPtr family;
-        return resident_blast_trap_family(type, starburst_name, starburst_class, family);
+        return resident_stock_trap_family(type, starburst_name, starburst_class, family);
     }
 
     U::UClass* resident_vortex_family(U::UClass* type)
     {
         static thread_local U::FWeakObjectPtr family;
-        return resident_blast_trap_family(type, vortex_name, vortex_class, family);
+        return resident_stock_trap_family(type, vortex_name, vortex_class, family);
     }
 
     U::UClass* resident_burner_family(U::UClass* type)
     {
         static thread_local U::FWeakObjectPtr family;
-        return resident_blast_trap_family(type, burner_name, burner_class, family);
+        return resident_stock_trap_family(type, burner_name, burner_class, family);
+    }
+
+    U::UClass* resident_wandering_family(U::UClass* type)
+    {
+        static thread_local U::FWeakObjectPtr family;
+        return resident_stock_trap_family(type, roaming_teleport, roaming_teleport_class, family);
     }
 
     bool inherited_resident_trap_event(U::UObject* actor, U::UClass* type, U::UFunction* function, U::FName name)
@@ -1923,7 +1929,7 @@ namespace
             function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             !actor->HasAnyFlags(U::RF_WasLoaded)) return;
         auto* source = static_cast<U::AActor*>(actor);
-        auto* world = source->GetWorld();
+        auto* world = resident_host || resident_guest ? resident_anomaly_world(source) : source->GetWorld();
         if (!world || !silverfish::native_zone::loaded_actor_level(source, world)) return;
         const auto package = silverfish::session_observation::world_package(world);
         if (package.empty() || package == "/Game/Classes/Maps/MainMenu_P") return;
@@ -1948,8 +1954,13 @@ namespace
         if (!type || type->GetFName() != lingering_teleport || type->GetPathName() != lingering_class ||
             child->HasAnyFlags(U::RF_WasLoaded)) return;
         auto* source = static_cast<U::AActor*>(travel_spawn.source.Get());
-        auto* world = child->GetWorld();
-        if (!source || !world || world != travel_spawn.world.Get() || source->GetWorld() != world) return;
+        auto* world = U::Cast<U::UWorld>(travel_spawn.world.Get());
+        if (!source || !world) return;
+        if (travel_spawn.resident)
+        {
+            if (!live_resident_anomaly(source, world) || !live_resident_anomaly(child, world)) return;
+        }
+        else if (child->GetWorld() != world || source->GetWorld() != world) return;
         const auto first = source->K2_GetActorLocation(), second = child->K2_GetActorLocation();
         const auto x = first.X() - second.X(), y = first.Y() - second.Y(), z = first.Z() - second.Z();
         if (x*x + y*y + z*z <= 4.0) travel_spawn.child = child;
@@ -1989,9 +2000,8 @@ namespace
 
     bool resident_lingering_replica(U::UWorld* world, U::AActor* actor)
     {
-        return reflected::live_actor(actor, world) && reflected::exact(actor, lingering_class) &&
-            !actor->HasAnyFlags(U::RF_WasLoaded) && resident_trap_replica(actor) &&
-            silverfish::native_zone::loaded_actor_level(actor, world);
+        return live_resident_anomaly(actor, world) && reflected::exact(actor, lingering_class) &&
+            !actor->HasAnyFlags(U::RF_WasLoaded) && resident_trap_replica(actor);
     }
 
     void prepare_resident_lingering(U::AActor* actor)
@@ -2000,7 +2010,7 @@ namespace
             !silverfish::native_guest_join::ordinary_active()) return;
         const auto* type = actor->GetClassPrivate();
         if (!type || type->GetFName() != lingering_teleport) return;
-        auto* world = actor->GetWorld();
+        auto* world = resident_anomaly_world(actor);
         if (guest_network_world(world) && resident_lingering_replica(world, actor))
         {
             actor->SetActorEnableCollision(false);
@@ -2017,7 +2027,7 @@ namespace
             function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             function->GetOuterPrivate() != type || !reflected::exact(actor, lingering_class)) return;
         auto* replica = static_cast<U::AActor*>(actor);
-        auto* world = replica->GetWorld();
+        auto* world = resident_anomaly_world(replica);
         if (guest_network_world(world) && resident_lingering_replica(world, replica))
             call.PreventOriginalFunctionCall();
     }
@@ -2033,8 +2043,7 @@ namespace
                 if (!entry.resident || entry.published || entry.world.Get() != world) continue;
                 auto* actor = U::Cast<U::AActor>(entry.child.Get());
                 auto* source = U::Cast<U::AActor>(entry.source.Get());
-                if (!reflected::live_actor(actor, world) || !reflected::live_actor(source, world) ||
-                    !silverfish::native_zone::loaded_actor_level(actor, world))
+                if (!live_resident_anomaly(actor, world) || !live_resident_anomaly(source, world))
                 {
                     entry = {};
                     continue;
@@ -2231,15 +2240,19 @@ namespace
             call.OriginalFunctionCallPrevented() || !actor || frame.Object() != actor || !frame.Locals()) return;
         auto* caller = frame.PreviousFrame();
         auto* type = actor->GetClassPrivate();
-        if (!type || !caller || caller->Object() != actor || !caller->Node() ||
-            caller->Node()->GetFName() != teleport_actor || caller->Node()->GetOuterPrivate() != type ||
-            function->GetOuterPrivate() != type || function->GetNumParms() != 1 ||
+        auto* caller_function = caller && caller->Object() == actor ? caller->Node() : nullptr;
+        if (!type || !caller_function || caller_function->GetFName() != teleport_actor || function->GetNumParms() != 1 ||
             function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
-        const auto name = type->GetFName();
-        if ((name != roaming_teleport || type->GetPathName() != roaming_teleport_class) &&
-            (name != lingering_teleport || type->GetPathName() != lingering_class)) return;
+        const bool resident = silverfish::native_host_resume::ordinary_active();
+        const bool lingering = type->GetFName() == lingering_teleport && type->GetPathName() == lingering_class;
+        auto* family = resident && !lingering ? resident_wandering_family(type) : type;
+        if (!family || (!lingering && (family->GetFName() != roaming_teleport || family->GetPathName() != roaming_teleport_class)) ||
+            caller_function->GetOuterPrivate() != family || function->GetOuterPrivate() != family ||
+            actor->GetFunctionByNameInChain(teleport_actor) != caller_function ||
+            actor->GetFunctionByNameInChain(teleport_fx) != function) return;
         if (actor->IsUnreachable() || actor->HasAnyFlags(static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed))) return;
-        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        auto* trap = static_cast<U::AActor*>(actor);
+        auto* world = resident ? resident_anomaly_world(trap) : trap->GetWorld();
         auto* driver = object(world, STR("NetDriver"));
         auto* role = property<U::FByteProperty>(actor, STR("Role"));
         auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
@@ -2255,9 +2268,9 @@ namespace
             function->GetParmsSize() != sizeof(point)) return;
         std::memcpy(point.data(), frame.Locals(), sizeof(point));
         if (!std::ranges::all_of(point, [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 1e7; })) return;
-        if (silverfish::native_host_resume::ordinary_active())
+        if (resident)
         {
-            if (name == lingering_teleport && std::ranges::none_of(lingering_spawns, [=](const auto& entry) {
+            if (lingering && std::ranges::none_of(lingering_spawns, [=](const auto& entry) {
                 return entry.resident && entry.published && entry.world.Get() == world && entry.child.Get() == actor;
             })) return;
             queue_stock_explosion(world, {point, 1, .6, blast_media::find("wandering")});
@@ -2319,7 +2332,8 @@ namespace
             const auto owner_name = owner->GetFName();
             if ((owner_name != fuel_drum && owner_name != standing_tank_name &&
                  owner_name != roaming_teleport && owner_name != lingering_teleport) ||
-                (actor->GetClassPrivate() != owner && (guest_session || owner_name != standing_tank_name))) return;
+                (actor->GetClassPrivate() != owner && (guest_session ||
+                    (owner_name != standing_tank_name && owner_name != roaming_teleport)))) return;
         }
         if (name == update_storm_track || name == rain_lightning_strike)
         {
@@ -2438,9 +2452,10 @@ namespace
         const bool standing_tank = class_name == standing_tank_name;
         const bool canister = prop_event && (name != receive_tick || drum || standing_tank) &&
             std::ranges::find(canister_names, class_name) != canister_names.end();
-        const bool roaming = roaming_event &&
-            ((class_name == roaming_teleport && type->GetPathName() == roaming_teleport_class) ||
-             (class_name == lingering_teleport && type->GetPathName() == lingering_class));
+        auto* wandering = roaming_event && !guest_session ? resident_wandering_family(type) : nullptr;
+        const bool roaming = wandering || (roaming_event &&
+            ((guest_session && class_name == roaming_teleport && type->GetPathName() == roaming_teleport_class) ||
+             (class_name == lingering_teleport && type->GetPathName() == lingering_class)));
         const bool gravity_well = gravity_event && class_name == gravity && type->GetPathName() == gravity_class;
         auto* binding = function->GetOuterPrivate();
         const bool ball_radiation = radiation_event && binding == type && function->GetNumParms() == 1 &&
@@ -2473,20 +2488,23 @@ namespace
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
         const bool ordinary_guest = silverfish::native_guest_join::ordinary_active();
         bool resident_guest = ordinary_guest && guest_network_world(world);
-        if (!resident_guest && ordinary_guest && !guest_session && trap && !resident_trap_path(type).empty())
+        if (!resident_guest && ordinary_guest && !guest_session &&
+            (wandering || (trap && !resident_trap_path(type).empty())))
         {
             world = resident_anomaly_world(static_cast<U::AActor*>(actor));
             resident_guest = guest_network_world(world);
         }
         const bool inherited_trap = trap && !guest_session && resident_guest &&
             inherited_resident_trap_event(actor, type, function, name);
+        const bool wandering_event = wandering && resident_guest && binding == wandering &&
+            actor->GetFunctionByNameInChain(name) == function;
         if (canister)
         {
             if (!canister_class(type) || !binding || (binding != type && binding->GetPathName() != physics_prop)) return;
             if ((drum || standing_tank) && (!actor->HasAnyFlags(U::RF_WasLoaded) || !world ||
                 object(world, STR("PersistentLevel")) != actor->GetOuterPrivate() || (name == receive_tick && binding != type))) return;
         }
-        else if (!fixed && !pyrogeist_jet && !inherited_trap && binding != type) return;
+        else if (!fixed && !pyrogeist_jet && !inherited_trap && !wandering_event && binding != type) return;
         if (field)
         {
             if (type->GetPathName() != field_class || function->GetNumParms() != 0 || !replicated_field(actor, world)) return;
@@ -2499,7 +2517,7 @@ namespace
         else if (!special && !canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
                  (function->GetNumParms() != 6 || (!inherited_trap && !trap_class(type)))) return;
         if (special && !resident_guest && (!world || world->GetPathName() != crossroads_world)) return;
-        const auto trap_path = resident_guest ? resident_trap_path(type) : std::wstring_view{};
+        const auto trap_path = !resident_guest ? std::wstring_view{} : wandering ? roaming_teleport_class : resident_trap_path(type);
         const bool resident_observer = observing && trap_path == observer_class &&
             (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
         const bool resident_trap = (trap_path == electrode_class ||
