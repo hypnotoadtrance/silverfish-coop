@@ -4,16 +4,15 @@ The Windows player package uses the C++ gameplay add-on and an embedded Python s
 
 ## Private package without Lua
 
-The `rc-faa3d8d` release ZIP contains the stamped gameplay and embedded-runtime DLLs and a worker manifest for the same source commit. Its installation checks accepted the clean layout, rejected an old activation descriptor, and accepted the updated layout after that descriptor was moved.
+The rc-99aabfe release ZIP contains stamped gameplay and embedded-runtime DLLs and a worker manifest for the same source commit. Its installation checks accepted the clean layout, rejected an obsolete activation descriptor, and accepted the updated layout after that descriptor was moved.
 
 | Check | Result |
 | --- | --- |
-| Exact release worker | 894 focused tests passed from the ZIP. Coverage included campaign persistence, joining and reconnect, real encrypted loopback, simulated Steam, trading, combat, and shared world state. |
-| Native title startup | One isolated Windows launch reached Host and Join with the same gameplay DLL, embedded DLL, and worker as the release ZIP. It used the private activation profile. The process shut down and the isolated save baseline matched. |
-| Checkpoint and enrollment regressions | Refusing an oversized checkpoint preserved both existing generations. Two guests could create characters while another admitted guest continued sending heartbeats. |
-| Transaction regressions | Report retries kept dependency order while independent work could proceed. Closing barter before its first send cancelled the transaction. Receipt recovery still covered exchanges already sent. |
+| Packaged worker | 390 focused tests passed from the ZIP. Coverage included avatar presentation, guest combat, linked door and switch actions, props, and personal inventory. |
+| Native title startup | One isolated Windows launch reached the co-op title with the same gameplay DLL, embedded DLL, and worker as the release ZIP. It used the private activation profile. The process shut down and the isolated save baseline matched. |
+| Separate-PC Steam | The rc-99aabfe gameplay changes still need live verification. A two-player Steam Public session on rc-faa3d8d reached character creation and joined successfully. Its gameplay reports inform the current route. |
 
-The running-game check reached the title. Separate-PC Steam joins and the trading-crash scenario remain open. [Candidate source](https://github.com/hypnotoadtrance/silverfish-coop/commit/faa3d8db7efcacb66a7518781ad429b7cd720229) · [Packaged worker verifier](../tests/verify_packaged_worker.py) · [Next Steam retest](KNOWN-ISSUES.md#current-playtest-checks)
+[Candidate source](https://github.com/hypnotoadtrance/silverfish-coop/commit/99aabfe84eac10d221bb62d19a0479062358abb4) · [Packaged worker verifier](../tests/verify_packaged_worker.py) · [Previous candidate verification](https://github.com/hypnotoadtrance/silverfish-coop/blob/99aabfe84eac10d221bb62d19a0479062358abb4/docs/NATIVE-INTEGRATION.md)
 
 ## Transport verification
 
@@ -21,10 +20,10 @@ Earlier isolated runs and replay fixtures qualify Direct IP, QUIC snapshot and r
 
 ## Replication and travel pacing
 
-Earlier grouped gameplay runs exercised stock loot and inventory, doors and lamps, combat and ragdolls, campaign travel, and party wipe recovery. Coverage is specific to the recorded build and test path. The current worker can process compatible reflected ammunition on the same resident reload and unload paths. Novel scripted projectile effects still need in-game checks. [Compatibility design](DESIGN.md#compatibility-with-game-updates-and-other-mods)
+Earlier grouped gameplay runs exercised stock loot and inventory, doors and lamps, combat and ragdolls, campaign travel, and party wipe recovery. Coverage is specific to the recorded build and test path. The worker processes compatible reflected ammunition on the same resident reload and unload paths. Novel scripted projectile effects still need in-game checks. [Compatibility design](DESIGN.md#compatibility-with-game-updates-and-other-mods)
 
 ## Pending live verification
 
-Use the grouped playtest for the real Steam overlay, concurrent character creation, trader contention, reconnect, and Save and Quit. Add a content-mod scenario when investigating a specific mounted item, map, or quest. [Current playtest checklist](KNOWN-ISSUES.md#current-playtest-checks)
+Start a fresh Steam campaign and verify first-join appearance and movement. Group TV power, melee and Friendly Fire, then the Crossroads latch, props, boar, and jammer in the same session. The earlier trading crash still needs a three-player check. [Current playtest checklist](KNOWN-ISSUES.md#current-playtest-checks)
 
-The complete build-by-build evidence, including earlier failure reports and timing tables, remains available at the pre-cleanup source revision. [Full test archive](https://raw.githubusercontent.com/hypnotoadtrance/silverfish-coop/faa3d8db7efcacb66a7518781ad429b7cd720229/docs/NATIVE-INTEGRATION.md)
+The build-by-build archive includes earlier failure reports and timing tables. [Full test archive](https://raw.githubusercontent.com/hypnotoadtrance/silverfish-coop/faa3d8db7efcacb66a7518781ad429b7cd720229/docs/NATIVE-INTEGRATION.md)

@@ -2,13 +2,19 @@
 
 Use the same test build on every PC. Campaigns from before **rc-ad3c9da** require a fresh co-op save. [Latest test build](RELEASES.md#latest-test-build) · [Co-op save reset](PLAYING-COOP.md#reset-co-op-campaigns)
 
-| Area | What still needs verification |
-| --- | --- |
-| Steam trade crash | An earlier three-player Steam session crashed in an Unreal animation worker while players were trading. The specific actor or asset is still unknown. The current build fixes a separate barter cancellation race. |
-| Steam joining and recovery | Ordinary invites and Public discovery have worked in playtests. Retest passwordless entry, concurrent character creation, and reconnecting the same character after a guest restart. |
-| Combat and presentation | Compare host gear, guest damage, hurt audio, and the damage overlay on separate PCs. Compatible content-defined ammunition now shares the resident reload and Take Ammo path. Novel scripted projectile effects still need gameplay verification. |
-| Shared world | Check quest progress, props in streamed rooms, and travel recovery on Steam. Use matching content packs on every PC. Custom quest formats and scripts that directly change actors have partial coverage. |
-| Performance | Interaction delays, receive spikes, and visible frame pacing still need separate-PC measurements. [Timing capture](PLAYING-COOP.md#network-timing) |
+<a id="current-playtest-checks"></a>
+
+## Next Steam retest
+
+Use **rc-99aabfe** with one host and one guest. Start a fresh Public campaign in the Observatory and use a single trip to Crossroads. Enable Friendly Fire before checking player hits.
+
+1. **Join and first jump.** Create a guest with three High Jump stacks. Check the guest's first jumps for rubberbanding. Have the host equip gear and a weapon, then move and attack. The guest should see the host's customized appearance, worn gear, held weapon, and animations.
+2. **TV and melee.** Have the guest switch a TV on and off. Both seats should agree on its power and show. Check melee alignment, hit feedback, and Friendly Fire in both directions.
+3. **Crossroads.** Have the guest unlatch and open the upstairs warehouse office door. Check that bottle impacts and breakage agree between seats. Confirm a guest-killed boar dies on both PCs and a guest-destroyed Signal Jammer stays destroyed. Compare melee NPC attack animations from both seats and record which player the NPC targets.
+
+If a third player joins, test concurrent character creation and trader handoff. The earlier three-player trading crash remains open. A separate reconnect check can cover a guest restart, return to the same character, and **Save and Quit**. Performance and novel scripted projectile effects also still need live coverage. [Timing capture](PLAYING-COOP.md#network-timing)
+
+Package checks and one isolated native title startup passed. Steam gameplay verification is pending for this build. [Verification record](PROJECT-AUDIT.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
 
 ## rc-faa3d8d playtest
 
@@ -23,19 +29,6 @@ A two-player Steam Public session on December 12 reached character creation and 
 | NPC hostility | After the host attacked friendly Crossroads NPCs, they downed the host. The guest reported that those NPCs still appeared friendly from their own seat. |
 
 Milk Bites have no direct healing effect in the stock item profile. They restore food by default. [Stock item profile](../native/guest_meal_profiles.hpp)
-
-<a id="current-playtest-checks"></a>
-
-## Next Steam retest
-
-Use **rc-faa3d8d** with one host and two guests. Start at the Observatory.
-
-1. Join an open Public lobby and create both guest characters. Compare their names in Manage Saves after the session.
-2. Have both guests approach the same trader. Check the busy message and handoff when the first guest closes the window. Check that closing a pending trade leaves both inventories correct.
-3. Restart one guest, reconnect with the same character, then use **Save and Quit** and reopen the campaign. Verify the returning guest and the trader stock.
-4. If the session is stable, continue into Crossroads. Compare quest progress and shared props. Try a guest reload and **Take Ammo**. Capture timing if a hitch occurs.
-
-The current build passed 894 packaged-worker checks and one private native title startup. [Verification record](PROJECT-AUDIT.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
 
 ## Report a bug
 

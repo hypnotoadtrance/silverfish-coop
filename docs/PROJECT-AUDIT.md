@@ -1,19 +1,19 @@
 # Co-op stabilization audit
 
-Use **rc-faa3d8d** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/faa3d8db7efcacb66a7518781ad429b7cd720229)
+Use **rc-99aabfe** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/99aabfe84eac10d221bb62d19a0479062358abb4)
 
 ## Current verification
 
 | Check | Result |
 | --- | --- |
-| Packaged worker | 894 checks across 30 modules passed. Coverage included campaign persistence, concurrent guest enrollment, encrypted loopback, Steam session handling, trade ordering, combat reports, quests, and party recovery. |
+| Packaged worker | 390 focused checks passed on avatar, combat, input scheduling, stock interactions, and inventory paths. |
 | Installation | The ZIP passed clean-install preflight. Preflight also verified rejection of an obsolete activation descriptor and acceptance after moving it aside. |
-| Native Windows startup | One isolated launch reached the Host and Join title with the same gameplay DLL, embedded DLL, and worker as the public ZIP. The launch used the private activation profile and preserved the copied singleplayer saves. |
-| Separate-PC Steam | The three-player trading crash, passwordless entry and recovery, and real network and frame timing remain open for the next playtest. |
+| Native Windows startup | One isolated launch reached the co-op title with the same gameplay DLL, embedded DLL, and worker as the public ZIP. The launch used the private activation profile and preserved the copied singleplayer saves. |
+| Separate-PC Steam | The latest field evidence is from the earlier rc-faa3d8d build. The fresh-host, guest combat, and shared-world fixes need live verification on rc-99aabfe. The earlier three-player trade crash also remains open. |
 
 ZIP SHA-256
 
-d4d33a678e52673d889a0359580a9ac1916302dc1ba632809fc125f87bb2da62
+84d432006c380c93df18147bb7ccf4fc00570a8c4d0de0e75754a60da79da36a
 
 ## Completion criteria for this cycle
 
@@ -21,4 +21,4 @@ d4d33a678e52673d889a0359580a9ac1916302dc1ba632809fc125f87bb2da62
 2. Fix reproduced blockers that prevent joining or recovery, crash a session, or risk campaign saves. Retest the affected paths before a replacement build.
 3. Keep the download index current and hand off a short separate-PC route for the remaining checks. Track new reports against the exact build, map, and action.
 
-[Current Steam retest](KNOWN-ISSUES.md#current-playtest-checks) · [Previous audit and rc-d44ad23 evidence](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/PROJECT-AUDIT.md)
+[Current Steam retest](KNOWN-ISSUES.md#current-playtest-checks) · [Previous audit and rc-faa3d8d evidence](https://github.com/hypnotoadtrance/silverfish-coop/blob/99aabfe84eac10d221bb62d19a0479062358abb4/docs/PROJECT-AUDIT.md)
