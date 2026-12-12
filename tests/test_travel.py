@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from tools.silverfish import native_enemy_loot, native_loot, native_map_preflight, native_session_exit, native_world_loot
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.link import HostLink
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.native_roster import RosterEnrollment
 from tools.silverfish.runtime import Bridge, MENU, NATIVE_RESIDENT_HOST_STATUS
 from tools.silverfish.service import Host
@@ -505,6 +506,14 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
     async def test_resident_crossing_keeps_source_visit_until_destination_checkpoint(self):
+        await self.verify_resident_crossing()
+
+    async def test_resident_crossing_recovers_when_departure_reply_is_lost(self):
+        for missing_reply in (LocalCommandReplyUnavailable("receipt lost"), TimeoutError("receipt timed out")):
+            with self.subTest(error=type(missing_reply).__name__):
+                await self.verify_resident_crossing(missing_reply)
+
+    async def verify_resident_crossing(self, missing_reply=None):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
         host.expanded_zones = False
         character = guest_frame["character_id"]
@@ -546,8 +555,15 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(predicate(source(2)))
                 self.assertTrue(predicate(source(3)))
                 return source(3)
-            self.assertFalse(predicate(dict(arrival, sequence=4)))
             self.assertFalse(predicate(dict(arrival, save_scope="wrong")))
+            if missing_reply:
+                self.assertFalse(predicate(source(4)))
+                self.assertFalse(predicate(dict(arrival, sequence=3)))
+                self.assertFalse(predicate(dict(arrival, native_authored_arrival={})))
+                self.assertFalse(predicate(dict(arrival, native_roster=dict(arrival["native_roster"], driver="d1"))))
+                self.assertFalse(predicate(dict(arrival, remote_clients=1)))
+            else:
+                self.assertFalse(predicate(dict(arrival, sequence=4)))
             self.assertTrue(predicate(arrival))
             return arrival
 
@@ -555,6 +571,8 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(args, arguments)
             self.assertFalse(transport._native_route_permitted("peer"))
             host.pending_guest_saves[character] = (source_pawn, {"map": route.source})
+            if missing_reply:
+                raise missing_reply
             return {"sequence": 4, "ack": {"message": "zone travel requested"}}
 
         host.checkpoint_native.side_effect = checkpoint
@@ -574,8 +592,15 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         )
         host.flush_native_world.assert_not_awaited()
         bridge.command.assert_awaited_once()
+        host.begin_zone_guests.assert_called_once_with(transport)
+        self.assertFalse(host.stopping)
 
     async def test_resident_travel_recovers_immediately_after_falling_back_to_title(self):
+        for missing_reply in (None, LocalCommandReplyUnavailable("receipt lost")):
+            with self.subTest(missing_reply=bool(missing_reply)):
+                await self.verify_resident_crossing_returns_to_title(missing_reply)
+
+    async def verify_resident_crossing_returns_to_title(self, missing_reply):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
         host.settle_checkpoint_reports = AsyncMock(return_value=True)
         host.reopen_zone_guests = AsyncMock()
@@ -591,7 +616,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             if bridge.wait_for.await_count == 1:
                 self.assertTrue(predicate(source(3)))
                 return source(3)
-            self.assertFalse(predicate(dict(title, sequence=4)))
+            self.assertFalse(predicate(dict(title, sequence=3 if missing_reply else 4)))
             self.assertFalse(predicate(dict(title, remote_clients=1)))
             self.assertFalse(predicate(dict(title, map=route.destination)))
             predicate(title)
@@ -600,6 +625,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.side_effect = checkpoint
         bridge.wait_for.side_effect = wait_for
         bridge.command.return_value = {"sequence": 4, "ack": {"message": "zone travel requested"}}
+        bridge.command.side_effect = missing_reply
         bridge.snapshot.return_value = title
 
         with patch("tools.silverfish.service.verify_loopback_socket") as verify_listener:

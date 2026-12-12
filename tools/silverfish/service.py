@@ -1799,6 +1799,8 @@ class Host:
             else:
                 command, arguments = ("travel-party", departure_proof) if departure_proof else ("travel", authorization)
                 departure_args = [destination, *arguments]
+            departure_sequence = self.last_game["sequence"] if resident_travel else None
+            departure_reply_lost = False
             for attempt in range(pending_capacity + 1):
                 hold = transport.hold_game_routes() if transport else contextlib.nullcontext()
                 with hold:
@@ -1809,6 +1811,14 @@ class Host:
                             return defer_departure(str(error))
                         raise
                     except (OSError, RuntimeError, ValueError) as error:
+                        if resident_travel and isinstance(error, (LocalCommandReplyUnavailable, TimeoutError)):
+                            # OpenLevel may already be running. Use the native arrival
+                            # observation to settle this departure without replaying it.
+                            departure_reply_lost = True
+                            self.begin_zone_guests(transport)
+                            self.control.event("zone_travel_departure_reply_lost", source=current,
+                                               destination=destination, reason=str(error)[:256])
+                            break
                         if wipe_travel and str(error) == "wipe_recovery_checkpoint_changed":
                             wipe_travel.invalidate_checkpoint()
                         if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable",
@@ -1839,6 +1849,8 @@ class Host:
                             expected = "stock Matrix travel requested"
                         if message != expected:
                             raise RuntimeError("The game did not verify the checked party departure")
+                        if resident_travel:
+                            departure_sequence = departure["sequence"]
                         break
                 if attempt == pending_capacity:
                     return defer_departure(native_enemy_loot.PENDING)
@@ -1857,12 +1869,24 @@ class Host:
 
             def destination_ready(game):
                 if resident_travel:
-                    if game["sequence"] <= departure["sequence"]:
+                    if game["sequence"] <= departure_sequence:
                         return False
                     self._raise_if_returned_to_title(game)
                     if game.get(NATIVE_RESIDENT_HOST_STATUS) is not True or game.get("save_scope") != self.native_profile.id:
                         return False
-                return game.get("state") == "hosting" and game.get("map") == destination
+                if game.get("state") != "hosting" or game.get("map") != destination:
+                    return False
+                if not departure_reply_lost:
+                    return True
+                # The new listener and native arrival must agree before the
+                # normal route-specific arrival checks and checkpoint run.
+                if game.get("native_authored_arrival", {}).get("destination") != destination:
+                    return False
+                try:
+                    census = _census(game)
+                except ValueError:
+                    return False
+                return census.driver != departure_proof[2] and not census.connections
 
             observed = await bridge.wait_for(destination_ready, timeout=22)
             await asyncio.to_thread(verify_loopback_socket, bridge.process.pid, self.internal_port)
