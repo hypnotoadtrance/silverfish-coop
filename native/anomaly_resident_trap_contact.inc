@@ -37,7 +37,7 @@
         auto* binding = fn->GetOuterPrivate();
         if (!type || !binding || actor->GetFunctionByNameInChain(overlap) != fn) return;
         const auto path = resident_trap_path(type);
-        const bool burner = path == burner_class && type == binding;
+        const bool burner = path == burner_class && resident_burner_family(type) == binding;
         const bool starburst = path == starburst_class && resident_starburst_family(type) == binding;
         if ((!burner && !starburst) ||
             (!actor->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(actor, STR("bReplicates")) != true)) return;
@@ -73,16 +73,16 @@
             queue_stock_explosion(world, {*point, 1, 1, media});
     }
 
-    bool resident_burner_replica(U::AActor* jet, U::UWorld* world)
+    bool resident_burner_replica(U::UObject* jet)
     {
-        return !guest_session && silverfish::native_guest_join::ordinary_active() && guest_network_world(world) &&
-            stock_burner_jet(jet) && resident_trap_replica(jet) && !jet->HasAnyFlags(U::RF_WasLoaded);
+        return !guest_session && silverfish::native_guest_join::ordinary_active() && stock_burner_jet(jet) &&
+            resident_trap_replica(jet) && !jet->HasAnyFlags(U::RF_WasLoaded) &&
+            guest_network_world(resident_anomaly_world(static_cast<U::AActor*>(jet)));
     }
 
     void prepare_resident_burner_jet(U::AActor* jet)
     {
-        if (!U::IsInGameThreadRaw() || guest_session || !silverfish::native_guest_join::ordinary_active() ||
-            !stock_burner_jet(jet) || !resident_burner_replica(jet, jet->GetWorld())) return;
+        if (!U::IsInGameThreadRaw() || !resident_burner_replica(jet)) return;
         resident_trap_bool(jet, STR("/Script/Engine.Actor:SetActorEnableCollision"), STR("bNewActorEnableCollision"), false);
     }
 
@@ -91,8 +91,8 @@
         if (!U::IsInGameThreadRaw() || guest_session || call.OriginalFunctionCallPrevented() ||
             !silverfish::native_host_resume::ordinary_active() || !stock_burner_jet(jet) ||
             jet->HasAnyFlags(U::RF_WasLoaded)) return;
-        auto* world = jet->GetWorld();
-        if (!resident_listen_world(world) || !explosion_authority(jet, world)) return;
+        auto* world = resident_anomaly_world(jet);
+        if (!resident_listen_world(world) || !resident_anomaly_authority(jet, world)) return;
         auto* burn_time = reflected::member<U::FDoubleProperty>(jet, STR("BurnTime"));
         auto* frequency = reflected::member<U::FFloatProperty>(jet, STR("NetUpdateFrequency"));
         if (!burn_time || !frequency) return;
@@ -104,7 +104,7 @@
         {
             if (!contact.burner || contact.world.Get() != world) continue;
             auto* trap = static_cast<U::AActor*>(contact.source.Get());
-            if (!explosion_authority(trap, world)) continue;
+            if (!resident_anomaly_authority(trap, world)) continue;
             auto* spawn = reflected::member<U::FStructProperty>(trap, STR("SpawnLocation"));
             ComponentLocation at{};
             if (!spawn || spawn->GetSize() != sizeof(at) ||
@@ -127,10 +127,9 @@
         if ((name != burner_jet_overlap && name != fire_damage) || !U::IsInGameThreadRaw() ||
             !silverfish::native_guest_join::ordinary_active() || call.OriginalFunctionCallPrevented() ||
             fn->GetNumParms() != (name == fire_damage ? 1 : 6) || fn->GetReturnProperty() ||
-            fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !stock_burner_jet(actor) ||
+            fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             fn->GetOuterPrivate() != reflected::find<U::UClass>(fire_class)) return false;
-        auto* jet = static_cast<U::AActor*>(actor);
-        if (!resident_burner_replica(jet, jet->GetWorld())) return false;
+        if (!resident_burner_replica(actor)) return false;
         call.PreventOriginalFunctionCall();
         return call.OriginalFunctionCallPrevented();
     }

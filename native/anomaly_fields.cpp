@@ -125,7 +125,7 @@ namespace
     };
     std::array<H::GlobalCallbackId, 5> hooks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
     U::FName spawn_field, overlap, electrode, roaming_teleport, fixed_prop_name, update_storm_track, rain_lightning_strike;
-    U::FName starburst_name, vortex_name;
+    U::FName starburst_name, vortex_name, burner_name;
     U::FName gravity, gravity_graph, gravity_add_actors;
     U::FName radiation_source, radiation_graph, radiation_damage;
     U::FName glass_web, glass_thread, glass_generate, glass_overlap, glass_break;
@@ -942,6 +942,12 @@ namespace
         return resident_blast_trap_family(type, vortex_name, vortex_class, family);
     }
 
+    U::UClass* resident_burner_family(U::UClass* type)
+    {
+        static thread_local U::FWeakObjectPtr family;
+        return resident_blast_trap_family(type, burner_name, burner_class, family);
+    }
+
     bool inherited_resident_trap_event(U::UObject* actor, U::UClass* type, U::UFunction* function, U::FName name)
     {
         auto* owner = function->GetOuterPrivate();
@@ -950,6 +956,7 @@ namespace
         if (owner_name == electrode) return resident_electrode_family(type) == owner;
         if (name != overlap || function->GetNumParms() != 6) return false;
         if (owner_name == vortex_name) return resident_vortex_family(type) == owner;
+        if (owner_name == burner_name) return resident_burner_family(type) == owner;
         return owner_name == starburst_name && resident_starburst_family(type) == owner;
     }
 
@@ -3465,6 +3472,7 @@ namespace silverfish::native_anomaly_fields
         radiation_damage = U::FName{STR("FireDmg_Actor"), U::FNAME_Add};
         electrode = U::FName{STR("Electrode_BP_C"), U::FNAME_Add};
         starburst_name = U::FName{STR("Starburst_BP_C"), U::FNAME_Add};
+        burner_name = U::FName{STR("BurnerTrap_BP_C"), U::FNAME_Add};
         vortex_name = U::FName{STR("VortexTrap_BP_C"), U::FNAME_Add};
         burner_jet_name = U::FName{STR("Fire_Jet_BP_C"), U::FNAME_Add};
         burner_jet_overlap = U::FName{STR(

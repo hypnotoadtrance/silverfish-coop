@@ -42,6 +42,7 @@
         if (resident_electrode_family(type)) return electrode_class;
         if (resident_vortex_family(type)) return vortex_class;
         if (resident_starburst_family(type)) return starburst_class;
+        if (resident_burner_family(type)) return burner_class;
         return {};
     }
 
