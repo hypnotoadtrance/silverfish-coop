@@ -6318,7 +6318,7 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
     if (!parse_guid(guid, context.guid) || !bind_detached_owner(context, pawn, save).empty())
         return {false, "native_weapon_shot_owner_unavailable"};
     Inventory inventory;
-    if (!locate(context, inventory).empty() || !inventory.item || inventory.equipment_index < 0)
+    if (!locate(context, inventory).empty() || !inventory.item)
         return {false, "native_weapon_shot_item_unavailable"};
     const auto firearm = resident_firearm(inventory.row_class(inventory.item));
     if (!firearm) return {false, "native_weapon_shot_receiver_unavailable"};
@@ -6606,7 +6606,7 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
     if (!parse_guid(reload.guid, context.guid) || !bind_detached_owner(context, pawn, save).empty())
         return "native_weapon_shot_owner_unavailable";
     Inventory inventory;
-    if (!locate(context, inventory).empty() || !inventory.item || inventory.equipment_index < 0)
+    if (!locate(context, inventory).empty() || !inventory.item)
         return "native_weapon_reload_item_unavailable";
     const auto firearm = resident_firearm(inventory.row_class(inventory.item));
     if (!firearm) return "native_weapon_reload_receiver_unavailable";
@@ -6695,11 +6695,11 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
         mass.bind(inventory, receiver, loaded_weight - stack_schema.unit_weight * old_loaded);
     }
 
-    const auto commit = [&](const void* backpack, int value, const void* item, const void* live_round,
-                            const profiles::StockAmmo* expected, bool rollback) {
+    const auto write_weapon = [&](const Inventory& target, int value, const void* item, const void* live_round,
+                                  const profiles::StockAmmo* expected, bool rollback) {
         if (item)
         {
-            type->CopyCompleteValue(type->ContainerPtrToValuePtr<void>(inventory.item), type->ContainerPtrToValuePtr<void>(item));
+            type->CopyCompleteValue(type->ContainerPtrToValuePtr<void>(target.item), type->ContainerPtrToValuePtr<void>(item));
             if (receiver)
             {
                 receiver_data->CopyCompleteValue(receiver_data->ContainerPtrToValuePtr<void>(receiver),
@@ -6707,17 +6707,43 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
                 receiver_round->CopyCompleteValue(receiver_round->ContainerPtrToValuePtr<void>(receiver), live_round);
             }
         }
-        inventory.backpack->CopyCompleteValue(bag, backpack);
-        inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
+        target.ammo->SetPropertyValueInContainer(target.item, value);
         if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
-        const auto stored = item ? resident_saved_round(*firearm, inventory) : std::nullopt;
+        const auto stored = item ? resident_saved_round(*firearm, target) : std::nullopt;
         const auto mounted = item && receiver ? resident_loaded_round(receiver, *firearm) : std::nullopt;
-        return mass.apply(inventory, receiver, rollback) && inventory.backpack->Identical(bag, backpack) &&
-            inventory.ammo->GetPropertyValueInContainer(inventory.item) == value &&
+        return mass.apply(target, receiver, rollback) && target.ammo->GetPropertyValueInContainer(target.item) == value &&
             (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
             (!item || (stored && stored->ammo == expected &&
                 (!receiver || (mounted && mounted->ammo == expected &&
-                               mounted_payload_matches(receiver, inventory)))));
+                               mounted_payload_matches(receiver, target)))));
+    };
+    const auto publish_backpack = [&](const void* backpack) {
+        inventory.backpack->CopyCompleteValue(bag, backpack);
+        return inventory.backpack->Identical(bag, backpack);
+    };
+    if (inventory.backpack_index >= 0)
+    {
+        // Reserve debits can shift this row, and publishing the array invalidates its old address.
+        Inventory staged_weapon = inventory;
+        staged_weapon.item = nullptr;
+        for (int index = 0; index < staged_rows.Num(); ++index)
+        {
+            auto* row = staged_rows.GetRawPtr(index);
+            if (staged_weapon.identity(row) != context.guid) continue;
+            if (staged_weapon.item || staged_weapon.row_class(row) != firearm->weapon)
+                return "native_weapon_reload_item_unavailable";
+            staged_weapon.item = row;
+        }
+        if (!staged_weapon.item || !write_weapon(staged_weapon, reload.rounds_after, new_item.get(), nullptr, selected, false))
+            return "native_weapon_reload_item_unavailable";
+        if (publish_backpack(staged.get())) return "applied";
+        return publish_backpack(previous.get()) ? "native_weapon_reload_rolled_back" : "mutation_unverified_guest_weapon_reload";
+    }
+    const auto commit = [&](const void* backpack, int value, const void* item, const void* live_round,
+                            const profiles::StockAmmo* expected, bool rollback) {
+        const bool stored = publish_backpack(backpack);
+        const bool weapon = write_weapon(inventory, value, item, live_round, expected, rollback);
+        return stored && weapon;
     };
     if (commit(staged.get(), reload.rounds_after, new_item.get(), new_round, selected, false)) return "applied";
     return commit(previous.get(), old_loaded, old_item.get(), old_round.get(), round, true) ? "native_weapon_reload_rolled_back"
