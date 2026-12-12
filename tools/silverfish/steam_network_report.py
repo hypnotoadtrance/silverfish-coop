@@ -122,6 +122,7 @@ LINK_COUNTERS = (
     "relay_queue_wait_over_50ms_frames",
     "relay_queue_evicted_frames",
     "relay_queue_expired_frames",
+    "relay_queue_route_discarded_frames",
     "quic_timer_callbacks",
     "quic_timer_late_over_20ms",
     "quic_timer_late_over_100ms",

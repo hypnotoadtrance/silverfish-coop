@@ -1134,6 +1134,66 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.host.guest_endpoint(guest), self.client.address), (host_endpoint, client_endpoint))
         await self.exchange(4097)
 
+    async def test_travel_retires_congested_game_frames_and_partial_packets_preserving_control(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(48)
+        guest = self.request["guest_id"]
+        protocol = self.host._protocols[guest]
+        size = link._FRAGMENT_SIZE
+        data = Random(25).randbytes(2 * size)
+        head = DatagramFrameReceived(link._FRAGMENT_HEADER.pack(70, len(data), 0) + data[:size])
+        tail = DatagramFrameReceived(link._FRAGMENT_HEADER.pack(70, len(data), 1) + data[size:])
+        protocol.quic_event_received(head)
+        before = self.host.statistics()["relay_queue_route_discarded_frames"]
+        heartbeat = link._HEARTBEAT_SEQUENCE.pack(90)
+        with patch.object(protocol._quic, "datagrams_to_send", return_value=[]):
+            self.host._from_game(guest, data)
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, heartbeat))
+            self.assertEqual(len(protocol._quic._datagrams_pending), 3)
+            with self.host.hold_game_routes():
+                self.assertEqual(list(protocol._quic._datagrams_pending), [link._HEARTBEAT_HEADER + heartbeat])
+                protocol.quic_event_received(head)
+                self.assertIsNone(protocol._reassembler)
+        self.assertEqual(self.host.statistics()["relay_queue_route_discarded_frames"] - before, 2)
+
+        protocol.quic_event_received(tail)
+        protocol.transmit()
+
+        async def response(guest_id, request):
+            return {"guest": guest_id, "echo": request["echo"]}
+
+        self.application_handler = response
+        self.assertEqual(await self.client.request({"echo": "new map"}), {"guest": guest, "echo": "new map"})
+        await self.exchange(48)
+
+    async def test_relay_socket_replacement_drops_only_old_game_data_on_both_seats(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(48)
+        guest = self.request["guest_id"]
+        server, client = self.host._protocols[guest], self.client._protocol
+        block = b"pending game datagram"
+        heartbeat = link._HEARTBEAT_SEQUENCE.pack(90)
+        size = link._FRAGMENT_SIZE
+        partial = DatagramFrameReceived(link._FRAGMENT_HEADER.pack(71, 2 * size, 0) + b"p" * size)
+        for protocol, replace, statistics in ((server, lambda: self.host.refresh_guest_game_route(guest), self.host.statistics),
+                                              (client, self.client.renew_game_endpoint, self.client.statistics)):
+            with self.subTest(protocol=type(protocol).__name__):
+                before = statistics()["relay_queue_route_discarded_frames"]
+                with patch.object(protocol._quic, "datagrams_to_send", return_value=[]):
+                    protocol.quic_event_received(partial)
+                    self.assertIsNotNone(protocol._reassembler)
+                    protocol.forward_game_packet(block)
+                    self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, heartbeat))
+                    await replace()
+                    pending = protocol._quic._datagrams_pending
+                    self.assertEqual(len(pending), 1)
+                    self.assertTrue(pending[0].startswith(link._HEARTBEAT_HEADER))
+                    self.assertIsNone(protocol._reassembler)
+                self.assertEqual(statistics()["relay_queue_route_discarded_frames"] - before, 1)
+        self.assertIs(self.client._protocol, client)
+        self.assertIs(self.host._protocols[guest], server)
+        await self.exchange(48)
+
     async def test_client_pins_game_socket_until_explicit_reset(self):
         alternate, alternate_inbox = await self.udp()
         self.assertTrue((await self.connect_guest())["accepted"])

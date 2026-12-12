@@ -685,6 +685,7 @@ class _TransportStatistics:
     relay_queue_max_frames: int = 0
     relay_queue_evicted_frames: int = 0
     relay_queue_expired_frames: int = 0
+    relay_queue_route_discarded_frames: int = 0
     relay_queue_departed_frames: int = 0
     relay_queue_wait_total_ns: int = 0
     relay_queue_wait_max_ns: int = 0
@@ -1484,6 +1485,17 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._game_enqueued = deque(queued_at for _, queued_at in fresh)
         self._next_game_expiry = min(self._game_enqueued) + _GAME_QUEUE_AGE if fresh else None
 
+    def retire_game_datagrams(self) -> None:
+        """Retire route-bound frames and partial packets while keeping the control pulse."""
+        pending = self._quic._datagrams_pending
+        keep = int(bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
+        self._stats.relay_queue_route_discarded_frames += len(pending) - keep
+        while len(pending) > keep:
+            pending.pop()
+            self._game_enqueued.pop()
+        self._next_game_expiry = self._game_enqueued[0] + _GAME_QUEUE_AGE if keep else None
+        self._reassembler = None
+
     def transmit(self) -> None:
         # A receive callback, interaction, or heartbeat can flush the queue
         # before its next-turn callback runs. Retire that callback when taking
@@ -1616,6 +1628,12 @@ class _HostProtocol(_LinkProtocol):
         self._latest_heartbeat = 0
         self._latest_gameplay_notice: tuple[str, int, float] | None = None
 
+    def retire_game_datagrams(self) -> None:
+        super().retire_game_datagrams()
+        self._deferred_presentation.clear()
+        self._deferred_route = None
+        self._latest_gameplay_notice = None
+
     def defer_presentation(self, header: bytes, frames: Sequence[bytes],
                            allowed: Callable[[str], bool] | None = None) -> bool:
         guest_id = self.guest_id
@@ -1736,6 +1754,8 @@ class _HostProtocol(_LinkProtocol):
                 return
             if event.data.startswith(_WEAPON_SHOT_HEADER):
                 self.host._receive_weapon_shot(self, event.data[_FRAGMENT_HEADER.size:])
+                return
+            if self.guest_id is None or not self.host._native_route_permitted(self.guest_id):
                 return
             packet = self._game_payload(event)
             if packet is not None:
@@ -1906,14 +1926,20 @@ class HostLink:
         """Gate Unreal packets independently of authenticated control traffic."""
         current = None if allowed is None else frozenset(allowed)
         if current != self._native_admission:
+            previous = self._native_admission
             self._native_admission = current
             self._game_route_generation += 1
+            for guest, protocol in self._protocols.items():
+                if (previous is None or guest in previous) != (current is None or guest in current):
+                    protocol.retire_game_datagrams()
 
     @contextmanager
     def hold_game_routes(self) -> Iterator[None]:
         """Pause gameplay UDP without altering the current admissions or control streams."""
         self._game_route_holds += 1
         self._game_route_generation += 1
+        for protocol in self._protocols.values():
+            protocol.retire_game_datagrams()
         try:
             yield
         finally:
@@ -1974,7 +2000,7 @@ class HostLink:
                 route.transport.abort()
                 raise LinkError("the guest's Unreal relay route changed")
             self._guest_routes[guest_id] = route
-            # Datagrams queued for the old Unreal endpoint expire with that route.
+            self._protocols[guest_id].retire_game_datagrams()
             prior.transport.abort()
 
     async def refresh_game_routes(self) -> None:
@@ -2009,6 +2035,9 @@ class HostLink:
                 raise
 
             old_routes, self._guest_routes = self._guest_routes, refreshed
+            for guest_id in old_routes:
+                if (protocol := self._protocols.get(guest_id)) is not None:
+                    protocol.retire_game_datagrams()
             for route in old_routes.values():
                 route.transport.abort()
             # Close every failed peer before invoking callbacks that can await.
@@ -2892,6 +2921,8 @@ class ClientLink:
 
     def reset_game_endpoint(self) -> None:
         """Accept a new local Unreal socket on the next deliberate game join."""
+        if self._protocol is not None:
+            self._protocol.retire_game_datagrams()
         self._game_endpoint = None
         self.game_local_datagrams = 0
         self.game_packets_sent = self.game_packets_received = 0
