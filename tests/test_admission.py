@@ -1,16 +1,21 @@
-import time
-import unittest
+import asyncio
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
+import time
 from types import SimpleNamespace
+import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from tools.silverfish import link
 from tools.silverfish.campaign import CampaignStore
-from tools.silverfish.join_admission import ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
+from tools.silverfish.join_admission import CHECKPOINT_PENDING, ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.runtime import MAP
 from tools.silverfish.service import NATIVE_RUNTIME_RETIRING, PROTOCOL, Client, Host, open_admission
+from tools.silverfish.travel import CROSSROADS
 from test_party_members import connection, snapshot
 
 
@@ -35,6 +40,82 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         result = await open_admission(transport, self.invite, {}, timeout=1, queue=True, on_wait=waiting)
         self.assertTrue(result["accepted"])
         waiting.assert_called_once_with("travel_in_progress")
+
+    async def test_link_rejoin_waits_for_destination_checkpoint_without_holding_admission(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        identity = link.make_server_identity()
+        host = Host(store, Mock(generation="a" * 32), "build", identity, "127.0.0.1", 0, False, None,
+                    native_backend=None, native_events=False, native_guest=False)
+        host.last_game = {"state": "hosting", "map": MAP}
+        disconnected = asyncio.Event()
+
+        def depart(guest_id):
+            host.disconnected(guest_id)
+            disconnected.set()
+
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity,
+                                       partial(host.admit_link, direct_enrollment=None), depart)
+        self.addAsyncCleanup(server.close)
+        guest = await link.start_client()
+        self.addAsyncCleanup(guest.close)
+        catalogue = await link.start_client(catalog_only=True)
+        self.addAsyncCleanup(catalogue.close)
+        request = dict(store.issue_invitation("Guest", "Scout"), game_build="build", protocol_version=PROTOCOL,
+                       runtime_id=guest.runtime_id)
+        invite = dict(self.invite, port=server.address[1], certificate=identity.certificate_pem)
+        first = await open_admission(guest, invite, request, timeout=2)
+        self.assertTrue(first["accepted"], first)
+        lease = host.guest["lease_id"]
+        await guest.disconnect()
+        await asyncio.wait_for(disconnected.wait(), 2)
+
+        host.transitioning = True
+        host.last_game["state"] = "loading"
+        revision = store.revision
+        travel_wait, checkpoint_wait, writer_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        writer_release = threading.Event()
+        loop = asyncio.get_running_loop()
+        original = store._checkpoint_candidate
+
+        def blocked_candidate(*args, **kwargs):
+            # Hold the writer's real campaign lock while the relay responds.
+            loop.call_soon_threadsafe(writer_started.set)
+            if not writer_release.wait(12):
+                raise TimeoutError("Fixture did not release the campaign writer")
+            return original(*args, **kwargs)
+
+        def waiting(reason):
+            waits = {"travel_in_progress": travel_wait, CHECKPOINT_PENDING: checkpoint_wait}
+            waits[reason].set()
+
+        with patch.object(store, "_checkpoint_candidate", blocked_candidate):
+            checkpoint = asyncio.create_task(store.checkpoint_async({}, {}))
+            rejoin = asyncio.create_task(open_admission(guest, invite, request, timeout=2, queue=True, on_wait=waiting))
+            try:
+                await asyncio.wait_for(writer_started.wait(), 2)
+                await asyncio.wait_for(travel_wait.wait(), 2)
+                self.assertFalse(guest.game_access)
+                host.last_game = {"state": "hosting", "map": CROSSROADS}
+                host.zone_epoch = "c" * 32
+                host.transitioning = False
+                await asyncio.wait_for(checkpoint_wait.wait(), 2)
+                self.assertFalse(guest.game_access)
+                self.assertFalse(server.connected(request["guest_id"]))
+                self.assertEqual(host.guest["lease_id"], lease)
+                browse = {key: request[key] for key in ("guest_id", "credential", "game_build", "protocol_version")}
+                refused = await catalogue.connect(invite["host"], invite["port"], invite["certificate"],
+                                                   dict(browse, catalog=True), timeout=2)
+                self.assertEqual(refused, {"accepted": False, "reason": CHECKPOINT_PENDING})
+            finally:
+                writer_release.set()
+                committed, result = await asyncio.gather(checkpoint, rejoin)
+        self.assertEqual(committed, revision + 1)
+        self.assertTrue(result["resumed"])
+        self.assertEqual((result["character_id"], result["zone"], result["zone_epoch"]),
+                         (request["character_id"], CROSSROADS, host.zone_epoch))
+        self.assertTrue(guest.game_access)
+        self.assertEqual(host.guest["lease_id"], lease)
 
     async def test_credentials_or_character_refusal_is_not_retried(self):
         transport = Mock()
@@ -310,6 +391,24 @@ class RuntimeAdmissionTests(unittest.TestCase):
 
 
 class QualifiedRuntimeDepartureTests(unittest.TestCase):
+    def test_loading_frame_during_travel_returns_a_wait_instead_of_a_closed_session(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        host = MultiHost(store, Mock(), "build", None, "127.0.0.1", 0, False, None, max_guests=2,
+                         native_backend="cpp", native_events=True, native_guest=True, verify_native_roster=True,
+                         persist_native_guest=True, native_profile=object())
+        request = dict(store.issue_invitation("Guest", "Scout"), game_build="build", protocol_version=PROTOCOL)
+        host.transitioning = True
+        host.last_game = {"state": "loading"}
+
+        self.assertEqual(host.admit(request), {"accepted": False, "reason": "travel_in_progress"})
+        self.assertFalse(host.members.members)
+        host.transitioning = False
+        self.assertEqual(host.admit(request), {"accepted": False, "reason": "host_unavailable"})
+        host.transitioning = True
+        host.stopping = True
+        self.assertEqual(host.admit(request), {"accepted": False, "reason": "host_unavailable"})
+
     def test_abandoned_reservations_keep_a_verified_native_departure_for_the_next_runtime(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))

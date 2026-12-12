@@ -36,7 +36,8 @@ from . import native_map_preflight
 from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
 from .join_admission import (
-    ENROLLMENT_PENDING, ENROLLMENT_WAIT, HOST_MAP_REFUSALS, HOST_MAP_UNAVAILABLE, HOST_MAP_UNCONFIRMED, JoinRefused,
+    CHECKPOINT_PENDING, ENROLLMENT_PENDING, ENROLLMENT_WAIT, HOST_MAP_REFUSALS, HOST_MAP_UNAVAILABLE,
+    HOST_MAP_UNCONFIRMED, JoinRefused,
 )
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
                            GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
@@ -677,6 +678,19 @@ class Host:
                 self.guest_disconnect_retention_failures.pop(guest_id, None)
                 with contextlib.suppress(OSError):
                     self.control.event("guest_disconnect_save_retained", character_id=character, pawn=pawn)
+
+    def admit_link(self, request: dict, *, direct_enrollment: direct_ip.Enrollment | None) -> dict:
+        catalogue = request.get("catalog") is True
+        if self.stopping or (self.transitioning and not catalogue):
+            return self.admit(request)
+        # Admission holds the relay's shared lock. Wait on the guest side so a slow
+        # checkpoint leaves the relay lock available for other peers.
+        if self.store.checkpoint_in_progress:
+            return {"accepted": False, "reason": CHECKPOINT_PENDING}
+        guest = request["guest_id"]
+        if self.store.is_direct_guest(guest) and (direct_enrollment is None or not direct_enrollment.authorized(guest)):
+            return {"accepted": False, "reason": "direct_enrollment_required"}
+        return self.admit(request)
 
     def admit(self, request: dict) -> dict:
         if self.stopping:
@@ -7361,16 +7375,9 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 store, identity, game_build, PROTOCOL, controller.guest_features(), direct_password,
                 steam_profile=steam_session.transport.peer_profile if steam_session else None))
 
-            async def admit_guest(request):
-                if request.get("catalog") is not True:
-                    await store.wait_for_checkpoint()
-                guest = request["guest_id"]
-                if store.is_direct_guest(guest) and (enrollment is None or not enrollment.authorized(guest)):
-                    return {"accepted": False, "reason": "direct_enrollment_required"}
-                return controller.admit(request)
-
             transport = await link.start_host(bind, port, "127.0.0.1", internal_port, identity,
-                                              admit_guest, on_disconnect=controller.disconnected,
+                                              partial(controller.admit_link, direct_enrollment=enrollment),
+                                              on_disconnect=controller.disconnected,
                                               on_request=controller.guest_request, max_game_guests=max_guests,
                                               **({"enroll": enrollment} if enrollment is not None else {}))
             controller.port = transport.address[1]
@@ -7478,6 +7485,8 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
     catalogue = request.get("catalog") is True
     if catalogue:
         windows["guest_already_connected"] = link.PEER_IDLE_TIMEOUT + 2.0
+    if queue or catalogue:
+        windows[CHECKPOINT_PENDING] = 25.0
     if queue:
         windows.update(guest_already_connected=14.0, travel_in_progress=25.0, wipe_in_progress=35.0,
                        native_runtime_retiring=NATIVE_RUNTIME_RETIREMENT_WAIT)
@@ -7537,7 +7546,7 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
             reason = result.get("reason")
             if reason == "guest_already_connected":
                 refusal.update(reason="guest_already_connected", error="The host still sees your previous connection.")
-            elif reason in ("host_unavailable", "catalog_capacity"):
+            elif reason in ("host_unavailable", "catalog_capacity", CHECKPOINT_PENDING):
                 refusal["reason"] = reason
             return refusal
         if name is None:

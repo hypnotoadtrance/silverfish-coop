@@ -17,6 +17,7 @@ from . import direct_ip, link
 from .campaign import linked_character_id, valid_steam_account
 from .embedded_engine import _assert_no_reparse, _exact_existing
 from .embedded_startup import INVITE_LIMIT, _read_file
+from .join_admission import CHECKPOINT_PENDING
 from .native_player_avatar import character_appearance
 from .native_guest_creator import valid_profile
 from .steam_transport import SteamRoute
@@ -501,7 +502,7 @@ class TitleJoinSettings:
                 if reply.get("reason") == "guest_already_connected":
                     raise _DraftError("guest_already_connected")
                 if isinstance(draft, _Direct):
-                    if reply.get("reason") in ("host_unavailable", "catalog_capacity"):
+                    if reply.get("reason") in ("host_unavailable", "catalog_capacity", CHECKPOINT_PENDING):
                         raise _DraftError("catalog_unavailable")
                     if name is not None and reply.get("error") in ("host_stopping", "native_checkpoint_unsafe"):
                         # The game worker can refuse before Steam signals the lobby closure.

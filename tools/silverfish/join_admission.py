@@ -2,6 +2,7 @@
 
 ENROLLMENT_PENDING = "native_enrollment_pending"
 ENROLLMENT_WAIT = 45.0
+CHECKPOINT_PENDING = "checkpoint_in_progress"
 HOST_MAP_UNAVAILABLE = "host_map_unavailable"
 HOST_MAP_UNCONFIRMED = "host_map_unconfirmed"
 HOST_MAP_REFUSALS = frozenset((HOST_MAP_UNAVAILABLE, HOST_MAP_UNCONFIRMED))
@@ -11,6 +12,7 @@ REFUSAL_MESSAGES = {
     HOST_MAP_UNAVAILABLE: "The host's map is unavailable on this PC. Install the same map and content mods as the host, then rejoin.",
     HOST_MAP_UNCONFIRMED: "Could not check the host's map. Wait for your game to finish loading, then try joining again.",
     "travel_in_progress": "The party is changing maps. Join again after it arrives.",
+    CHECKPOINT_PENDING: "The host is saving the campaign. Try again shortly.",
     "wipe_in_progress": "The party is recovering from a wipe. Join again after they respawn.",
     "party_full": "The campaign is full. Join again when a slot opens.",
     "slot_reserved": "The last slot is reserved for a disconnected player. Try again shortly.",

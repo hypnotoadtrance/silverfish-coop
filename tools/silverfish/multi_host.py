@@ -57,9 +57,12 @@ class MultiHost(Host):
     def admit(self, request: dict) -> dict:
         if request.get("catalog") is True:
             return super().admit(request)
-        if self.stopping or self.last_game.get("state") != "hosting":
+        if self.stopping:
             return {"accepted": False, "reason": "host_unavailable"}
-        if reason := self._return_block_reason():
+        reason = self._return_block_reason()
+        if self.last_game.get("state") != "hosting" and reason != "travel_in_progress":
+            return {"accepted": False, "reason": "host_unavailable"}
+        if reason:
             return {"accepted": False, "reason": reason}
         if request["protocol_version"] != PROTOCOL or request["game_build"] != self.game_build:
             return {"accepted": False, "reason": "incompatible_game_or_protocol"}

@@ -789,6 +789,10 @@ class CampaignStore:
                 after_commit()
             return revision
 
+    @property
+    def checkpoint_in_progress(self) -> bool:
+        return not self._checkpoint_idle.is_set()
+
     async def wait_for_checkpoint(self) -> None:
         """Allow a relay callback to wait without occupying its event loop."""
         while not self._checkpoint_idle.is_set():
