@@ -303,6 +303,7 @@ namespace
 
     constexpr auto media_type = STR("/Script/MediaAssets.MediaPlayer");
     constexpr std::string_view radio_directory = "Music/Radio/", television_directory = "Movies/TV_Clips/";
+    constexpr auto media_restore_timeout = std::chrono::seconds{10};
 
     std::string_view media_directory(const Device& device)
     {
@@ -772,7 +773,15 @@ namespace
         Clock::time_point position_received{};
         bool seek_pending{};
         unsigned seek_attempts{};
-        Clock::time_point seek_retry_at{};
+        Clock::time_point seek_retry_at{}, seek_ready_until{};
+
+        void begin_seek()
+        {
+            seek_pending = position_ms.has_value();
+            seek_attempts = 0;
+            seek_retry_at = {};
+            seek_ready_until = {};
+        }
     };
 
     struct Enrollment
@@ -1020,9 +1029,8 @@ namespace
             {
                 previous->media_origin_ms = expected.media_origin_ms;
                 previous->position_ms = position_ms;
-                previous->position_received = Clock::now();
-                previous->seek_pending = position_ms.has_value();
-                previous->seek_attempts = 0;
+                previous->position_received = previous->check_at = Clock::now();
+                previous->begin_seek();
             }
             return;
         }
@@ -1037,16 +1045,19 @@ namespace
 
     void align_media(U::UObject* player, MediaPlayback& entry, Clock::time_point now)
     {
-        if (!entry.seek_pending || !entry.position_ms ||
-            reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsReady")) != true) return;
-        if (reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:SupportsSeeking")) != true)
+        if (!entry.seek_pending || !entry.position_ms) return;
+        if (entry.seek_ready_until == Clock::time_point{}) entry.seek_ready_until = now + media_restore_timeout;
+        const bool ready = reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsReady")) == true &&
+            reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:SupportsSeeking")) == true;
+        const auto duration = ready ? media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetDuration")) : std::nullopt;
+        const auto current = duration && *duration > 0
+            ? media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetTime")) : std::nullopt;
+        if (!current)
         {
-            if (now >= entry.seek_retry_at) entry.seek_pending = false;
+            // The filename can already match while the decoder is still preparing its timeline.
+            if (now >= entry.seek_ready_until) entry.seek_pending = false;
             return;
         }
-        const auto duration = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetDuration"));
-        const auto current = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetTime"));
-        if (!duration || *duration <= 0 || !current) return;
         auto target = static_cast<std::int64_t>(*entry.position_ms) +
             std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.position_received).count();
         const bool loop = reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsLooping")) == true;
@@ -1091,11 +1102,7 @@ namespace
             return !entry.seek_pending;
         }
         if (open_media_file(player, directory, entry.filename))
-        {
-            entry.seek_pending = entry.position_ms.has_value();
-            entry.seek_attempts = 0;
-            entry.seek_retry_at = {};
-        }
+            entry.begin_seek();
         // A transient file or player failure must not consume the observation.
         entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
         entry.reopen_attempts = std::min(entry.reopen_attempts + 1, 3u);
@@ -1130,7 +1137,7 @@ namespace
         }
         auto& playback = *entry.restoring_media;
         // Let stock playback take over if an exact local file cannot be reopened.
-        return now >= playback.position_received + std::chrono::seconds{10} || poll_media(playback, directory, now);
+        return now >= playback.position_received + media_restore_timeout || poll_media(playback, directory, now);
     }
 
     void maintain_media(const Power::Seat& seat)
