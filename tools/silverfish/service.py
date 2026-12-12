@@ -6349,7 +6349,6 @@ class Host:
                         await self.resident_party.carry(self, bridge)
                     self.resident_party.host_presses(self, bridge, bridge.resident_party_presses())
                     await self.resident_party.project(self, bridge)
-                await self.resident_quest_rewards.settle(self, bridge)
                 await self.resident_sealed_packages.poll_host(self, bridge)
                 await self.resident_package_handoff.poll(self, bridge)
                 area = self.last_game.get("map")
@@ -6365,6 +6364,9 @@ class Host:
                 await self.service_resident_placed_pickups(bridge)
                 await self.service_guest_native_batch(bridge)
             if not self.stopping:
+                # Keep XP readbacks behind admitted input but ahead of the checkpoint check.
+                await self.resident_quest_rewards.settle(
+                    self, bridge, input_pending=lambda: not self.native_requests.empty())
                 # Leave stock checkpoint inputs in their queues while admitted guest
                 # requests still need the current save and map.
                 settlement_pending = (self.resident_quest_rewards.active or self.resident_barter.pending

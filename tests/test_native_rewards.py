@@ -171,6 +171,36 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["players"][self.grace][native_rewards.PENDING], 1)
         self.assertIn(owner, host.pending_guest_saves)
 
+    async def test_quest_xp_yields_to_new_input_between_native_grants(self):
+        host = self.host
+        host.transitioning = False
+        host.native_recipients = Mock(return_value={
+            owner: {"connected": True, "pawn": pawn} for pawn, owner in self.pawns.items()
+        })
+        rewards = native_rewards.ResidentRewards()
+        new_input = asyncio.Event()
+        grants = []
+
+        async def grant(action, area, target, owner, operation, amount, *, timeout):
+            self.assertEqual((action, area, amount), (native_rewards.RESIDENT, CROSSROADS, "1"))
+            self.assertEqual(self.pawns[target], owner)
+            grants.append(owner)
+            new_input.set()
+            return 10, 11, 1
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=grant))
+        with patch("tools.silverfish.native_inventory.retain_guest_save", new_callable=AsyncMock, return_value=True):
+            await rewards.settle(host, bridge, input_pending=new_input.is_set)
+            self.assertEqual(grants, [self.grace])
+            self.assertEqual(host.party["players"][self.active][native_rewards.PENDING], 1)
+            # Another pass still makes progress when guest input stays busy.
+            await rewards.settle(host, bridge, input_pending=new_input.is_set)
+            await rewards.settle(host, bridge, input_pending=new_input.is_set)
+
+        self.assertEqual(grants, [self.grace, self.active])
+        self.assertFalse(rewards.active)
+        self.assertEqual(rewards.earned, {self.grace: 1, self.active: 1})
+
     async def test_grace_keeps_queued_xp_until_the_same_guest_reconnects(self):
         self.members.disconnect(self.disconnected)
         self.now += 89

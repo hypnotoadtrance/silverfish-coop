@@ -155,11 +155,18 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         for operation in ("guest reload", "guest inventory layout"):
             host.native_requests.put_nowait(operation)
         applied = []
+        rewards_after = []
 
         async def apply_guest_work(_bridge):
             applied.append(host.native_requests.get_nowait())
 
+        async def settle_rewards(_host, _bridge, *, input_pending=None):
+            rewards_after.append(tuple(applied))
+            if input_pending is not None:
+                self.assertEqual(input_pending(), len(applied) == 1)
+
         host.service_guest_native_batch = AsyncMock(side_effect=apply_guest_work)
+        host.resident_quest_rewards.settle.side_effect = settle_rewards
         host.service_requests = AsyncMock()
         host.pickup_audio = Mock()
         host.voice_audio = Mock()
@@ -175,6 +182,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
 
         async def travel(_bridge, _transport):
             self.assertEqual(applied, ["guest reload", "guest inventory layout"])
+            self.assertEqual(rewards_after, [("guest reload",), tuple(applied)])
             self.assertEqual(retire.await_count, 2)
             perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False,
                                              sequence=9, transport=transport, actor=self.proof["actor"])

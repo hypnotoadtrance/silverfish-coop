@@ -101,7 +101,7 @@ class ResidentRewards:
         return {"character": character, "session": host.control.generation, "visit": host.zone_epoch,
                 "map": host.last_game.get("map"), "earned": earned}
 
-    async def settle(self, host, bridge):
+    async def settle(self, host, bridge, *, input_pending=None):
         if host.transitioning or host.native_checkpoint_unsafe or host.stopping:
             return
         area = host.last_game.get("map")
@@ -111,7 +111,10 @@ class ResidentRewards:
 
         now = time.monotonic()
         recipients = host.native_recipients()
+        attempted = False
         for character in dict.fromkeys((*recipients, *self.active)):
+            if attempted and input_pending is not None and input_pending():
+                return
             recipient = recipients.get(character)
             player = host.party["players"].get(character)
             amount = player.get(PENDING, 0) if player else 0
@@ -122,6 +125,8 @@ class ResidentRewards:
             if not connected and (recovery is None or character not in host.pending_guest_saves):
                 continue
             pawn = recipient["pawn"] if connected else "-"
+            # Finish an in-flight grant and allow one per pass under sustained input.
+            attempted = True
             try:
                 if connected and not await retain_guest_save(host, bridge, character, pawn):
                     raise RuntimeError("native_quest_xp_save_retention_unavailable")
