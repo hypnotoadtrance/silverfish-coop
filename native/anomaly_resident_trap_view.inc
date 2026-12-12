@@ -89,21 +89,66 @@
         return length > 0 && length < sizeof(id) ? std::string{id, static_cast<std::size_t>(length)} : std::string{};
     }
 
+    void retain_electrode_phase(std::vector<ElectrodePhase>& retained, std::string id, char mode)
+    {
+        const auto locate = [&] { return std::ranges::lower_bound(retained, id, {}, &ElectrodePhase::identity); };
+        auto prior = locate();
+        if (prior != retained.end() && prior->identity == id)
+        {
+            if (prior->mode != '2') prior->mode = mode;
+            return;
+        }
+        if (retained.size() == resident_electrode_limit)
+        {
+            // Keep the existing destruction guarantees when many rooms have unloaded.
+            if (mode != '2') return;
+            const auto replace = std::ranges::find_if(retained, [](const ElectrodePhase& phase) { return phase.mode != '2'; });
+            if (replace == retained.end()) return;
+            retained.erase(replace);
+            prior = locate();
+        }
+        retained.insert(prior, {std::move(id), {}, mode});
+    }
+
     void record_resident_trap_end(U::AActor* actor, U::EEndPlayReason reason)
     {
-        if (reason != U::EEndPlayReason::Destroyed || !U::IsInGameThreadRaw() || guest_session ||
+        const bool destroyed = reason == U::EEndPlayReason::Destroyed;
+        if ((!destroyed && reason != U::EEndPlayReason::RemovedFromWorld) || !U::IsInGameThreadRaw() || guest_session ||
             !silverfish::native_host_resume::ordinary_active() || !reflected::exact(actor, electrode_class) ||
             !actor->HasAnyFlags(U::RF_WasLoaded)) return;
         auto* world = actor->GetWorld();
         if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
+        if (!destroyed && actor->GetLevel() == object(world, STR("PersistentLevel"))) return;
         auto& view = resident_electrodes;
         scope_trap_view(view, world);
-        const auto id = electrode_identity(actor);
-        if (!id.empty() && view.phases.size() < resident_electrode_limit &&
-            std::ranges::find(view.phases, id, &ElectrodePhase::identity) == view.phases.end())
+        auto id = electrode_identity(actor);
+        if (id.empty()) return;
+        if (destroyed) retain_electrode_phase(view.phases, std::move(id), '2');
+        else if (const auto triggered = reflected::flag(actor, STR("Triggered")))
+            retain_electrode_phase(view.phases, std::move(id), *triggered ? '0' : '1');
+        std::erase_if(view.actors, [actor](const TrapVisual& entry) { return entry.actor.Get() == actor; });
+        view.next_sample = {};
+    }
+
+    bool resume_electrode_phase(std::vector<ElectrodePhase>& retained, const std::string& id)
+    {
+        const auto remembered = std::ranges::lower_bound(retained, id, {}, &ElectrodePhase::identity);
+        if (remembered == retained.end() || remembered->identity != id) return true;
+        if (remembered->mode == '2') return false;
+        // The exact reloaded host occurrence can now supply its stock phase.
+        retained.erase(remembered);
+        return true;
+    }
+
+    void append_retained_electrode_phases(std::vector<ElectrodePhase>& snapshot,
+        const std::vector<ElectrodePhase>& retained)
+    {
+        for (const auto& phase : retained)
+            if (phase.mode == '2') snapshot.push_back(phase);
+        for (const auto& phase : retained)
         {
-            view.phases.push_back({id, {}, '2'});
-            view.next_sample = {};
+            if (snapshot.size() >= resident_electrode_limit) break;
+            if (phase.mode != '2') snapshot.push_back(phase);
         }
     }
 
@@ -115,15 +160,17 @@
         if (now < view.next_sample) return view.frame;
         view.next_sample = now + std::chrono::milliseconds(125);
         std::erase_if(view.actors, [world](const TrapVisual& row) { return !reflected::live_actor(row.actor.Get(), world); });
-        std::vector<ElectrodePhase> snapshot = view.phases;
+        std::vector<ElectrodePhase> snapshot;
+        snapshot.reserve(view.actors.size() + view.phases.size());
         for (const auto& row : view.actors)
         {
             auto* actor = static_cast<U::AActor*>(row.actor.Get());
-            const auto id = electrode_identity(actor);
+            auto id = electrode_identity(actor);
             const auto triggered = reflected::flag(actor, STR("Triggered"));
-            if (!id.empty() && triggered && std::ranges::find(view.phases, id, &ElectrodePhase::identity) == view.phases.end())
-                snapshot.push_back({id, {}, *triggered ? '0' : '1'});
+            if (!id.empty() && triggered && resume_electrode_phase(view.phases, id))
+                snapshot.push_back({std::move(id), {}, *triggered ? '0' : '1'});
         }
+        append_retained_electrode_phases(snapshot, view.phases);
         std::ranges::sort(snapshot, {}, &ElectrodePhase::identity);
         view.frame.clear();
         for (std::size_t i = 0, published = 0; i < snapshot.size() && published < resident_electrode_limit; ++i)
