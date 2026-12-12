@@ -276,8 +276,8 @@
         const auto path = source->GetClassPrivate()->GetPathName();
         const auto vortex = path == vortex_class;
         const auto* media = vortex ? blast_media::find("vortex") :
-            path == electrode_class ? blast_media::find("electrode") :
-            path == starburst_class ? blast_media::find("blast") : nullptr;
+            path == starburst_class ? blast_media::find("blast") :
+            resident_electrode_family(source->GetClassPrivate()) ? blast_media::find("electrode") : nullptr;
         if (!media) return false;
         const auto blast = read_explosion(explosion, media);
         const auto center = owned_component_point(source, vortex ? STR("Sphere1") : STR("Sphere"));

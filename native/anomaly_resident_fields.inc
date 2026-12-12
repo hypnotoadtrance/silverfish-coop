@@ -30,13 +30,16 @@
         resident_pending_traps.push_back({actor});
     }
 
-    std::wstring_view resident_trap_path(U::UObject* type)
+    std::wstring_view resident_trap_path(U::UClass* type)
     {
         if (!type) return {};
         const auto name = std::ranges::find(resident_trap_names, type->GetFName());
-        if (name == resident_trap_names.end()) return {};
-        const auto expected = resident_trap_classes[name - resident_trap_names.begin()];
-        return type->GetPathName() == expected ? expected : std::wstring_view{};
+        if (name != resident_trap_names.end())
+        {
+            const auto expected = resident_trap_classes[name - resident_trap_names.begin()];
+            if (type->GetPathName() == expected) return expected;
+        }
+        return resident_electrode_family(type) ? electrode_class : std::wstring_view{};
     }
 
     bool resident_placed_trap(std::wstring_view path)
@@ -156,7 +159,7 @@
         if (classes.Num() == 0) return;
         // A guest skips a stock roll only when every configured result can be published.
         for (int index = 0; index < classes.Num(); ++index)
-            if (resident_trap_path(entry->GetObjectPropertyValue(classes.GetRawPtr(index))).empty()) return;
+            if (resident_trap_path(U::Cast<U::UClass>(entry->GetObjectPropertyValue(classes.GetRawPtr(index)))).empty()) return;
         if (guest) call.PreventOriginalFunctionCall();
         else if (!resident_field_spawn.call) resident_field_spawn = {&call, world, {}};
     }
@@ -234,7 +237,8 @@
                 std::vector<U::AActor*> actors;
                 U::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
                 for (auto* actor : actors)
-                    if (actor && actor->GetClassPrivate() == family &&
+                    if (actor && (actor->GetClassPrivate() == family ||
+                            (family_path == electrode_class && resident_electrode_family(actor->GetClassPrivate()) == family)) &&
                         (actor->HasAnyFlags(U::RF_WasLoaded) ||
                             (!host && resident_trap_replica(actor)) ||
                             (host && (family_path == observer_class || family_path == shadow_class) &&

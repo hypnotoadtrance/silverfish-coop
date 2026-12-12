@@ -891,17 +891,36 @@ namespace
         return 1;
     }
 
-    U::UClass* standing_tank_family(U::UClass* type)
+    U::UClass* stock_data_only_family(U::UClass* type, U::FName name, std::wstring_view path)
     {
         for (auto* current = type; current; current = current->GetSuperClass())
         {
-            if (current->GetFName() == standing_tank_name && current->GetPathName() == standing_tank_class)
+            if (current->GetFName() == name && current->GetPathName() == path)
                 return current;
             const U::TFieldRange<U::UFunction> functions(current, U::EFieldIterationFlags::None);
             if (!current->HasAnyClassFlags(U::CLASS_CompiledFromBlueprint) || begin(functions) != end(functions))
                 break;
         }
         return nullptr;
+    }
+
+    U::UClass* standing_tank_family(U::UClass* type)
+    {
+        return stock_data_only_family(type, standing_tank_name, standing_tank_class);
+    }
+
+    U::UClass* resident_electrode_family(U::UClass* type)
+    {
+        if (!type || !type->HasAnyClassFlags(U::CLASS_CompiledFromBlueprint)) return nullptr;
+        if (type->GetFName() == electrode && type->GetPathName() == electrode_class) return type;
+        static thread_local U::FWeakObjectPtr cached_family;
+        auto* family = U::Cast<U::UClass>(cached_family.Get());
+        if (!family) cached_family = family =
+            U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, electrode_class);
+        if (!family || !type->IsChildOf(family)) return nullptr;
+        // The stock guest suppresses the inherited trigger graph, which is only
+        // suitable when every intervening Blueprint adds data without a graph.
+        return stock_data_only_family(type, electrode, electrode_class);
     }
 
     bool fixed_prop_class(U::UObject* type)
@@ -2396,25 +2415,28 @@ namespace
         if (!field && !trap && !roaming && !gravity_well && !pyrogeist_body && !pyrogeist_jet &&
             !shadow_sphere && !angler_lamp && !observing && !canister && !fixed && !ball_radiation) return;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        const bool inherited_electrode = trap && !guest_session && binding && binding != type && binding->GetFName() == electrode &&
+            resident_electrode_family(type) == binding && actor->GetFunctionByNameInChain(name) == function && guest_network_world(world);
         if (canister)
         {
             if (!canister_class(type) || !binding || (binding != type && binding->GetPathName() != physics_prop)) return;
             if ((drum || standing_tank) && (!actor->HasAnyFlags(U::RF_WasLoaded) || !world ||
                 object(world, STR("PersistentLevel")) != actor->GetOuterPrivate() || (name == receive_tick && binding != type))) return;
         }
-        else if (!fixed && !pyrogeist_jet && binding != type) return;
+        else if (!fixed && !pyrogeist_jet && !inherited_electrode && binding != type) return;
         if (field)
         {
             if (type->GetPathName() != field_class || function->GetNumParms() != 0 || !replicated_field(actor, world)) return;
         }
-        else if (!canister && !fixed && class_name == electrode)
+        else if (!canister && !fixed && (class_name == electrode || inherited_electrode))
         {
             // Keep arming, blast creation, and queued graph continuations on the host.
-            if (type->GetPathName() != electrode_class) return;
+            if (!inherited_electrode && type->GetPathName() != electrode_class) return;
         }
         else if (!special && !canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
                  (function->GetNumParms() != 6 || !trap_class(type))) return;
-        const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        const bool resident_guest = inherited_electrode ||
+            (silverfish::native_guest_join::ordinary_active() && guest_network_world(world));
         if (special && !resident_guest && (!world || world->GetPathName() != crossroads_world)) return;
         const auto trap_path = resident_guest ? resident_trap_path(type) : std::wstring_view{};
         const bool resident_observer = observing && trap_path == observer_class &&

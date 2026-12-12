@@ -114,7 +114,8 @@
     {
         const bool destroyed = reason == U::EEndPlayReason::Destroyed;
         if ((!destroyed && reason != U::EEndPlayReason::RemovedFromWorld) || !U::IsInGameThreadRaw() || guest_session ||
-            !silverfish::native_host_resume::ordinary_active() || !reflected::exact(actor, electrode_class) ||
+            !silverfish::native_host_resume::ordinary_active() || !reflected::live(actor) ||
+            !resident_electrode_family(actor->GetClassPrivate()) ||
             !actor->HasAnyFlags(U::RF_WasLoaded)) return;
         auto* world = actor->GetWorld();
         if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
@@ -227,7 +228,9 @@
         for (auto& entry : resident_guest_traps.actors)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
-            if (!actor || actor->GetClassPrivate() != family || actor->GetActorEnableCollision()) continue;
+            auto* type = actor ? actor->GetClassPrivate() : nullptr;
+            // Trap view entries have already passed the stock family check.
+            if (!type || !type->IsChildOf(family) || actor->GetActorEnableCollision()) continue;
             const bool placed = actor->HasAnyFlags(U::RF_WasLoaded);
             if (placed != (phase.identity.front() == 'p')) continue;
             if (placed)
