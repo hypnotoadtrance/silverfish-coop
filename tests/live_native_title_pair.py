@@ -22,7 +22,7 @@ from live_resident_host_smoke import stock_save_hashes
 from live_stock_creator_smoke import EDITOR, TUTORIAL, campaign, creator_action, events, installed_probe
 from live_stock_pause_exit_smoke import stock_pause
 from live_unified_title_smoke import Seat, bound_pawn
-from tools.silverfish import embedded_startup, runtime
+from tools.silverfish import embedded_startup, resident_avatar, runtime
 from tools.silverfish.title_session import STATUS_FILE
 from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
@@ -178,8 +178,28 @@ async def play_pair(host: Seat, guest: Seat, shared: Path, proof: dict, *, exerc
                 and native_pawn(bound_pawn(frame, character))
                 and sum(player.get("character_id") == character for player in players.values()) == 1)
 
-    paired = await read_until(host_status, host, matching_host_member, timeout=25)
+    paired = await read_until(host_status, host, lambda frame:
+                              matching_host_member(frame) and resident_avatar.local_row(frame["game"]) is not None,
+                              timeout=25)
     assert paired["pid"] == host_pid and paired["generation"] == hosted["generation"]
+    host_game = paired["game"]
+    host_look = resident_avatar.local_row(host_game)
+    host_player, host_revision = resident_avatar.decode_row(host_look)
+    campaign_scope = host_game["save_scope"]
+    assert host_game[resident_avatar.LOCAL]["scope"][:3] == [campaign_scope] * 3
+
+    def sees_host_appearance(frame):
+        if frame.get("state") != "connected" or frame.get("character_id") != character:
+            return False
+        rows = resident_avatar.guest_rows(frame.get("gameplay", {}).get(resident_avatar.FRAME),
+                                          TUTORIAL, paired["zone_epoch"])
+        return bool(rows) and any(
+            player == host_player and revision >= host_revision
+            for player, revision in map(resident_avatar.decode_row, rows)
+        )
+
+    await read_until(guest_status, guest, sees_host_appearance, timeout=15)
+    proof["fresh_host_appearance_received"] = True
     profile = campaign(host)["characters"][character]
     assert profile["name"] == guest_input["character_name"], profile["name"]
     assert profile["state"]["creator_appearance"] and profile["state"]["creator_profile"], profile["state"]

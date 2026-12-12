@@ -32,6 +32,7 @@ MAX_RELOAD_BODY = 4096
 _BODY_LIMITS = {CONTACT: MAX_CONTACT_BODY, MELEE: MAX_MELEE_BODY, RELOAD: MAX_RELOAD_BODY}
 _RELOAD_COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
 _MAX_RECEIPTS = 64
+_REFUSAL_NOTICE_INTERVAL = 5.
 _RECOVERY_WAIT = .125
 # Let a short owner or receipt gap clear before retrying the same impact.
 _FIRST_IMPACT_RETRY = .15
@@ -462,6 +463,28 @@ class HostCombat:
         self.dig_completed = {}
         self.quarantined = {}
         self.recoveries = {}
+        self.refusal_notices = OrderedDict()
+
+    def _note_refusal(self, host, character, visit, action, sequence, status):
+        # Live resident control retains this bounded fault in memory until the
+        # normal session status is saved. Transient reply/room retries are separate.
+        if action not in (SHOT, CONTACT, MELEE) or status in {
+            "native_weapon_contact_room_pending", _REPLY_UNAVAILABLE,
+        } or not isinstance(status, str) or not _REFUSAL.fullmatch(status):
+            return
+        control = getattr(host, "control", None)
+        if control is None:
+            return
+        now = time.monotonic()
+        key = character, visit.area, action, status
+        if now < self.refusal_notices.get(key, 0.):
+            return
+        self.refusal_notices[key] = now + _REFUSAL_NOTICE_INTERVAL
+        self.refusal_notices.move_to_end(key)
+        if len(self.refusal_notices) > _MAX_RECEIPTS:
+            self.refusal_notices.popitem(last=False)
+        control.event("native_combat_refused", retain_fault=True, character_id=character,
+                      map=visit.area, action=action, sequence=sequence, reason=status)
 
     @staticmethod
     def _remember(receipts, sequence, fingerprint, result):
@@ -569,6 +592,8 @@ class HostCombat:
                     self.quarantined.setdefault(character, {})[lane] = owner
                 host.control.event("native_weapon_shot_unverified", character_id=character, action=action,
                                    operation_id=operation, reason=status[:160])
+            else:
+                self._note_refusal(host, character, visit, action, sequence, status)
             raise party.RuleError(status or _REPLY_UNAVAILABLE)
 
         result = {record.result_key: {

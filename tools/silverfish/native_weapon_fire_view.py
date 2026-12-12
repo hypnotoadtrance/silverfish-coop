@@ -12,7 +12,7 @@ from .local_bridge import LocalCommandDeferred, PRESENTATION_PLAY, spatial_cue_m
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
 from .native_stock_door import matches_area as door_matches_area
-from .content_paths import asset_name, item_class_name
+from .content_paths import actor_package, asset_name, item_class_name
 
 
 LIMIT = 36
@@ -87,7 +87,8 @@ def valid_melee(cue):
 
 def valid_npc_melee(cue, *, resident=False):
     return (type(cue) is list and len(cue) == 7 and type(cue[0]) is int and 0 < cue[0] < 10**15
-            and cue[1] == "npc-melee" and type(cue[2]) is int and 0 < cue[2] <= 65535
+            and cue[1] == "npc-melee"
+            and (type(cue[2]) is int and 0 < cue[2] <= 65535 or resident and actor_package(cue[2]) is not None)
             and type(cue[3]) is str and len(cue[3]) <= 192
             and (asset_name(cue[3]) if resident else _STOCK_ANIMATION.fullmatch(cue[3]))
             and type(cue[4]) in (int, float) and .1 <= cue[4] <= 8
@@ -175,10 +176,10 @@ def _captured(data, *, resident=False):
             if valid_cycle(cue, resident=resident):
                 cues.append(cue)
             continue
-        if ((len(fields) == 6 and fields[1] == "melee" or len(fields) == 7 and fields[1] == "npc-melee")
-                and re.fullmatch(r"[0-9]{1,10}", fields[2])):
+        if len(fields) == 6 and fields[1] == "melee" or len(fields) == 7 and fields[1] == "npc-melee":
+            source = int(fields[2]) if re.fullmatch(r"[0-9]{1,10}", fields[2]) else fields[2]
             try:
-                cue = [int(fields[0]), fields[1], int(fields[2]), fields[3], *map(float, fields[4:])]
+                cue = [int(fields[0]), fields[1], source, fields[3], *map(float, fields[4:])]
             except ValueError:
                 continue
             if valid_melee(cue) or valid_npc_melee(cue, resident=resident):

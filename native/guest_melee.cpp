@@ -360,7 +360,15 @@ namespace
         U::UObject* first{};
         U::FName bone{};
         bool runtime_prop{};
+        bool surface_only{};
     };
+
+    void retain_local_hit(TraceBuffer* buffer, U::FStructProperty* property, const void* value)
+    {
+        if (!buffer) return;
+        buffer->initialize(property);
+        property->CopyCompleteValue(property->ContainerPtrToValuePtr<void>(buffer->values.data()), value);
+    }
 
     std::optional<int> player_contact_id(U::UObject* pawn);
     bool placed_destructible(U::UObject* candidate, U::UWorld* world);
@@ -368,7 +376,7 @@ namespace
     bool physics_prop_target(U::UObject* candidate);
 
     std::optional<TraceProof> local_pawn_contact(U::UObject* weapon, U::UObject* pawn, const SweepHit& hit,
-        const Vector& origin, const Vector& end, const Vector& direction, float width)
+        const Vector& origin, const Vector& end, const Vector& direction, float width, TraceBuffer* local_hit)
     {
         TraceCall query;
         if (!query.bind(STR("/Script/Engine.KismetSystemLibrary:SphereTraceMultiForObjects"), 14)) return {};
@@ -403,7 +411,11 @@ namespace
             auto point = read_vector(hit.impact, row, impact_vector_path);
             if (hit.penetrating->GetPropertyValueInContainer(row))
                 point = origin;
-            if (point) return TraceProof{origin, direction, *point, component, hit.bone->GetPropertyValueInContainer(row)};
+            if (point)
+            {
+                retain_local_hit(local_hit, entry, row);
+                return TraceProof{origin, direction, *point, component, hit.bone->GetPropertyValueInContainer(row)};
+            }
         }
         return {};
     }
@@ -419,7 +431,7 @@ namespace
                                           std::string_view* refusal = nullptr, TraceDiagnostic* diagnostic = nullptr,
                                           double reach = sweep_range, float sweep_width = sweep_radius,
                                           bool local_contact = false, bool runtime_props = false,
-                                          TraceBuffer* local_prop_hit = nullptr)
+                                          TraceBuffer* local_hit = nullptr)
     {
         const auto reject = [&](std::string_view reason) -> std::optional<TraceProof> {
             if (refusal) *refusal = reason;
@@ -458,7 +470,30 @@ namespace
             hit_entry->GetStruct().Get() != hit.type || !hits->HasAnyPropertyFlags(U::CPF_OutParm))
             return reject("trace_parameters_abi");
 
+        auto* world = local_contact ? static_cast<U::AActor*>(pawn)->GetWorld() : nullptr;
+        auto* npc = local_contact ? find<U::UClass>(npc_class) : nullptr;
+        const auto qualify_local_hit = [&](U::UObject* component, const Vector& impact, const void* row)
+            -> std::optional<TraceProof> {
+            auto* target = live(component) ? component->GetOuterPrivate() : nullptr;
+            if (!live(target) || target == pawn) return {};
+            const bool prop_mesh = object(target, STR("PropMesh")) == component;
+            const bool runtime_prop = runtime_props && prop_mesh && physics_prop_target(target) &&
+                prop_motion::runtime_body(world, target, false) == component;
+            if (!player_contact_id(target) && !(npc && target->IsA(npc) && boolean(target, STR("Alive"), true)) &&
+                !placed_destructible(target, world) && !(prop_mesh && (runtime_prop || placed_physics_prop(target, world))))
+                return {};
+            return TraceProof{*origin, *direction, impact, component, hit.bone->GetPropertyValueInContainer(row),
+                runtime_prop};
+        };
+        const auto accept_local = [&](TraceProof proof) -> std::optional<TraceProof> {
+            if (refusal) *refusal = "ready";
+            if (diagnostic) diagnostic->reason = "ready";
+            return proof;
+        };
+
         TraceBuffer single;
+        std::optional<TraceProof> surface;
+        const void* surface_hit{};
         const auto destination = ahead(*origin, *direction, reach);
         line.inputs(single, pipe, pawn, *origin, destination, true);
         single.initialize(objects);
@@ -478,8 +513,20 @@ namespace
             if (!impact || !hit.blocking->GetPropertyValueInContainer(row) ||
                 (!initial_overlap && !hit.contact_component(row, reach)))
                 return reject("line_contact");
-            // Stock clips the sphere's sweep at this surface. The sphere contacts below
-            // still have to belong to the exact target, even when the ray hits a wall.
+            // The centerline already identifies a prop the guest is aiming at.
+            // Preserve its exact hit before the wider sweep clips at that surface.
+            if (local_hit && !initial_overlap)
+            {
+                auto* component = hit.contact_component(row, reach);
+                if (const auto direct = qualify_local_hit(component, *impact, row))
+                {
+                    retain_local_hit(local_hit, line_hit, row);
+                    return accept_local(*direct);
+                }
+                surface = TraceProof{*origin, *direction, *impact, component, {}, false, true};
+                surface_hit = row;
+            }
+            // Stock clips the sphere's sweep at this surface.
             contact = *impact;
         }
         const bool near_surface = std::hypot(contact[0] - (*origin)[0],
@@ -488,14 +535,14 @@ namespace
 
         TraceBuffer area;
         const auto end = near_surface ? *origin : ahead(contact, *direction, -sweep_width);
-        const auto accept_local = [&](TraceProof proof) -> std::optional<TraceProof> {
-            if (refusal) *refusal = "ready";
-            if (diagnostic) diagnostic->reason = "ready";
-            return proof;
-        };
-        const auto find_local_player = [&]() -> std::optional<TraceProof> {
-            if (const auto player = local_pawn_contact(pipe, pawn, hit, *origin, end, *direction, sweep_width))
+        const auto local_fallback = [&]() -> std::optional<TraceProof> {
+            if (const auto player = local_pawn_contact(pipe, pawn, hit, *origin, end, *direction, sweep_width, local_hit))
                 return accept_local(*player);
+            if (surface)
+            {
+                retain_local_hit(local_hit, line_hit, surface_hit);
+                return accept_local(*surface);
+            }
             return reject("sphere_empty");
         };
         sphere.inputs(area, pipe, pawn, *origin, end, false);
@@ -505,13 +552,11 @@ namespace
         channel->SetPropertyValueInContainer(data, 6);
         sphere.library->ProcessEvent(sphere.fn, data);
         U::FScriptArrayHelper contacted(hits, hits->ContainerPtrToValuePtr<void>(data));
-        if (contacted.Num() < 1) return local_contact ? find_local_player() : reject("sphere_empty");
+        if (contacted.Num() < 1) return local_contact ? local_fallback() : reject("sphere_empty");
         // Several hit components can belong to the same stock NPC, especially with armor and weapons equipped.
         if (contacted.Num() > (enemy ? 16 : max_stock_sweep_contacts)) return reject("sphere_bounds");
         U::UObject* first{};
         Vector point{};
-        auto* world = local_contact ? static_cast<U::AActor*>(pawn)->GetWorld() : nullptr;
-        auto* npc = local_contact ? find<U::UClass>(npc_class) : nullptr;
         for (int index = 0; index < contacted.Num(); ++index)
         {
             const auto* row = contacted.GetRawPtr(index);
@@ -521,27 +566,13 @@ namespace
             {
                 const bool overlap = hit.penetrating->GetPropertyValueInContainer(row);
                 if (!component && overlap) component = hit.component->GetPropertyValueInContainer(row).Get();
-                auto* target = live(component) ? component->GetOuterPrivate() : nullptr;
-                const bool prop_mesh = live(target) && object(target, STR("PropMesh")) == component;
-                const bool runtime_prop = runtime_props && prop_mesh && physics_prop_target(target) &&
-                    prop_motion::runtime_body(world, target, false) == component;
-                if (live(target) && target != pawn && (player_contact_id(target) ||
-                    (npc && target->IsA(npc) && boolean(target, STR("Alive"), true)) || placed_destructible(target, world) ||
-                    (prop_mesh && (runtime_prop || placed_physics_prop(target, world)))))
-                {
-                    const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
-                    if (impact)
+                const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
+                if (impact)
+                    if (auto qualified = qualify_local_hit(component, *impact, row))
                     {
-                        if (local_prop_hit && prop_mesh)
-                        {
-                            local_prop_hit->initialize(hit_entry);
-                            hit_entry->CopyCompleteValue(hit_entry->ContainerPtrToValuePtr<void>(
-                                local_prop_hit->values.data()), row);
-                        }
-                        return accept_local(TraceProof{*origin, *direction, *impact, component,
-                            hit.bone->GetPropertyValueInContainer(row), runtime_prop});
+                        retain_local_hit(local_hit, hit_entry, row);
+                        return accept_local(std::move(*qualified));
                     }
-                }
                 continue;
             }
             if (!component) return reject("sphere_contact");
@@ -556,7 +587,7 @@ namespace
                 point = *impact;
             }
         }
-        if (local_contact) return find_local_player();
+        if (local_contact) return local_fallback();
         if (refusal) *refusal = "ready";
         if (diagnostic) diagnostic->reason = "ready";
         return TraceProof{*origin, *direction, point, first};
@@ -817,6 +848,8 @@ namespace
     using DamageChannels = std::array<double, damage_channels.size()>;
 
     using GuestMeleeContact = melee::MeleeContact;
+    void play_melee_hit_effect(U::UObject* pawn, U::UObject* context, const void* authored_attack,
+        U::FStructProperty* hit, const void* impact, double knockback);
     void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact,
         std::string_view weapon_guid = {}, U::UObject* weapon_defaults = nullptr);
     static_assert(std::tuple_size_v<decltype(GuestMeleeContact::damage)> == damage_channels.size());
@@ -1680,18 +1713,31 @@ namespace
         attack.pipe = weapon;
         attack.animation = object(weapon, STR("As Melee Wep Anim BP"));
         attack.contact = frame.Node();
-        TraceBuffer prop_hit;
+        TraceBuffer local_hit;
         auto selected = stock_attack(attack, frame.Locals()) ?
             stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius,
-                local, resident, resident ? &prop_hit : nullptr) : std::nullopt;
+                local, resident, resident ? &local_hit : nullptr) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
         U::FWeakObjectPtr hit_actor, hit_body, unresolved_target;
         std::optional<U::FWeakObjectPtr> unresolved_prop_body;
-        if (selected)
+        const auto play_local_hit = [&] {
+            if (!selected || !resident || !resident_contacts.current() || !local_hit.count) return;
+            auto* hit = U::CastField<U::FStructProperty>(local_hit.constructed[0]);
+            auto* attack_arg = parameter<U::FStructProperty>(frame.Node(), STR("Attack"));
+            auto* type = find<U::UScriptStruct>(attack_path);
+            auto* force = field<U::FDoubleProperty>(type, knockback_name);
+            if (hit && type && attack_arg && attack_arg->GetStruct().Get() == type && force)
+            {
+                const auto* row = attack_arg->ContainerPtrToValuePtr<void>(frame.Locals());
+                play_melee_hit_effect(pawn, weapon, row, hit, hit->ContainerPtrToValuePtr<void>(local_hit.values.data()),
+                    force->GetPropertyValueInContainer(row));
+            }
+        };
+        if (selected && !selected->surface_only)
         {
             auto* receiver = selected->first->GetOuterPrivate();
-            if (prop_hit.count)
+            if (resident && physics_prop_target(receiver) && object(receiver, STR("PropMesh")) == selected->first)
             {
                 hit_actor = receiver;
                 hit_body = selected->first;
@@ -1731,6 +1777,7 @@ namespace
             // The reflected component is only valid in this call.
             selected->first = nullptr;
         }
+        play_local_hit();
         if (local && contact)
         {
             if (resident)
@@ -1747,13 +1794,10 @@ namespace
                     if (contact->identity.empty() || !resident_contact_room()) return;
                     resident_contacts.pending.push_back({++resident_contact_sequence, std::string{resident_guid}, *contact});
                 }
-                // Play the stock local contact even if reporting must wait for the prop reference.
-                if (auto* body = hit_body.Get(); body && hit_actor.Get() && prop_hit.count)
+                if (auto* body = hit_body.Get(); body && hit_actor.Get())
                 {
-                    auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
                     const auto force = ahead(Vector{}, contact->direction, contact->knockback);
                     prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body, selected->impact, force);
-                    reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
                 }
             }
             else
@@ -2550,8 +2594,14 @@ namespace
             const auto* row = charge->ContainerPtrToValuePtr<void>(definition);
             if (matches(row)) selected = row;
         }
-        if (!selected) return;
+        if (selected)
+            play_melee_hit_effect(pawn, still_equipped ? weapon : pawn, selected, hit, impact, report.knockback);
+    }
 
+    void play_melee_hit_effect(U::UObject* pawn, U::UObject* world_context, const void* authored_attack,
+        U::FStructProperty* hit, const void* impact, double knockback)
+    {
+        auto* type = find<U::UScriptStruct>(attack_path);
         auto* library = find<U::UObject>(effects_default);
         auto* call = find<U::UFunction>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:MeleeHitFX"));
         auto* attack = parameter<U::FStructProperty>(call, STR("Attack"));
@@ -2568,14 +2618,14 @@ namespace
         arguments.initialize(attack);
         arguments.initialize(result);
         auto* data = arguments.values.data();
-        attack->CopyCompleteValue(attack->ContainerPtrToValuePtr<void>(data), selected);
+        attack->CopyCompleteValue(attack->ContainerPtrToValuePtr<void>(data), authored_attack);
         result->CopyCompleteValue(result->ContainerPtrToValuePtr<void>(data), impact);
-        force->SetPropertyValueInContainer(data, report.knockback);
+        force->SetPropertyValueInContainer(data, knockback);
         // The stock graph publishes the normal material and impact cues. Its
         // FireStarter branch reads the shared GameInstance, so keep it off here.
         effects->SetPropertyValueInContainer(data, false);
         instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(data), pawn);
-        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), still_equipped ? weapon : pawn);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), world_context);
         library->ProcessEvent(call, data);
     }
 

@@ -408,10 +408,9 @@ const avatar::Descriptor* avatar::capture_host(const host_role::OrdinaryObservat
 {
     if (!U::IsInGameThreadRaw() || host.phase != census::Phase::hosting || !host_role::ordinary_active() ||
         !host.connection || host.connection->pawns.empty() || host.connection->map != host.map) return nullptr;
-    constexpr std::string_view slot_prefix = "SFCoop_";
-    const auto generation = host.generation.starts_with(slot_prefix) ?
-        host.generation.substr(slot_prefix.size()) : host.generation;
-    return capture(census::Seat::host, *host.connection, generation, visit, host.scope,
+    // A campaign created in this session has no committed save generation yet.
+    // Its qualified live campaign scope identifies the host appearance source.
+    return capture(census::Seat::host, *host.connection, host.scope, visit, host.scope,
         host.connection->pawns.front().save);
 }
 

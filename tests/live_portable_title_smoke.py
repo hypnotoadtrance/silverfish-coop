@@ -2091,14 +2091,22 @@ async def verify_observatory_tv(host: Seat, guest: Seat, pawn: str) -> dict:
     point = list(map(float, moved["ack"]["message"].split(",")))
     frame = await wait_resident_status(guest_run, lambda row:
         math.dist(row.get("game", {}).get("pawns", {}).get("local", {}).get("location", [0] * 3), point) < 70)
-    started = time.time()
-    await guest.bridge.command(fixture, "guest", "-", actor)
-    guest_toggle = await views(initial, require_screen=not initial)
-    receipt, = [row for row in await resident_events(guest_run, frame) if row["time_unix"] >= started
-                and row.get("native_stock_switch_interaction", {}).get("actor") == actor]
+
+    async def toggle_guest(expected):
+        started = time.time()
+        await guest.bridge.command(fixture, "guest", "-", actor)
+        screens = await views(expected)
+        receipt, = [row for row in await resident_events(guest_run, frame) if row["time_unix"] >= started
+                    and row.get("native_stock_switch_interaction", {}).get("actor") == actor]
+        return screens, receipt["elapsed_ms"]
+
+    guest_toggle, guest_receipt = await toggle_guest(initial)
+    guest_toggle_back, guest_receipt_back = await toggle_guest(not initial)
     assert campaign_save_hashes(host.campaign) == checkpoint
     return {"stock_observatory_tv": {"actor": actor, "initial_screens": before, "host_toggle_screens": host_toggle,
-                                     "guest_toggle_screens": guest_toggle, "guest_receipt_ms": receipt["elapsed_ms"]}}
+                                     "guest_toggle_screens": guest_toggle, "guest_receipt_ms": guest_receipt,
+                                     "guest_toggle_back_screens": guest_toggle_back,
+                                     "guest_receipt_back_ms": guest_receipt_back}}
 
 
 async def verify_warehouse_candle(host: Seat, guest: Seat, _pawn: str) -> dict:

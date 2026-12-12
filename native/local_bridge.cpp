@@ -3492,7 +3492,8 @@ namespace
                 if (auto* cache = track_resident_power(outcome->actor, outcome->streamed_occurrence))
                 {
                     auto row = resident_input_prefix("native-resident-stock-switch-press", visit, pawn);
-                    row.append(std::to_string(press->sequence)).append("\tstock-switch-state:");
+                    row.append(std::to_string(press->sequence)).append(outcome->linked_door
+                        ? "\tstock-linked-switch-state:" : "\tstock-switch-state:");
                     row.append(std::to_string(press->sequence)).append(outcome->state.powered ? ":1:" : ":0:");
                     append_status_field(row, outcome->actor);
                     row.push_back('\n');
@@ -9078,13 +9079,12 @@ namespace
                 if (const auto swing = split_fixed_fields<7>(text, '|'); swing && (*swing)[1] == "npc-melee")
                 {
                     const auto serial = unsigned_field((*swing)[0]);
-                    const auto npc = title_number<unsigned>((*swing)[2]);
                     const auto rate = title_number<double>((*swing)[4]);
                     const auto blend_in = title_number<double>((*swing)[5]);
                     const auto blend_out = title_number<double>((*swing)[6]);
-                    if (!hosting && serial && *serial && *serial < 1'000'000'000'000'000 && npc && rate && blend_in &&
+                    if (!hosting && serial && *serial && *serial < 1'000'000'000'000'000 && rate && blend_in &&
                         blend_out && silverfish::campaign_npc::offer_resident_melee(
-                            world, epoch, *npc, (*swing)[3], *rate, *blend_in, *blend_out))
+                            world, epoch, (*swing)[2], (*swing)[3], *rate, *blend_in, *blend_out))
                     {
                         if (!message.empty()) message.push_back(',');
                         message.append(std::format("{}:npc_melee", *serial));

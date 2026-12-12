@@ -212,10 +212,14 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resident_npc_swing_is_published_only_from_the_host_capture(self):
         clip = "/Frontier-Pack/Npcs/Swing.Swing"
-        captured = f"{self.area}\n9|npc-melee|17|{clip}|1.3|0.2|0.3\n".encode()
+        placed = f"{self.area}.{self.area.rsplit('/', 1)[-1]}:PersistentLevel.FriendlyGuard_7"
+        captured = (f"{self.area}\n9|npc-melee|17|{clip}|1.3|0.2|0.3\n"
+                    f"10|npc-melee|{placed}|{clip}|1|0.2|0.3\n"
+                    f"11|npc-melee|{placed}.Mesh|{clip}|1|0.2|0.3\n").encode()
         self.assertEqual(_captured(captured.decode()), (self.area, []))
         self.assertEqual(_captured(captured.decode(), resident=True),
-                         (self.area, [[9, "npc-melee", 17, clip, 1.3, .2, .3]]))
+                         (self.area, [[9, "npc-melee", 17, clip, 1.3, .2, .3],
+                                      [10, "npc-melee", placed, clip, 1., .2, .3]]))
         transport = Mock()
         game = {"state": "hosting", "map": self.area}
         host = SimpleNamespace(stopping=False, transitioning=False, zone_epoch=self.epoch, last_game=game,
@@ -225,8 +229,9 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
 
         async def arrivals(*, wake):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
-            forged = [1, "npc-melee", 42, clip, 1., .1, .2]
-            receive("peer", json.dumps([self.area, self.epoch, forged]).encode())
+            for serial, source in enumerate((42, placed), start=1):
+                forged = [serial, "npc-melee", source, clip, 1., .1, .2]
+                receive("peer", json.dumps([self.area, self.epoch, forged]).encode())
             yield None
 
         with patch("tools.silverfish.native_weapon_fire_view.network_ticks", arrivals), patch.object(
@@ -235,9 +240,23 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         transport.send_weapon_shots.assert_called_once()
         frames, allowed = transport.send_weapon_shots.call_args.args
         self.assertEqual([json.loads(frame) for frame in frames],
-                         [[self.area, self.epoch, [1, "npc-melee", 17, clip, 1.3, .2, .3]]])
+                         [[self.area, self.epoch, [1, "npc-melee", 17, clip, 1.3, .2, .3]],
+                          [self.area, self.epoch, [2, "npc-melee", placed, clip, 1., .2, .3]]])
         self.assertTrue(allowed("peer"))
         local.assert_not_awaited()
+
+        pawn, save = "Player_FP_C CurrentPawn", "2" * 32
+        game = {"state": "connected", "map": self.area, "pawns": {"local": {"name": pawn}}, "save_scope": save}
+        accepted = {"state": "connected", "map": self.area, "pawn": pawn, "ack": {"message": "2:npc_melee"}}
+        client = SimpleNamespace(command=AsyncMock(return_value=accepted))
+        control = Mock()
+        await Playback().sync(client, control, game, frames[1:], "3" * 32, resident_session=self.epoch)
+        client.command.assert_not_awaited()
+        await Playback().sync(client, control, game, frames[1:], self.epoch, resident_session=self.epoch)
+        client.command.assert_awaited_once_with(
+            RESIDENT_PLAY, self.area, self.epoch, f"{self.epoch}@{save}@{pawn}",
+            f"2|npc-melee|{placed}|{clip}|1.0|0.2|0.3", timeout=.15, update_status=False, skip_if_busy=True)
+        control.event.assert_called_once_with("native_npc_melee_received", serial=2, actor_id=placed, clip=clip)
 
     async def test_dream_use_reaches_observers_without_reusing_the_visit_serial(self):
         stardust = "/Game/Classes/Items/Artifacts/Art_DreamDust.Art_DreamDust_C"

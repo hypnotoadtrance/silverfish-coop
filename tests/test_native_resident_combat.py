@@ -889,6 +889,26 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dx")
             self.assertEqual([call.args[1][-2] for call in dispatch.await_args_list], [streamed, foreign, mixed])
 
+    async def test_native_combat_refusal_keeps_a_bounded_host_diagnostic(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        reason = "native_weapon_contact_target"
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=AsyncMock(return_value={"status": reason})),
+        ):
+            for sequence in (2, 3):
+                with self.assertRaisesRegex(combat.party.RuleError, reason):
+                    await state.apply(host, bridge, "peer", OWNER, OP, f"{SESSION}@{EPOCH}@{sequence}@{CONTACT}",
+                                      combat.CONTACT)
+        host.control.event.assert_called_once_with("native_combat_refused", retain_fault=True, character_id=OWNER,
+                                                    map=AREA, action=combat.CONTACT, sequence=2, reason=reason)
+
     async def test_unverified_melee_is_not_replayed_and_keeps_later_swings_available(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},

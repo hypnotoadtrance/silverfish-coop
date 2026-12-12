@@ -36,6 +36,7 @@ namespace silverfish::native_stock_power
         bool locally_applied{true};
         RC::Unreal::UObject* streamed_occurrence{};
         std::vector<LightPreview> lights;
+        bool linked_door{};
     };
 
     struct Result

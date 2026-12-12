@@ -16,7 +16,7 @@
     {
         U::FWeakObjectPtr actor, stock_montage;
         unsigned number{};
-        std::string path;
+        std::string authored, path;
         double rate{}, blend_in{}, blend_out{};
         Clock::time_point born;
     };
@@ -39,7 +39,7 @@
     bool local_swing_actor(U::UObject* actor, U::UWorld* world, Seat seat)
     {
         auto* base = find<U::UClass>(npc_base);
-        return exact_runtime_npc(actor, world, seat) && base && actor->IsA(base) &&
+        return exact_identity_npc(actor, world, seat) && base && actor->IsA(base) &&
             bool_field(actor, STR("bReplicates"), true) && bool_field(actor, STR("Alive"), true) &&
             bool_field(actor, STR("bActorIsBeingDestroyed"), false);
     }
@@ -129,15 +129,27 @@
 
     NpcSwingResult start_npc_swing(U::UWorld* world, const NpcSwing& cue, Clock::time_point now)
     {
-        const auto bound = identities.numbers.find(cue.number);
-        if (bound == identities.numbers.end()) return NpcSwingResult::wait;
-        auto* actor = bound->second;
-        const auto identity = identities.actors.find(actor);
-        if (identity == identities.actors.end() || !binding_live(identity->second, world))
-            return NpcSwingResult::wait;
-        if (!local_swing_actor(actor, world, Seat::Client) ||
-            corpse_pitch_index(static_cast<U::AActor*>(identity->second.marker.Get())->K2_GetActorRotation()) >= 0)
-            return NpcSwingResult::declined;
+        U::UObject* actor{};
+        if (!cue.authored.empty())
+        {
+            // Live placed NPCs have no runtime marker. Only resolve the exact
+            // placed actor in the current persistent or visible streaming level.
+            actor = silverfish::native_zone::find_level_actor(world, cue.authored);
+            if (!actor) return NpcSwingResult::wait;
+            if (!silverfish::campaign_npc::is_authored_stock_character_npc(actor)) return NpcSwingResult::declined;
+        }
+        else
+        {
+            const auto bound = identities.numbers.find(cue.number);
+            if (bound == identities.numbers.end()) return NpcSwingResult::wait;
+            actor = bound->second;
+            const auto identity = identities.actors.find(actor);
+            if (identity == identities.actors.end() || !binding_live(identity->second, world))
+                return NpcSwingResult::wait;
+            if (corpse_pitch_index(static_cast<U::AActor*>(identity->second.marker.Get())->K2_GetActorRotation()) >= 0)
+                return NpcSwingResult::declined;
+        }
+        if (!local_swing_actor(actor, world, Seat::Client)) return NpcSwingResult::declined;
         auto* clip = npc_swing_clip(actor, cue.path);
         auto* mesh = object(actor, STR("Mesh"));
         auto* animator = object(mesh, STR("AnimScriptInstance"));
@@ -215,12 +227,22 @@
     {
         auto* actor = cue.actor.Get();
         auto* montage = cue.stock_montage.Get();
-        const auto found = identities.actors.find(actor);
-        if (found == identities.actors.end() || !binding_live(found->second, world) ||
-            !local_swing_actor(actor, world, Seat::Host) || object(actor, STR("CurrentSlotAnimation")) != montage ||
+        if (!local_swing_actor(actor, world, Seat::Host) || object(actor, STR("CurrentSlotAnimation")) != montage ||
             !exact(montage, npc_montage)) return false;
+        std::string identity;
+        if (silverfish::campaign_npc::is_authored_stock_character_npc(actor))
+        {
+            identity = RC::to_utf8_string(actor->GetPathName());
+            if (silverfish::native_zone::find_level_actor(world, identity) != actor) return false;
+        }
+        else
+        {
+            const auto found = identities.actors.find(actor);
+            if (found == identities.actors.end() || !binding_live(found->second, world)) return false;
+            identity = std::to_string(found->second.number);
+        }
         const auto row = std::format("npc-melee|{}|{}|{:.4f}|{:.4f}|{:.4f}",
-            found->second.number, cue.path, cue.rate, cue.blend_in, cue.blend_out);
+            identity, cue.path, cue.rate, cue.blend_in, cue.blend_out);
         return silverfish::native_guest_primary_input::publish_resident_weapon_cue(
             silverfish::session_observation::world_package(world), row);
     }
@@ -258,7 +280,7 @@
         const auto first = blend_in->GetPropertyValueInContainer(frame.Locals());
         const auto last = blend_out->GetPropertyValueInContainer(frame.Locals());
         if (!valid_npc_swing(path, speed, first, last) || npc_swing_clip(actor, path) != clip) return;
-        NpcSwing cue{actor, montage, {}, std::move(path), speed, first, last, Clock::now()};
+        NpcSwing cue{actor, montage, {}, {}, std::move(path), speed, first, last, Clock::now()};
         if (!send_npc_swing(cue, world))
         {
             std::erase_if(host_swing_cues, [actor](const auto& pending) { return pending.actor.Get() == actor; });
@@ -285,8 +307,10 @@
             auto* montage = view.montage.Get();
             const auto position = std::chrono::duration<double>(now - view.born).count() * view.rate;
             const auto bound = identities.actors.find(actor);
-            const bool current = bound != identities.actors.end() && bound->second.number == view.number &&
-                binding_live(bound->second, world) && bool_field(actor, STR("Alive"), true) &&
+            const bool identity_matches = view.number
+                ? bound != identities.actors.end() && bound->second.number == view.number && binding_live(bound->second, world)
+                : silverfish::campaign_npc::is_authored_stock_character_npc(actor);
+            const bool current = identity_matches && local_swing_actor(actor, world, Seat::Client) &&
                 object(actor, STR("Mesh")) == mesh && object(mesh, STR("AnimScriptInstance")) == animator &&
                 npc_montage_flag(animator, montage, npc_montage_active) == true &&
                 npc_montage_flag(animator, montage, npc_montage_playing) == false;

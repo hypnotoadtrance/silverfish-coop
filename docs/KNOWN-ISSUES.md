@@ -10,6 +10,20 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 | Shared world | Check quest progress, props in streamed rooms, and travel recovery on Steam. Use matching content packs on every PC. Custom quest formats and scripts that directly change actors have partial coverage. |
 | Performance | Interaction delays, receive spikes, and visible frame pacing still need separate-PC measurements. [Timing capture](PLAYING-COOP.md#network-timing) |
 
+## rc-faa3d8d playtest
+
+A two-player Steam Public session on December 12 reached character creation and joined successfully. The host saw the guest's appearance and animations. Both players confirmed inventory and trading UI, lamp activation, and container lockpicking. Host-to-guest TV power and show selection worked, as did host-to-guest radio power.
+
+| Area | Report |
+| --- | --- |
+| Host avatar | The guest saw a default appearance and no worn items, held weapons, or animations from the host. |
+| High Jump | The guest selected three stacks. Early jumps appeared to snap down on their own screen despite looking higher to the host. The host checkpoint retained all three stacks. The guest reported normal jumping later in the session. |
+| Guest combat | Melee registered below the guest's cursor. Ordinary props and Friendly Fire lacked hit feedback. A large acid bottle moved locally and snapped back. A boar died locally and remained alive on the host until the host killed it. |
+| Shared world | Guest TV activation did not reach the host. The latched upstairs Crossroads Warehouse office door opened briefly and snapped closed for the guest. The guest's attack did not sync the Signal Jammer's destruction. |
+| NPC hostility | After the host attacked friendly Crossroads NPCs, they downed the host. The guest reported that those NPCs still appeared friendly from their own seat. |
+
+Milk Bites have no direct healing effect in the stock item profile. They restore food by default. [Stock item profile](../native/guest_meal_profiles.hpp)
+
 <a id="current-playtest-checks"></a>
 
 ## Next Steam retest

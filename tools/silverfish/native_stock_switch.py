@@ -40,6 +40,7 @@ TARGET = "stock-switch:"
 PROP_TARGET = "stock-prop-switch:"
 IGNITION_TARGET = "stock-switch-ignite:"
 OUTCOME_TARGET = "stock-switch-state:"
+LINKED_OUTCOME_TARGET = "stock-linked-switch-state:"
 _ACTOR = re.compile(r"[A-Za-z0-9_-]+_C (/[A-Za-z0-9_/-]+)\.([A-Za-z0-9_-]+):PersistentLevel\.[A-Za-z0-9_-]+")
 _LAMP_STATES = {"intact", "broken", "removed"}
 _TERMINAL_LAMP_STATES = {"broken", "removed"}
@@ -77,15 +78,24 @@ def input_target(value):
 
 
 def local_outcome(value):
-    if isinstance(value, str) and value.startswith(OUTCOME_TARGET):
-        serial, _, rest = value[len(OUTCOME_TARGET):].partition(":")
+    if isinstance(value, str) and value.startswith((OUTCOME_TARGET, LINKED_OUTCOME_TARGET)):
+        _, _, fields = value.partition(":")
+        serial, _, rest = fields.partition(":")
         power, _, actor = rest.partition(":")
         if re.fullmatch(r"[0-9]{1,16}", serial) and 0 < int(serial) < 2**53 and power in ("0", "1") and actor_package(actor):
             return actor, power, serial
     return None
 
 
+def linked_outcome(value):
+    if isinstance(value, str) and value.startswith(LINKED_OUTCOME_TARGET):
+        return local_outcome(value)
+    return None
+
+
 def independent_actor(target):
+    if linked_outcome(target):
+        return None
     if outcome := local_outcome(target):
         return outcome[0]
     if isinstance(target, str) and target.startswith((PROP_TARGET, IGNITION_TARGET)):

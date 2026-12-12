@@ -2748,6 +2748,67 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await worker
 
+    async def test_resident_latch_settles_before_a_later_hinge_press(self):
+        switch = service.native_stock_switch
+        area = CROSSROADS
+        level = f"{area}.CrossRoads_P:PersistentLevel."
+        latch = f"Custom-Latch_C {level}Custom-Latch_C_1"
+        hinge = f"Door_Wood_04_BP_C {level}Door_Wood_04_BP_C_2"
+        television = f"Prop_TV_01_C {level}Prop_TV_01_C_3"
+        pawn = f"Player_FP_C {level}Player_FP_C_4"
+        session, visit, save = (bit * 32 for bit in "abc")
+        scope = session, visit, area, pawn
+        identity = session, visit, save, area, pawn
+        doors = [(*identity, 21, native_stock_door.TARGET_PREFIX + hinge + "|open")]
+        power = [(identity, 20, f"{switch.LINKED_OUTCOME_TARGET}20:0:{latch}"),
+                 (identity, 22, f"{switch.OUTCOME_TARGET}22:1:{television}")]
+        latch_started, latch_settled, television_sent, door_sent = (asyncio.Event() for _ in range(4))
+
+        def drain(pending):
+            batch = pending.copy()
+            pending.clear()
+            return batch
+
+        async def action(action, operation, target):
+            if (action, target) == (switch.REPORT, latch + "@0"):
+                latch_started.set()
+                await latch_settled.wait()
+            elif (action, target) == (switch.REPORT, television + "@1"):
+                television_sent.set()
+            elif (action, target) == (native_stock_door.ACTION, hinge + "|open"):
+                self.assertTrue(latch_settled.is_set())
+                door_sent.set()
+            else:
+                self.fail(f"Unexpected control {action} {target}")
+            return {}
+
+        client = self.guest(AsyncMock())
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "state": "connected", "map": area,
+                            "save_scope": save, "pawns": {"local": {"name": pawn}}}
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.bridge.input_namespace = uuid.UUID(int=1)
+        client.bridge.stock_interaction_ready.return_value = False
+        client.bridge.stock_door_presses.side_effect = lambda: drain(doors)
+        client.bridge.resident_power_presses.side_effect = lambda: drain(power)
+        for field in ("resident_world_loot_presses", "resident_placed_pickup_presses", "resident_ladder_records",
+                      "resident_broker_presses", "resident_broker_offers", "resident_drop_inputs", "resident_drop_motion"):
+            getattr(client.bridge, field).return_value = []
+        client.gameplay_action = AsyncMock(side_effect=action)
+        worker = asyncio.create_task(client.run_stock_interactions())
+        try:
+            async with asyncio.timeout(1):
+                await latch_started.wait()
+                await television_sent.wait()
+                self.assertFalse(door_sent.is_set())
+                latch_settled.set()
+                await door_sent.wait()
+        finally:
+            latch_settled.set()
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+
     async def test_authored_pickups_bypass_older_input_with_bounded_per_source_requests(self):
         pickup = service.native_authored_pickup
         area, epoch, pawn = CROSSROADS, "a" * 32, "Player_FP_C guest"

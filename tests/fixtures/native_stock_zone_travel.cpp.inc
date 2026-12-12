@@ -158,9 +158,16 @@ namespace
             binding->SetObjectPropertyValue(property, nullptr);
             const auto pending = refresh_inventory_bootstrap_stats(pawn, save);
             binding->SetObjectPropertyValue(property, instance);
-            const auto restored = refresh_inventory_bootstrap_stats(pawn, save);
             if (pending != "guest_inventory_bootstrap_stats_not_ready") return "stock_jump_traits_accepted_early";
-            if (!restored.empty()) return std::string{restored};
+            const auto original_jump = velocity->GetPropertyValueInContainer(movement);
+            velocity->SetPropertyValueInContainer(movement, 0.0f);
+            const auto restored = refresh_inventory_bootstrap_stats(pawn, save);
+            const auto refreshed_jump = velocity->GetPropertyValueInContainer(movement);
+            if (!restored.empty() || !std::isfinite(refreshed_jump) || refreshed_jump <= 0.0f)
+            {
+                velocity->SetPropertyValueInContainer(movement, original_jump);
+                return restored.empty() ? "stock_jump_traits_did_not_refresh" : std::string{restored};
+            }
 
             const auto original_food = food->GetPropertyValueInContainer(save);
             food->SetPropertyValueInContainer(save, 100.);

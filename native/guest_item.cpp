@@ -2089,13 +2089,14 @@ namespace
             ? ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0))
             : *center;
         if (test(shifted, 120.0) || test(*center, 120.0)) return true;
-        if (!player && !stock_npc) return false;
 
         // A host-side obstruction or pose can hide a component the guest hit.
-        // The caller has already resolved the live combatant and friendly-fire rule.
+        // The caller already qualified the target and requires authored targets
+        // to be near the reported point before building this stock HitResult.
         namespace melee = silverfish::native_guest_melee;
-        auto* component = player ? melee::player_contact_capsule(target) : stock_owned_skeletal_mesh(target);
-        if (!component && stock_npc)
+        auto* component = player ? melee::player_contact_capsule(target)
+                                 : stock_npc ? stock_owned_skeletal_mesh(target) : nullptr;
+        if (!component && !player)
         {
             auto* primitive = find<Unreal::UClass>(STR("/Script/Engine.PrimitiveComponent"));
             auto* root = object(target, STR("RootComponent"));
@@ -2307,16 +2308,19 @@ namespace
         double after = health->GetPropertyValueInContainer(player ? owner : remaining);
         if (!std::isfinite(after) || !std::isfinite(call.total->GetPropertyValueInContainer(data)))
             return "mutation_unverified_guest_weapon_contact";
-        if (guest_defeat && after > 0.0)
+        if (!player && !environment_damage)
         {
-            if (settle_reported_npc_defeat(remaining, context.pawn, health, after)) return "defeated";
-            remaining = lifetime.Get();
-            if (!live(remaining)) return "defeated";
-            after = health->GetPropertyValueInContainer(remaining);
-            if (!std::isfinite(after)) return "mutation_unverified_guest_weapon_contact";
+            if (boolean(remaining, STR("Alive"), false)) return "defeated";
+            if (guest_defeat || after <= 0.0)
+            {
+                // DealDamage can report lethal Health before the stock death
+                // graph runs. Confirm the exact NPC is dead before issuing a receipt.
+                return settle_reported_npc_defeat(remaining, context.pawn, health, after) ? "defeated"
+                    : "mutation_unverified_guest_weapon_contact_death";
+            }
         }
-        if (after <= 0 || (environment_damage ? call.lethal->GetPropertyValueInContainer(data)
-                : player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
+        else if (after <= 0 || (environment_damage ? call.lethal->GetPropertyValueInContainer(data)
+                                                   : boolean(remaining, STR("Dead"), true)))
             return "defeated";
         if (prop_body && force_magnitude > 0 && props::projectile_body(context.world, remaining, true) == prop_body)
         {
@@ -8434,11 +8438,10 @@ std::string_view silverfish::native_guest_item::restore_inventory_selection(Unre
 
 std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stats(Unreal::UObject* pawn, Unreal::UObject* save)
 {
-    constexpr std::string_view wrong_owner = "guest_inventory_bootstrap_stats_owner";
     constexpr std::string_view bad_schema = "guest_inventory_bootstrap_stats_schema";
     constexpr std::string_view not_ready = "guest_inventory_bootstrap_stats_not_ready";
     Context context;
-    if (!bind_hydrated_inventory_owner(context, pawn, save)) return wrong_owner;
+    if (!bind_hydrated_inventory_owner(context, pawn, save)) return not_ready;
     Inventory inventory;
     if (!bind_inventory(context, inventory).empty()) return bad_schema;
     auto* defaults = pawn->GetClassPrivate()->GetClassDefaultObject().Get();
@@ -8446,8 +8449,12 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
     auto* torso = field<Unreal::FStructProperty>(pawn, STR("Armor_Struct"));
     auto* disguise = field<Unreal::FByteProperty>(pawn, STR("Disguise"));
     auto* carry = field<Unreal::FDoubleProperty>(pawn, STR("Inventory_CarryWeight"));
-    if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) || !head || !torso || !disguise || !carry)
-        return bad_schema;
+    auto* health = field<Unreal::FDoubleProperty>(save, STR("PlayerHealth"));
+    if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) || !head || !torso || !disguise ||
+        !carry || !health) return bad_schema;
+    const auto hp = health->GetPropertyValueInContainer(save);
+    if (!std::isfinite(hp)) return bad_schema;
+    if (hp <= 0.0) return not_ready;
 
     const bool helmet = inventory.row_class(inventory.helmet->ContainerPtrToValuePtr<void>(save)) != nullptr;
     const bool armor = inventory.row_class(inventory.armor->ContainerPtrToValuePtr<void>(save)) != nullptr;
@@ -8463,6 +8470,7 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
         const Unreal::TCHAR* path;
         const Unreal::TCHAR* name;
         bool needed;
+        bool requires_local_player{};
         Unreal::UFunction* function{};
     };
     std::array actions{
@@ -8477,6 +8485,9 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
         // Stock Calc_CarryWeight also recompiles passives and applies dynamic stats.
         Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"),
             STR("Calc_CarryWeight"), true},
+        // Run the stock jump calculation after the new save and passive cache are in place.
+        Refresh{pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Calc_JumpVelocity"),
+            STR("Calc_JumpVelocity"), true, true},
     };
     for (auto& action : actions)
     {
@@ -8502,8 +8513,9 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
     for (const auto& action : actions)
     {
         if (!action.function) continue;
+        if (action.requires_local_player && object(context.instance, STR("As Player FP")) != pawn) return not_ready;
         action.owner->ProcessEvent(action.function, nullptr);
-        if (!still_current()) return wrong_owner;
+        if (!still_current()) return not_ready;
         if (!instance_ready()) return not_ready;
     }
     // Calc_CarryWeight selects the local stock player before compiling passives.

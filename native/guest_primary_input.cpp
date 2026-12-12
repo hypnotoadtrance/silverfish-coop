@@ -2376,10 +2376,13 @@ namespace
             (sample.npc.checks_kill_credit && object_field(target, STR("LastDamagedMe")) != resident_shots.seat.pawn.Get())) return;
         auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
         auto* health = field<U::FDoubleProperty>(target, STR("Health"));
-        if (!alive || alive->GetPropertyValueInContainer(target) || !health) return;
+        if (!alive || !health) return;
         const auto after = health->GetPropertyValueInContainer(target);
-        if (!std::isfinite(after) || after < -maximum_contact_health ||
-            (sample.npc.checks_kill_credit && after > 0.)) return;
+        if (!std::isfinite(after) || after < -maximum_contact_health) return;
+        // The character damage graph writes Health and signals the death graph
+        // separately. Exact last-attacker credit and a depleted Health prove
+        // this hit even before the death graph clears Alive.
+        if (sample.npc.checks_kill_credit ? after > 0. : alive->GetPropertyValueInContainer(target)) return;
 
         // Some stock machines flip Alive inside Die without subtracting the lethal hit from Health.
         const FatalNpcOutcome outcome{sample.npc.before, after > 0. ? 0. : after};

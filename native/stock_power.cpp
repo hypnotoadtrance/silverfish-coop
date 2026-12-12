@@ -631,7 +631,7 @@ namespace
         return result->GetPropertyValueInContainer(&args);
     }
 
-    bool press_circuit(const Device& device, U::UObject* guest_pawn)
+    bool press_stock_control(const Device& device, U::UObject* guest_pawn)
     {
         auto* function = method(device, STR("SendInteractionToActor"), 2, 2 * sizeof(void*));
         auto* player = parameter<U::FObjectProperty>(function, STR("Player"), 0);
@@ -648,10 +648,10 @@ namespace
         return live(device.actor);
     }
 
-    bool settle_circuit(const Device& device, U::UObject* guest_pawn, bool desired)
+    bool settle_stock_control(const Device& device, U::UObject* guest_pawn, bool desired)
     {
         return state(device).powered == desired ||
-            (press_circuit(device, guest_pawn) && state(device).powered == desired);
+            (press_stock_control(device, guest_pawn) && state(device).powered == desired);
     }
 
     bool latch_can_toggle(const Device& device)
@@ -665,7 +665,7 @@ namespace
         if (!latch_can_toggle(device)) return false;
         if (desired) silverfish::native_loot_crate_input::observe_hinged_unlock_before_latch(world, device.latch_door);
         const U::FWeakObjectPtr target{device.latch_door};
-        return press_circuit(device, pawn) && target.Get() == device.latch_door &&
+        return press_stock_control(device, pawn) && target.Get() == device.latch_door &&
             object(device.actor, STR("Door")) == device.latch_door && state(device).powered == desired;
     }
 
@@ -1475,16 +1475,20 @@ namespace silverfish::native_stock_power
         if (!device || !device->hit || (hit != device->hit && hit != device->mesh) ||
             !stock_interaction(actor, *kind)) return {};
         const auto current = state(*device);
+        const bool focused = flag(seat.pawn, STR("CanInteract")) &&
+            object(seat.pawn, STR("InteractionTarget_Component")) == hit;
         if (kind->kind == Kind::door_latch)
         {
             // The latch's stock focus is its knob. Its placed root can be
             // farther away and does not constrain the stock interaction.
-            if (hit != device->hit || !flag(seat.pawn, STR("CanInteract")) ||
-                object(seat.pawn, STR("InteractionTarget_Component")) != hit ||
+            if (hit != device->hit || !focused ||
                 !latch_can_toggle(*device)) return {};
             return !current.powered;
         }
-        if (!native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
+        // Stock media uses the focused Box, including a screen mounted past
+        // the actor origin. Keep the range check for programmatic lamp focus.
+        if (kind->media() ? !focused : !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit))
+            return {};
         if (kind->kind == Kind::generator && current.powered) return {};
         if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
         if (kind->flame() && kind->kind != Kind::gas_lamp)
@@ -1546,13 +1550,14 @@ namespace silverfish::native_stock_power
                 // Run the stock local refusal when the exact control read an unpowered branch.
                 // The host can still accept the press if its branch changed before this snapshot.
                 if (has_power == false && !current.powered)
-                    press_circuit(*device, seat.pawn);
+                    press_stock_control(*device, seat.pawn);
                 return LocalOutcome{std::move(name), {true}, false, streamed_actor(seat, *device)};
             }
         }
         if (current.lamp == Lamp::broken ||
             !project(seat, *device, {*press.desired_power, current.lamp}, true).empty()) return {};
         LocalOutcome outcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
+        outcome.linked_door = device->latch_door != nullptr;
         if (device->profile->circuit() && device->profile->kind != Kind::interlock)
             outcome.lights = preview_wired_lights(seat, *device, *press.desired_power);
         return outcome;
@@ -1719,12 +1724,15 @@ namespace silverfish::native_stock_power
         if (!device->hit) return {{}, "stock_switch_not_interactive"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
         const auto kind = device->profile->kind;
+        if (kind == Kind::television && !flag(device->actor, STR("Working")))
+            return {{}, "stock_switch_device_unavailable"};
         if (kind == Kind::generator && !desired) return {{}, "stock_switch_generator_cannot_toggle_off"};
         if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
             return {{}, "stock_switch_requires_power"};
         const U::FWeakObjectPtr occurrence{device->actor};
         const bool applied = kind == Kind::door_latch ? settle_latch(seat.world, *device, guest_pawn, desired)
-            : (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
+            : (device->profile->circuit() || kind == Kind::generator || kind == Kind::television)
+                ? settle_stock_control(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied || occurrence.Get() != device->actor) return {{}, "stock_switch_toggle_unverified"};
         if (kind == Kind::door_latch && desired)

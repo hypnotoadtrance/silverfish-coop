@@ -10556,10 +10556,18 @@ class Client:
                 if resident:
                     inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
                               and not native_world_loot.target_parts(edge[1])]
+                    controls_in_order = []
                     for operation, target, sequence in self.resident_stock_door_inputs(scope, deferred_doors):
-                        inputs.append((operation, target))
+                        controls_in_order.append((sequence, operation, target))
                         door_sequences[operation] = sequence
-                    inputs.extend(self.resident_power_inputs(scope, deferred_power))
+                    for operation, target in self.resident_power_inputs(scope, deferred_power):
+                        if outcome := native_stock_switch.linked_outcome(target):
+                            controls_in_order.append((int(outcome[2]), operation, target))
+                        else:
+                            inputs.append((operation, target))
+                    # A latch and its hinge use the same native input sequence,
+                    # even though the mailbox reports them in separate lanes.
+                    inputs.extend((operation, target) for _, operation, target in sorted(controls_in_order))
                     inputs.extend(native_ladder.resident_inputs(self, scope, deferred_ladders))
                     inputs.extend(world_loot)
                     for identity, sequence, station in self.bridge.resident_broker_presses():
@@ -10616,7 +10624,8 @@ class Client:
                             continue
                         if native_ladder.target_parts(target):
                             queue = ladders
-                        elif native_stock_door.target_actor(target) or native_stock_switch.input_target(target):
+                        elif (native_stock_door.target_actor(target) or native_stock_switch.input_target(target)
+                              or native_stock_switch.linked_outcome(target)):
                             # Linked switches and door latches stay ordered together.
                             queue = controls
                         else:

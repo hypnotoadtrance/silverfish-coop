@@ -12,6 +12,7 @@
 #include "stock_prop_motion.hpp"
 #include "world_path.hpp"
 #include "weather_reflection.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -963,11 +964,6 @@ namespace
     bool current_npc_role(U::UObject* npc, U::UWorld* world, Seat seat)
     {
         return byte_field(npc, STR("Role")) == (seat == Seat::Host ? 3 : 1) && in_level(npc, world, true);
-    }
-
-    bool exact_runtime_npc(U::UObject* npc, U::UWorld* world, Seat seat)
-    {
-        return silverfish::campaign_npc::is_spawned_stock_npc(npc) && current_npc_role(npc, world, seat);
     }
 
     bool exact_identity_npc(U::UObject* npc, U::UWorld* world, Seat seat)
@@ -3484,15 +3480,30 @@ namespace silverfish::campaign_npc
         return actor && resident_corpse_number(world, actor) == number ? static_cast<U::AActor*>(actor) : nullptr;
     }
 
-    bool offer_resident_melee(U::UWorld* world, std::string_view visit, unsigned number,
+    bool offer_resident_melee(U::UWorld* world, std::string_view visit, std::string_view identity,
         std::string_view path, double rate, double blend_in, double blend_out)
     {
         if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
             identities.seat != Seat::Client || identities.visit != visit || !identity_current(world) ||
-            !number || number > identity_id_limit || !valid_npc_swing(path, rate, blend_in, blend_out)) return false;
+            identity.empty() || !valid_npc_swing(path, rate, blend_in, blend_out)) return false;
+        unsigned number{};
+        std::string_view authored;
+        if (identity.starts_with('/'))
+        {
+            if (!silverfish::world_path::level_actor(identity)) return false;
+            authored = identity;
+        }
+        else
+        {
+            const auto end = identity.data() + identity.size();
+            const auto parsed = std::from_chars(identity.data(), end, number);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !number || number > identity_id_limit) return false;
+        }
         const auto now = Clock::now();
-        NpcSwing cue{{}, {}, number, std::string{path}, rate, blend_in, blend_out, now};
-        std::erase_if(guest_swing_cues, [number](const auto& pending) { return pending.number == number; });
+        NpcSwing cue{{}, {}, number, std::string{authored}, std::string{path}, rate, blend_in, blend_out, now};
+        std::erase_if(guest_swing_cues, [&](const auto& pending) {
+            return pending.number == number && pending.authored == authored;
+        });
         const auto result = start_npc_swing(world, cue, now);
         if (result != NpcSwingResult::wait) return result == NpcSwingResult::shown;
         if (guest_swing_cues.size() >= npc_swing_limit) return false;
