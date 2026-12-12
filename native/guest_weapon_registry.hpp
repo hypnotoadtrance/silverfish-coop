@@ -8,6 +8,8 @@
 
 namespace silverfish::guest_weapon_profiles
 {
+    inline constexpr int max_take_ammo_rounds = 100;
+
     struct StockAmmo
     {
         int caliber;

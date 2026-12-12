@@ -6,7 +6,7 @@ import time
 import uuid
 
 from . import guest_weapon_profiles, native_guest_melee, native_inventory, party
-from .content_paths import actor_package, asset_name
+from .content_paths import actor_package, asset_name, item_class_name
 from .local_bridge import REPLY_RECOVERED, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 
 GUEST_ACTIONS = ("native-guest-weapon-inspect", "native-guest-weapon-equip", "native-guest-weapon-fire",
@@ -72,13 +72,16 @@ PROJECTILES_PER_ROUND = {
 }
 
 
-def reload_transfer(weapon: dict) -> tuple[str, ...]:
+def reload_transfer(weapon: dict, *, reflected_ammo=False) -> tuple[str, ...]:
+    def known_round(path):
+        return path in guest_weapon_profiles.AMMO_BY_PATH or reflected_ammo and item_class_name(path, 512)
+
     transfer = weapon.get("transfer")
     if not isinstance(transfer, str) or len(transfer) > 12800:
         raise ValueError("The stock reload transfer is unavailable")
     parts = transfer.split("@", 6)
     if (len(parts) < 3 or (parts[0], len(parts)) not in {("same", 3), ("switch", 7)}
-            or parts[1] not in guest_weapon_profiles.AMMO_BY_PATH or len(parts[2]) > 4096):
+            or not known_round(parts[1]) or len(parts[2]) > 4096):
         raise ValueError("The stock reload transfer has an unrecognized round")
     kind, ammo, rows, *previous = parts
     stacks = rows.split(";")
@@ -104,7 +107,7 @@ def reload_transfer(weapon: dict) -> tuple[str, ...]:
         raise ValueError("The stock reload transfer does not match the settled magazine")
     if kind == "switch":
         old_ammo, old_count, returned_guid, returned_row = previous
-        if (old_ammo not in guest_weapon_profiles.AMMO_BY_PATH or old_ammo == ammo or before != 0
+        if (not known_round(old_ammo) or old_ammo == ammo or before != 0
                 or not re.fullmatch(r"(?:0|[1-9][0-9]{0,3})", old_count) or int(old_count) > 4096):
             raise ValueError("The stock reload transfer has an invalid previous load")
         if old_count == "0":

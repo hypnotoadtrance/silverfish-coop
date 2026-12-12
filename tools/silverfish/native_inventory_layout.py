@@ -33,6 +33,8 @@ _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScra
 _RESIDENT_GUEST = "native_resident_guest_status"
 _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
 _PERSONAL_RETRY_DELAY = .75
+_PERSONAL_RECOVERY_SECONDS = 10.
+_PERSONAL_DEFERRED_RETRY_DELAY = 4.
 _EQUIPMENT_WAIT_SECONDS = 2.0
 _ROOM_CONTACT_RETRY_DELAY = .05
 _QUEST_TEMPLATE_ATTEMPTS = 3
@@ -41,7 +43,6 @@ _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
 ACCEPTED = {"applied", "already-applied"}
 _RETRYABLE = {
-    # The host rejects an outdated queue snapshot before any stock mutation.
     "game_snapshot_unavailable", "game_connection_unavailable", "native_actions_busy", "guest_not_active",
     "native_inventory_layout_host_unavailable", "native_inventory_layout_owner_unavailable",
     "native_inventory_layout_owner", "native_inventory_layout_reply_unavailable",
@@ -58,6 +59,10 @@ _RETRYABLE = {
     "stock_dialogue_reply_unavailable", "stock_dialogue_scope_unavailable",
     "native_board_bridge_busy", "native_board_contract_pending",
     "native_sealed_package_owner_unavailable", "native_sealed_package_reply_unavailable",
+}
+_UNSUBMITTED_RETRIES = {
+    "game_snapshot_unavailable", "game_connection_unavailable", "native_actions_busy", "guest_not_active",
+    "native_melee_contact_owner_unavailable",
 }
 
 
@@ -179,6 +184,8 @@ class PersonalInput:
     journal_note: ClassVar[bool] = False
     quest_activation: ClassVar[bool] = False
     template_wait: ClassVar[str | None] = None
+    combat_lane: ClassVar[str | None] = None
+    expires_unsubmitted: ClassVar[str | None] = None
     scope: tuple[str, str, str, str, str]
     sequence: int
     body: str
@@ -191,6 +198,10 @@ class PersonalInput:
     @property
     def required_equipment(self) -> str | None:
         return None
+
+    @property
+    def combat_items(self) -> tuple[str, ...]:
+        return ()
 
     @property
     def target(self) -> str:
@@ -342,21 +353,30 @@ class HostLayouts:
                 host.stopping = True
 
 
+@dataclass
+class PersonalReportAttempt:
+    queued_at: float
+    retry_at: float = 0.
+    reason: str = ""
+    could_have_applied: bool = False
+    deferred: bool = False
+    template_attempts: int = 0
+    waiting_for_template: bool = False
+    equipment_until: float = 0.
+    projection: dict | None = None
+
+
 class GuestPersonalActions:
-    """Relay stock results in order and let inventory proceed during a known quest table wait."""
+    """Keep dependent stock reports ordered while independent combat lanes can retry separately."""
 
     def __init__(self):
         self.scope = None
         self.pending = deque()
         self.task = None
-        self.pending_projection = None
+        self._running = None
+        self._attempts = {}
         self.last_sequences = {}
-        self.next_retry = 0.0
-        self.quest_template_attempts = 0
-        self._waiting_for_template = False
-        self._bypass = None
-        self._bypass_retry_at = 0.0
-        self._equipment_wait = None
+        self._template_bypass = None
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -373,33 +393,29 @@ class GuestPersonalActions:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
-            self.task = None
-        self.pending.clear()
-        self.pending_projection = None
-        self.scope = None
-        self.last_sequences.clear()
-        self.next_retry = 0.0
-        self.quest_template_attempts = 0
-        self._waiting_for_template = False
-        self._bypass = None
-        self._bypass_retry_at = 0.0
-        self._equipment_wait = None
-        self.health_after = 0
-        self.last_vitals_use = 0
+        self.__init__()
 
     @property
     def inventory_pending(self) -> bool:
-        if self._waiting_for_template:
-            return any(not record.affects_quest_journal for record in self.pending)
-        return bool(self.pending)
+        if not self.pending:
+            return False
+        first = self._attempts.get(self.pending[0])
+        return (first is None or not first.waiting_for_template
+                or any(not record.affects_quest_journal for record in self.pending))
 
     def permits_equipment_selection(self, client, guid: str) -> bool:
         if not self.inventory_pending:
             return True
-        record = self._bypass or self.pending[0]
-        return record.required_equipment == guid and self.current_scope(client) == record.scope
+        first = self._template_bypass or self.pending[0]
+        if first.required_equipment == guid and self.current_scope(client) == first.scope:
+            return True
+        if first is self.pending[0] and first.combat_lane is not None:
+            return any(record.required_equipment == guid and self.current_scope(client) == record.scope
+                       and self._attempts[record].reason == "stock_guest_dig_equipment_changed"
+                       for record in self._combat_candidates() if record in self._attempts)
+        return False
 
-    def _waiting_for_equipment(self, client, record: PersonalInput) -> bool:
+    def _waiting_for_equipment(self, client, record: PersonalInput, attempt: PersonalReportAttempt) -> bool:
         if not record.required_equipment or self.current_scope(client) != record.scope:
             return False
         selection = client.last_game.get("native_guest_equipment_selection", {})
@@ -407,21 +423,44 @@ class GuestPersonalActions:
                 *record.scope[3:], record.required_equipment):
             return False
         now = time.monotonic()
-        if self._equipment_wait is None or self._equipment_wait[0] is not record:
-            self._equipment_wait = record, now + _EQUIPMENT_WAIT_SECONDS
-        return now < self._equipment_wait[1]
+        if not attempt.equipment_until:
+            attempt.equipment_until = now + _EQUIPMENT_WAIT_SECONDS
+        return now < attempt.equipment_until
+
+    def _attempt(self, record):
+        attempt = self._attempts.get(record)
+        if attempt is None:
+            attempt = self._attempts[record] = PersonalReportAttempt(time.monotonic())
+        return attempt
+
+    def _combat_candidates(self):
+        # The host and native bridge keep a sequence high-water mark for each
+        # combat lane. Inventory or journal work is a fence because it may
+        # affect items, equipment, or quest progress in more than one lane.
+        lanes, items = set(), set()
+        for record in self.pending:
+            lane = record.combat_lane
+            if lane is None:
+                return
+            touched = record.combat_items
+            if lane not in lanes and items.isdisjoint(touched):
+                yield record
+            lanes.add(lane)
+            items.update(touched)
 
     def _next_report(self, now):
-        # Finish an independent report before resuming the original queue.
-        # In particular, a later turn-in may depend on this inventory change.
-        if self._bypass is not None:
-            return self._bypass if now >= self._bypass_retry_at else None
-        if now >= self.next_retry:
-            return self.pending[0]
-        if self._waiting_for_template:
-            self._bypass = next((record for record in self.pending if not record.affects_quest_journal), None)
-            return self._bypass
-        return None
+        if self._template_bypass is not None:
+            # A later turn-in can depend on the inventory change already sent.
+            return self._template_bypass if self._attempt(self._template_bypass).retry_at <= now else None
+        first = self.pending[0]
+        attempt = self._attempt(first)
+        if attempt.retry_at <= now:
+            return first
+        if attempt.waiting_for_template:
+            self._template_bypass = next((record for record in self.pending if not record.affects_quest_journal), None)
+            return self._template_bypass
+        return next((record for record in self._combat_candidates()
+                     if self._attempt(record).retry_at <= now), None)
 
     async def poll(self, client, active: bool) -> bool:
         scope = self.current_scope(client) if active else None
@@ -433,25 +472,24 @@ class GuestPersonalActions:
         if self.task is not None and self.task.done():
             retry = self.task.result()
             self.task = None
+            finished, self._running = self._running, None
             if not retry:
-                if self._bypass is not None:
-                    self.pending.remove(self._bypass)
-                    self._bypass = None
-                    self._bypass_retry_at = 0.0
-                else:
-                    self.pending.popleft()
-                    self.next_retry = 0.0
-                    self.quest_template_attempts = 0
+                self.pending.remove(finished)
+                self._attempts.pop(finished, None)
+                if finished is self._template_bypass:
+                    self._template_bypass = None
         room = _PERSONAL_BACKLOG_LIMIT - len(self.pending)
         if room:
             # A delayed receipt must not leave personal inputs clogging the shared native queue.
             for record in client.bridge.resident_personal_inputs(limit=room):
                 if record.scope == scope and record.sequence > self.last_sequences.get(record.action, 0):
                     self.pending.append(record)
+                    self._attempt(record)
                     self.last_sequences[record.action] = record.sequence
                     if record.affects_health and record.action == "native-resident-personal-consumable":
                         self.last_vitals_use = record.sequence
         if self.task is None and self.pending and (record := self._next_report(time.monotonic())) is not None:
+            self._running = record
             self.task = asyncio.create_task(self._send_with_backoff(client, record))
             self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())
         return bool(self.pending)
@@ -468,11 +506,17 @@ class GuestPersonalActions:
                     if not pending and native.get("native_resident_consumable_waiting") is not True:
                         break
                     if self.task is None:
-                        deadline = self._bypass_retry_at if self._bypass is not None else self.next_retry
-                        await asyncio.sleep(max(.02, deadline - time.monotonic()))
+                        now = time.monotonic()
+                        deadline = min((attempt.retry_at for attempt in self._attempts.values()
+                                        if attempt.retry_at > now), default=now)
+                        await asyncio.sleep(max(.02, min(.15, deadline - now)))
                     else:
                         await asyncio.shield(self.task)
         except TimeoutError as error:
+            if self.pending:
+                record = self.pending[0]
+                client.control.event("native_personal_checkpoint_pending", action=record.action,
+                                     sequence=record.sequence, reason=self._attempt(record).reason)
             raise party.RuleError("native_personal_inventory_checkpoint_pending") from error
 
     def can_project_health(self, frame) -> bool:
@@ -482,46 +526,59 @@ class GuestPersonalActions:
                 and frame["sequence"] > self.health_after)
 
     async def _send_with_backoff(self, client, record: PersonalInput) -> bool:
+        attempt = self._attempt(record)
         retry = await self._send(client, record)
-        if retry:
-            # The game may suspend polling until the connection is ready again.
-            bypass = record is self._bypass
-            previous = self._bypass_retry_at if bypass else self.next_retry
-            delay = retry
+        if not retry:
+            return False
+        now = time.monotonic()
+        delay = (_PERSONAL_RETRY_DELAY if attempt.retry_at else record.first_retry_delay) if retry is True else retry
+        if now - attempt.queued_at >= _PERSONAL_RECOVERY_SECONDS:
+            if record.expires_unsubmitted == attempt.reason and not attempt.could_have_applied:
+                client.control.event(f"{record.event}_retry_expired", sequence=record.sequence,
+                                     operation_id=record.operation(client.bridge.input_namespace), reason=attempt.reason)
+                return False
+            if not attempt.deferred:
+                client.control.event(f"{record.event}_recovery_deferred", sequence=record.sequence,
+                                     operation_id=record.operation(client.bridge.input_namespace), reason=attempt.reason)
+                attempt.deferred = True
+            # Preserve the exact operation and any confirmed proof for recovery.
+            # Room waits have a short host deadline and still need their next tick.
             if retry is True:
-                delay = _PERSONAL_RETRY_DELAY if previous else record.first_retry_delay
-            deadline = time.monotonic() + delay
-            if bypass:
-                self._bypass_retry_at = deadline
-            else:
-                self.next_retry = deadline
-        return bool(retry)
+                delay = _PERSONAL_DEFERRED_RETRY_DELAY
+        attempt.retry_at = now + delay
+        return True
 
     async def _send(self, client, record: PersonalInput) -> bool | float:
+        attempt = self._attempt(record)
         if self.current_scope(client) != record.scope:
+            attempt.reason = "native_personal_scope_unavailable"
             return True
-        if record is not self._bypass:
-            self._waiting_for_template = False
+        attempt.waiting_for_template = False
         operation = record.operation(client.bridge.input_namespace)
-        if self.pending_projection is not None and self.pending_projection[0] is record:
-            return await self._finish(client, record, operation, self.pending_projection[1])
+        if attempt.projection is not None:
+            return await self._finish(client, record, operation, attempt.projection, attempt)
         try:
             reply = await client.gameplay_action(record.action, operation, record.target)
-        except OSError:
+        except OSError as error:
+            attempt.reason = str(error)[:160] or "native_personal_reply_unavailable"
+            attempt.could_have_applied = True
             return True
         except (RuntimeError, ValueError) as error:
             reason = str(error)
+            attempt.reason = reason[:160]
             if reason == "native_weapon_contact_room_pending":
                 # Retry at the network tick interval while the host's room wait is active.
+                attempt.could_have_applied = True
                 return _ROOM_CONTACT_RETRY_DELAY
             if reason in _RETRYABLE or (reason == "stock_guest_dig_equipment_changed"
-                                        and self._waiting_for_equipment(client, record)):
+                                        and self._waiting_for_equipment(client, record, attempt)):
+                attempt.could_have_applied |= reason not in _UNSUBMITTED_RETRIES
                 return True
             if reason == record.template_wait:
-                self.quest_template_attempts += 1
-                if self.quest_template_attempts < _QUEST_TEMPLATE_ATTEMPTS:
+                attempt.template_attempts += 1
+                if attempt.template_attempts < _QUEST_TEMPLATE_ATTEMPTS:
                     # The host definitively declined before changing the journal.
-                    self._waiting_for_template = True
+                    attempt.waiting_for_template = True
                     return True
             if record.affects_quest_journal:
                 client.stock_quest_journal.applied = None
@@ -530,25 +587,31 @@ class GuestPersonalActions:
             client.control.event(f"{record.event}_rejected", sequence=record.sequence,
                                  operation_id=operation, reason=reason[:160])
             return False
+        attempt.could_have_applied = True
         if self.current_scope(client) != record.scope:
+            attempt.reason = "native_personal_scope_unavailable"
             return True
-        proof = reply.get(record.result_key, {})
+        proof = reply.get(record.result_key) if isinstance(reply, dict) else None
         if not record.verifies(proof, client.invite["character_id"], operation):
-            client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
-                                 operation_id=operation)
+            if attempt.reason != "native_personal_receipt_invalid":
+                client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
+                                     operation_id=operation)
+            attempt.reason = "native_personal_receipt_invalid"
             return True
-        return await self._finish(client, record, operation, proof)
+        return await self._finish(client, record, operation, proof, attempt)
 
-    async def _finish(self, client, record: PersonalInput, operation: str, proof: dict) -> bool:
+    async def _finish(self, client, record: PersonalInput, operation: str, proof: dict,
+                      attempt: PersonalReportAttempt) -> bool:
         if project := getattr(record, "project", None):
             try:
                 await project(client, proof)
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError) as error:
                 # The host already confirmed this operation. Retry the local
                 # projection in the same visit without another network request.
-                self.pending_projection = record, proof
+                attempt.projection = proof
+                attempt.reason = str(error)[:160] or "native_personal_projection_unavailable"
                 return True
-            self.pending_projection = None
+            attempt.projection = None
             if self.current_scope(client) != record.scope:
                 return True
         if record.affects_health:

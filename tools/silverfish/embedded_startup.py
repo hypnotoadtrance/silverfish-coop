@@ -351,7 +351,8 @@ async def _run_qualified(startup, work, directory, bridge, role, nonce, headless
             runtime.verify_installed_lua(work, argv=startup.argv)
         saved, _ = _qualify(startup, work, directory, role, required)
         resident = {"title": _resident_unified, "host": _resident_host, "client": _resident_join}[role]
-        await resident(work, directory, bridge, saved, headless)
+        with runtime.prewarm_foreground_stock(work):
+            await resident(work, directory, bridge, saved, headless)
         return
 
     if role == "title":
@@ -470,6 +471,8 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
 
         async def start():
             nonlocal engine
+            if not await runtime.network_stock_ready():
+                raise ValueError(runtime.STOCK_MISMATCH_MESSAGE)
             private = runtime.spare_udp_port()
             if private == port:
                 private = runtime.spare_udp_port()

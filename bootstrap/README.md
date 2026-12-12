@@ -6,7 +6,11 @@ Close Project Silverfish. In Steam, choose **Manage → Browse local files**. Co
 
 Launch the game through Steam after extraction. The first screen offers **Singleplayer** and **Multiplayer**. Choose **Host** to create or load a campaign. Guests can accept a Steam invite, choose **Public Steam Lobbies**, or use **Join by Direct IP**. Maintainers build this ZIP with `python -m bootstrap.resident_drop`. [Steam play instructions](../docs/PLAYING-COOP.md#steam-relay-trial) · [Release build instructions](../docs/RELEASING.md)
 
-An overwrite preserves your co-op workspace and any existing `resident-install.json` settings. The bundled add-on uses the versioned runtime directory that matches its manifest pin, so an older runtime can coexist on disk. If you previously enabled the F7 prototype, disable only `SilverfishCoopBootstrap` in `SilverFish/Binaries/Win64/ue4ss/Mods/mods.txt`. If that module has its own `enabled.txt` marker, rename the marker to `disabled-by-upgrade.txt` before launching. [Older installed-layout upgrade fixture](../tests/live_portable_title_smoke.py)
+### Update an older installation
+
+1. Open `SilverFish/Binaries/Win64/ue4ss/Mods`. In `mods.txt`, set `SilverfishCoop` and `SilverfishCoopBootstrap` to `0` if listed. Remove or rename `enabled.txt` in either of those two old module directories if present.
+2. If `SilverfishCoopEmbeddedRuntime` contains `resident-install.json` or `resident-native-only.json`, move both earlier descriptors out of that directory. The bundled add-on selects its own versioned runtime directory. Older runtime folders can stay on disk.
+3. Keep the existing co-op save workspace. The current build opens `%LOCALAPPDATA%\SilverfishCoop\Resident` and leaves any earlier custom workspace on disk. Start Project Silverfish through Steam.
 
 ## Maintainer setup for test layouts
 
@@ -32,9 +36,7 @@ Use `-SilverfishCoopIsolated -RenderOffScreen -NoSteam` and the exact private `-
 
 Use `--native-foreground --steam-api <pinned steam_api64.dll>` with `python -m bootstrap.resident_drop` to build the Lua-free foreground variant. The ZIP uses the portable C++ title startup and the existing Steam worker. It checks the exact executable, native add-ons, startup descriptors, and Steam DLL before starting the co-op title. Both seats need the same foreground package.
 
-Disable the older `SilverfishCoop` and `SilverfishCoopBootstrap` UE4SS modules before launching, including any `enabled.txt` markers in those directories. Move any previous `resident-install.json` or `resident-native-only.json` out of `SilverfishCoopEmbeddedRuntime`. Launch through Steam as usual. The host can choose **Invite Steam Friends** from the pause menu. The group has joined by invite and through Public lobbies. The current password flow, invite after a cancelled Public join, and rejoin after a guest crash need a two-account retest. [Steam setup](../docs/PLAYING-COOP.md#steam-relay-trial)
-
-Foreground startup uses `%LOCALAPPDATA%\SilverfishCoop\Resident`. A default installation can continue using that workspace. If the earlier descriptor selected a custom workspace, keep that folder. The foreground version opens the default path until you move the campaign data there.
+The host can choose **Invite Steam Friends** from the pause menu. See the current playtest checklist for Steam checks that still need multiple accounts. [Upgrade steps](#update-an-older-installation) · [Steam setup](../docs/PLAYING-COOP.md#steam-relay-trial) · [Current playtest checks](../docs/KNOWN-ISSUES.md#current-playtest-checks)
 
 ## Historical F7 coordinator fixtures
 

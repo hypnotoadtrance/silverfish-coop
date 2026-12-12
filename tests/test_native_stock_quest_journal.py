@@ -917,12 +917,12 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 host_bridge.command.assert_not_awaited()
                 host.last_game[journal.PHOTO_VISIT] = PHOTO_NATIVE_VISIT
                 self.assertTrue(await relay.poll(client, True))
-                relay.next_retry = 0.
+                relay._attempt(record).retry_at = 0.
                 self.assertTrue(await relay.poll(client, True))
                 self.assertTrue(await relay.task)
                 self.assertEqual(host_bridge.command.await_count, 1)
                 self.assertTrue(await relay.poll(client, True))
-                relay.next_retry = 0.
+                relay._attempt(record).retry_at = 0.
                 self.assertTrue(await relay.poll(client, True))
                 self.assertFalse(await relay.task)
                 self.assertFalse(await relay.poll(client, True))
@@ -961,7 +961,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                     gameplay_action=AsyncMock(side_effect=deliver),
                 )
                 for index, outcome in enumerate(outcomes, start=1):
-                    relay.next_retry = 0.
+                    relay._attempt(record).retry_at = 0.
                     self.assertTrue(await relay.poll(client, True))
                     retry = index < len(outcomes)
                     self.assertIs(await relay.task, retry)
@@ -972,7 +972,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await relay.poll(client, True))
 
                 self.assertFalse(await relay.poll(client, True))
-                self.assertEqual(relay.quest_template_attempts, 0)
+                self.assertNotIn(record, relay._attempts)
                 operation = record.operation(UUID(CHARACTER))
                 expected = call(journal.DIALOGUE, PHOTO_MAP, operation, record.body, *PHOTO_BINDING,
                                 timeout=2, update_status=False)

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from tools.silverfish import runtime, service
 from tools.silverfish.steam_session import STEAM_DLL, STEAM_DLL_SHA256
 
-from . import install_stage, install_stock, release_bundle, release_setup as layout, resident_boot_config
+from . import install_stage, install_stock, release_bundle, release_setup as layout, resident_boot_config, resident_install
 from .resident_install import _GAME_BUILD
 
 
@@ -29,6 +29,8 @@ _SCRIPT_SOURCE = "mod/SilverfishCoop/Scripts/"
 _SOURCE_ONLY_SCRIPTS = {"authored_loot_registry.lua", "native_host_save_source.lua", "native_roster_source.lua"}
 _RUNTIME_SOURCE = layout.RUNTIME + "/"
 _RUNTIME_MANIFEST = _RUNTIME_SOURCE + install_stage.MANIFEST
+_RELEASE_NATIVE_CONFIG = "Game__Shipping__Win64"
+_PROVENANCE_PREFIX = b"SilverfishReleaseProvenanceV1|"
 _REQUIRED_GAMEPLAY_BINDINGS = (
     "SilverfishStageNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
     "SilverfishBeginNativeResidentGuest", "SilverfishReturnNativeResidentGuest", "SilverfishFinishNativeResidentGuest",
@@ -59,9 +61,7 @@ _START = r"""Project Silverfish Co-op | Windows co-op trial {version}
    select Manage > Browse local files. This opens the folder with SilverFish.exe.
 2. Copy the SilverFish folder from this ZIP into the open game folder.
    Merge it with the existing SilverFish folder and replace the mod
-   files when Windows asks. Use the same steps for future updates.
-   If you previously enabled the F7 prototype, disable its
-   SilverfishCoopBootstrap module in UE4SS before launching.
+   files when Windows asks. Use the same steps for future updates.{upgrade}
 3. Launch the game through Steam and choose Multiplayer. Choose Host to
    start or load a campaign, or Join by Direct IP to enter the host's IP,
    UDP port, and password if the host uses one.
@@ -105,13 +105,19 @@ Use -SilverfishCoopIsolated -RenderOffScreen -NoSteam and the configured
 private -userdir to start the replica. Both local seats need this package.
 """
 _FOREGROUND_NATIVE = """Development trial with native gameplay and no co-op Lua module.
-If updating a previous co-op build, open SilverFish/Binaries/Win64/ue4ss/Mods.
-Disable SilverfishCoop and SilverfishCoopBootstrap in mods.txt and remove
-either module's enabled.txt if present. Move any earlier resident-install.json
-or resident-native-only.json out of SilverfishCoopEmbeddedRuntime.
-The default co-op workspace stays in place. If you had a custom workspace,
-the new build uses the default path and leaves the custom folder on disk.
 """
+_FOREGROUND_UPGRADE = """
+   If updating a previous co-op build, open SilverFish/Binaries/Win64/ue4ss/Mods.
+   Set SilverfishCoop and SilverfishCoopBootstrap to 0 in mods.txt if listed.
+   Remove either old module's enabled.txt marker if present. Move any previous
+   resident-install.json or resident-native-only.json out of
+   SilverfishCoopEmbeddedRuntime. Keep your co-op save workspace. The current
+   build uses the default path and leaves any custom workspace on disk.
+""".rstrip()
+_LUA_UPGRADE = """
+   If you previously enabled the F7 prototype, disable its
+   SilverfishCoopBootstrap module in UE4SS before launching.
+""".rstrip()
 _UPDATE = ("This archive is for a game with the supported UE4SS v4.0.0 loader\n"
            "already in place. For a first install, use the matching archive\n"
            "that includes UE4SS.")
@@ -128,6 +134,12 @@ def _shipping_hash(shipping: Path) -> str:
     if digest != _SHIPPING_SHA256:
         raise ValueError("Shipping.exe does not match the qualified Project Silverfish build")
     return digest
+
+
+def _verify_native_revision(image: bytes, component: str, revision: str) -> None:
+    expected = _PROVENANCE_PREFIX + f"{component}|{_RELEASE_NATIVE_CONFIG}|{revision}".encode("ascii") + b"\0"
+    if image.count(_PROVENANCE_PREFIX) != 1 or expected not in image:
+        raise ValueError(f"The {component} DLL was not built from this release commit and configuration")
 
 
 def _features(work: Path, stage: dict, payload: dict[Path, bytes], loader: bytes,
@@ -200,12 +212,20 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     def absolute(path: Path) -> Path:
         return Path(os.path.abspath(path))
 
-    shipping_sha = _shipping_hash(absolute(shipping))
+    shipping = absolute(shipping)
+    shipping_sha = _shipping_hash(shipping)
+    game_build = _GAME_BUILD
+    if native_foreground:
+        depth = len(runtime.SHIPPING.parts)
+        if Path(*shipping.parts[-depth:]) != runtime.SHIPPING:
+            raise ValueError("Select the stock Shipping.exe in its qualified Steam game layout")
+        game_build = resident_install._game_build(shipping.parents[depth - 1])
     fixed_sources = layout.GAMEPLAY_SOURCES
     if lua_free:
         fixed_sources = frozenset(name for name in fixed_sources if not name.startswith(_SCRIPT_SOURCE))
     sources = release_bundle._sources(release_bundle.REPO, revision, fixed_sources=fixed_sources, include_lua=not lua_free)
-    package, embedded = release_bundle._runtime(absolute(embedded_runtime), absolute(embedded_addon), sources)
+    package, embedded = release_bundle._runtime(absolute(embedded_runtime), absolute(embedded_addon), sources,
+                                               revision=revision)
     startup = resident_boot_config.DESCRIPTOR if native_only else _PORTABLE
     if startup.encode("utf-16-le") not in embedded:
         mode = "the explicit installed startup" if native_only else "portable startup"
@@ -214,6 +234,9 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     runtime_folder = _EMBEDDED / ("runtime" if native_only else f"runtime-{manifest_sha[:16]}")
     gameplay = release_bundle._read(absolute(cpp_addon), layout.FILE_LIMIT)
     release_bundle._pe(gameplay, dll=True, name="gameplay add-on")
+    if native_foreground:
+        _verify_native_revision(gameplay, "gameplay", revision)
+        _verify_native_revision(embedded, "embedded", revision)
     bindings = _REQUIRED_GAMEPLAY_BINDINGS + (_FOREGROUND_BINDINGS if native_foreground else ())
     missing = [name for name in bindings if name.encode("ascii") + b"\0" not in gameplay]
     if missing:
@@ -238,7 +261,7 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         if name.startswith(_SCRIPT_SOURCE) and name.removeprefix(_SCRIPT_SOURCE) not in _SOURCE_ONLY_SCRIPTS
     }
     stage = {
-        "schema": 1, "game_build": _GAME_BUILD, "stock_files": 1 + len(runtime.STOCK_PACKAGES),
+        "schema": 1, "game_build": game_build, "stock_files": 1 + len(runtime.STOCK_PACKAGES),
         "mod_version": version,
         "cpp_death_lab": {"runtime": sha256(loader).hexdigest(), "addon": gameplay_sha},
         "lua_files": {name.as_posix(): sha256(release_bundle._normalized(data)).hexdigest()
@@ -256,6 +279,7 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         variant = variant + "\n\n" + _FOREGROUND_NATIVE
     instructions = (_PRIVATE_NATIVE.format(version=version) if native_only else
                     _START.format(version=version, variant=variant,
+                                  upgrade=_FOREGROUND_UPGRADE if native_foreground else _LUA_UPGRADE,
                                   steam=_STEAM_TRIAL if steam_api is not None else ""))
     payload = {_SCRIPTS / name: data for name, data in scripts.items()}
     payload.update((runtime_folder / name.removeprefix(_RUNTIME_SOURCE), data) for name, data in package.items())
@@ -312,7 +336,9 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         else:
             os.link(archive, output)
     return {"release": version, "revision": revision, "file": str(output), "sha256": digest, "entries": len(payload),
-            "include_loader": include_loader, "shipping_sha256": shipping_sha, "runtime_manifest_sha256": manifest_sha}
+            "include_loader": include_loader, "shipping_sha256": shipping_sha, "game_build": game_build,
+            "gameplay_addon_sha256": gameplay_sha, "embedded_addon_sha256": sha256(embedded).hexdigest(),
+            "runtime_manifest_sha256": manifest_sha}
 
 
 def main() -> None:

@@ -567,8 +567,8 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await relay.task)
         self.assertTrue(await relay.poll(client, True))
         self.assertEqual(list(relay.pending), edits)
-        self.assertGreater(relay.next_retry, time.monotonic())
-        relay.next_retry = 0.0
+        self.assertGreater(relay._attempt(edits[0]).retry_at, time.monotonic())
+        relay._attempt(edits[0]).retry_at = 0.0
         await relay.flush(client)
         sent = client.gameplay_action.await_args_list
         self.assertEqual(sent[0], sent[1])
@@ -635,11 +635,92 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         response_lost.set()
         self.assertTrue(await relay.task)
         self.assertTrue(await relay.poll(client, True))
-        self.assertGreater(relay.next_retry, time.monotonic())
-        relay.next_retry = 0.0
+        self.assertGreater(relay._attempt(shot).retry_at, time.monotonic())
+        relay._attempt(shot).retry_at = 0.0
         await relay.flush(client)
         self.assertEqual(sent, [entry.operation(NAMESPACE) for entry in (shot, shot, contact, *later_edits)])
         self.assertFalse(relay.pending)
+
+    async def test_stalled_melee_allows_independent_firearm_reports_in_order(self):
+        relay = layout.GuestPersonalActions()
+        self.addAsyncCleanup(relay.close)
+        first = combat.MeleeContactInput(SCOPE, 1, f"{FIRST}|contact")
+        second = combat.MeleeContactInput(SCOPE, 2, f"{FIRST}|contact")
+        shot = combat.ShotInput(SCOPE, 1, f"{SECOND}|8|7")
+        contact = combat.ContactInput(SCOPE, 2, f"1|{SECOND}|npc:1|1,2,3|4000,0,-10")
+        reload = combat.ReloadInput(SCOPE, 3, f"{SECOND}|{AMMO_CLASS}|7|8|9|8|{THIRD},9,8")
+        records = [first, second, shot, contact, reload]
+        requests = []
+        owner_available = False
+
+        async def deliver(action, operation, target):
+            report = next(record for record in records if record.operation(NAMESPACE) == operation)
+            self.assertEqual((action, target), (report.action, report.target))
+            requests.append(report)
+            if report is first and not owner_available:
+                raise party.RuleError("native_melee_contact_owner_unavailable")
+            return {report.result_key: {
+                "session": SESSION, "visit": VISIT, "map": AREA, "character": OWNER,
+                "sequence": report.sequence, "operation_id": operation, report.body_key: report.body,
+                "status": "applied", "effect": "hit" if report.combat_lane == combat.MELEE else "damaged",
+            }}
+
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": SAVE},
+            stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN),
+            invite={"character_id": OWNER}, control=Mock(), gameplay_action=deliver,
+            bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE,
+                                   resident_personal_inputs=Mock(side_effect=[records, [], [], [], [], [], []]),
+                                   wake_guest_update=Mock()),
+        )
+        clock = Mock(return_value=10.)
+        with patch.object(layout, "time", SimpleNamespace(monotonic=clock)):
+            for retry in (True, False, False, False):
+                self.assertTrue(await relay.poll(client, True))
+                self.assertIs(await relay.task, retry)
+            self.assertTrue(await relay.poll(client, True))
+            self.assertIsNone(relay.task)
+            self.assertEqual(requests, [first, shot, contact, reload])
+            self.assertEqual(list(relay.pending), [first, second])
+            clock.return_value = 11.
+            owner_available = True
+            self.assertTrue(await relay.poll(client, True))
+            self.assertFalse(await relay.task)
+            self.assertTrue(await relay.poll(client, True))
+            self.assertFalse(await relay.task)
+        self.assertEqual(requests, [first, shot, contact, reload, first, second])
+
+    async def test_melee_expiry_keeps_uncertain_operations_for_recovery(self):
+        for lost_receipt in (False, True):
+            with self.subTest(lost_receipt=lost_receipt):
+                relay = layout.GuestPersonalActions()
+                self.addAsyncCleanup(relay.close)
+                report = combat.MeleeContactInput(SCOPE, 1, f"{FIRST}|contact")
+                refusal = party.RuleError("native_melee_contact_owner_unavailable")
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": SAVE},
+                    stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN),
+                    invite={"character_id": OWNER}, control=Mock(),
+                    gameplay_action=AsyncMock(side_effect=[{} if lost_receipt else refusal, refusal]),
+                    bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE,
+                                           resident_personal_inputs=Mock(side_effect=[[report], [], []]),
+                                           wake_guest_update=Mock()),
+                )
+                clock = Mock(return_value=10.)
+                with patch.object(layout, "time", SimpleNamespace(monotonic=clock)):
+                    self.assertTrue(await relay.poll(client, True))
+                    self.assertTrue(await relay.task)
+                    deadline = 10. + layout._PERSONAL_RECOVERY_SECONDS
+                    clock.return_value = deadline
+                    self.assertTrue(await relay.poll(client, True))
+                    self.assertIs(await relay.task, lost_receipt)
+                    self.assertIs(await relay.poll(client, True), lost_receipt)
+                    if lost_receipt:
+                        self.assertEqual(relay._attempt(report).retry_at, deadline + layout._PERSONAL_DEFERRED_RETRY_DELAY)
+                    self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 2)
+                    kind = "recovery_deferred" if lost_receipt else "retry_expired"
+                    client.control.event.assert_any_call(f"{report.event}_{kind}", sequence=report.sequence,
+                                                         operation_id=report.operation(NAMESPACE), reason=str(refusal))
 
     async def test_consumable_settles_once_in_the_exact_retained_save(self):
         event = consumable.ConsumableInput(SCOPE, 1, MEAL.replace("|2|", "|1|"))

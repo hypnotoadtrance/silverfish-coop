@@ -27,7 +27,7 @@ from . import (direct_ip, link, matrix_service, native_authored_pickup, native_b
                native_guest_weapon, native_host_save, native_host_stack_drop, native_inventory, native_inventory_death, native_loot, native_matrix, native_meet_broker, native_stash, native_wire_quest,
                native_quest, native_quest_catalog, native_rest, native_rewards, native_shop_view, native_turret_photo,
                native_wipe_view, native_wire_board, native_zone_rejoin, party, wipe)
-from .campaign import CampaignError, CampaignFormatError, CampaignStore, DEFAULT_RECONNECT_GRACE, DELETED
+from .campaign import CHECKPOINT_MAX_BYTES, CampaignError, CampaignFormatError, CampaignStore, DEFAULT_RECONNECT_GRACE, DELETED
 from . import native_npc_barter, native_resident_barter, native_resident_barter_guest, native_spratt, native_spratt_fixture
 from . import native_resident_sewer, native_trade_screen
 from .authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_MAPS, AuthoredRoute
@@ -92,8 +92,6 @@ from .udp_ownership import owns_udp_port
 
 PROTOCOL = 3
 MENU_HOST_GUEST_LIMIT = 4
-_MENU_CHECKPOINT_BYTES = 8 * 1024**2
-_MENU_NATIVE_SAVE_BYTES = 128 * 1024**2
 MENU_HOST_OPTIONS = {"native_events": True, "native_guest": True, "native_zones": True,
                      "native_zone_walls": True, "expanded_zones": True}
 POSITION_MAX_AGE = 3.0
@@ -3533,10 +3531,16 @@ class Host:
         if self.resident_native_host and ("appearance" in request) != ("profile" in request):
             return {"ok": False, "error": "native_host_incomplete_guest_profile"}
         try:
-            created = self.store.create_linked_character(guest_id, request["name"], request["operation_id"],
-                                                         appearance=request.get("appearance"), profile=request.get("profile"))
+            created = await self.store.create_linked_character_async(
+                guest_id, request["name"], request["operation_id"],
+                appearance=request.get("appearance"), profile=request.get("profile"),
+            )
         except CampaignError as error:
             return {"ok": False, "error": str(error)}
+        except OSError as error:
+            with contextlib.suppress(OSError):
+                self.control.event("guest_character_save_unavailable", reason=str(error)[:256])
+            return {"ok": False, "error": "campaign_write_unavailable"}
         return {**self.store.linked_character_catalog_reply(guest_id), "character": created}
 
     async def guest_party_action(self, guest_id: str, character: str, epoch: str, request: dict) -> dict:
@@ -6940,13 +6944,6 @@ def _require_resident_host_checkpoint(profile: Path, checkpoint: dict, *, expect
             or not isinstance(area, str) or (area not in AUTHORED_MAPS | EXPANDED_MAPS | PLAYTEST_MAPS
                                              and not native_map_preflight.valid_campaign_package(area))):
         raise CampaignFormatError("The selected campaign lacks a qualified scoped host save")
-    try:
-        sizes = [frame.get("size") for frame in native_host_save.references(checkpoint)]
-    except (AttributeError, KeyError, TypeError, ValueError) as error:
-        raise CampaignFormatError("The selected campaign has invalid stock save references") from error
-    if (any(type(size) is not int or size < 16 for size in sizes)
-            or sum(sizes) > _MENU_NATIVE_SAVE_BYTES):
-        raise CampaignFormatError("The selected campaign has invalid or oversized stock saves")
 
 
 def menu_host_checkpoint(directory: Path, *, profile: Path | None = None, require_scoped: bool = False) -> dict | None:
@@ -6959,7 +6956,7 @@ def menu_host_checkpoint(directory: Path, *, profile: Path | None = None, requir
 
     return CampaignStore.read_existing(
         directory / "save", verify_world=verify_travel_checkpoint, verify_checkpoint=verify,
-        max_read_bytes=_MENU_CHECKPOINT_BYTES if require_scoped else None,
+        max_read_bytes=CHECKPOINT_MAX_BYTES if require_scoped else None,
     )
 
 
@@ -7087,13 +7084,19 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
     save_directory = directory / "save"
     if resume_existing and save_directory.resolve(strict=True) != save_directory:
         raise ValueError("The selected campaign save directory has changed")
+
+    def verify_checkpoint(checkpoint):
+        if resident_engine is not None and checkpoint["world"]:
+            _require_resident_host_checkpoint(profile, checkpoint)
+        native_host_save.verify_checkpoint(profile, checkpoint)
+
     with Control(directory / "run", resident=resident_engine is not None and not headless) as control, CampaignStore(
         save_directory, verify_world=verify_travel_checkpoint,
-        verify_checkpoint=lambda checkpoint: native_host_save.verify_checkpoint(profile, checkpoint),
+        verify_checkpoint=verify_checkpoint,
         require_existing=resume_existing,
         verify_initial_checkpoint=(partial(_require_resident_host_checkpoint, profile, expected=expected_checkpoint)
                                    if resume_existing else None),
-        max_read_bytes=_MENU_CHECKPOINT_BYTES if resume_existing else None,
+        max_read_bytes=CHECKPOINT_MAX_BYTES if resident_engine is not None else None,
     ) as store:
         campaign = store.status()
         old_world = campaign["world"]

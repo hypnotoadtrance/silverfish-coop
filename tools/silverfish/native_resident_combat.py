@@ -10,7 +10,6 @@ import uuid
 from . import (native_anomaly_effects, native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
 from .content_paths import actor_package, item_class_name, named_actor
-from .guest_weapon_profiles import AMMO_BY_PATH
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 
@@ -51,17 +50,29 @@ _PELLET_EFFECT = re.compile(rf"pellets:[dikx]{{1,{_MAX_PROJECTILES}}}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
-class ShotInput(native_inventory_layout.PersonalInput):
+class CombatInput(native_inventory_layout.PersonalInput):
+    combat_lane = SHOT
+
+    @property
+    def combat_items(self) -> tuple[str, ...]:
+        return (self.body.partition("|")[0],)
+
+
+class ShotInput(CombatInput):
     action = SHOT
     result_key = "native_resident_weapon_shot"
     body_key = "shot"
 
 
-class ContactInput(native_inventory_layout.PersonalInput):
+class ContactInput(CombatInput):
     action = CONTACT
     result_key = "native_resident_weapon_contact"
     body_key = "contact"
     first_retry_delay = _FIRST_IMPACT_RETRY
+
+    @property
+    def combat_items(self) -> tuple[str, ...]:
+        return (self.body.split("|", 2)[1],)
 
     def verifies(self, proof, character, operation):
         return super().verifies(proof, character, operation) and _contact_effect(self.body, proof.get("effect"))
@@ -135,31 +146,40 @@ class GuestProjectilePropAcks:
                 del self.pending[sequence]
 
 
-class MeleeContactInput(native_inventory_layout.PersonalInput):
+class MeleeContactInput(CombatInput):
     action = MELEE
     result_key = "native_resident_melee_contact"
     body_key = "contact"
     first_retry_delay = _FIRST_IMPACT_RETRY
+    combat_lane = MELEE
+    expires_unsubmitted = "native_melee_contact_owner_unavailable"
 
     def verifies(self, proof, character, operation):
         return super().verifies(proof, character, operation) and proof.get("effect") in ("hit", "defeated")
 
 
-class DigInput(native_inventory_layout.PersonalInput):
+class DigInput(CombatInput):
     action = DIG
     result_key = "native_resident_dig_contact"
     body_key = "contact"
     first_retry_delay = _FIRST_IMPACT_RETRY
+    combat_lane = DIG
 
     @property
     def required_equipment(self) -> str:
         return self.body.partition("|")[0]
 
 
-class ReloadInput(native_inventory_layout.PersonalInput):
+class ReloadInput(CombatInput):
     action = RELOAD
     result_key = "native_resident_weapon_reload_result"
     body_key = "reload"
+
+    @property
+    def combat_items(self) -> tuple[str, ...]:
+        fields = self.body.split("|")
+        return (fields[0], *(row.partition(",")[0] for rows in fields[6:10:3]
+                            for row in rows.split(";") if row != "-"))
 
 
 def pending_inventory_combat(client, action: dict) -> bool:
@@ -184,19 +204,10 @@ def pending_item_combat(client, items, *, removing: bool) -> bool:
     for report in client.guest_personal_actions.pending:
         if report.scope != scope:
             continue
-        if isinstance(report, ShotInput) and report.body.partition("|")[0] in items:
+        uses_item = (isinstance(report, (ShotInput, ReloadInput))
+                     or removing and isinstance(report, (MeleeContactInput, DigInput)))
+        if uses_item and any(guid in items for guid in report.combat_items):
             return True
-        if (removing and isinstance(report, (MeleeContactInput, DigInput))
-                and report.body.partition("|")[0] in items):
-            return True
-        if isinstance(report, ReloadInput):
-            fields = report.body.split("|")
-            if fields[0] in items:
-                return True
-            debits = fields[6]
-            credits = fields[9] if len(fields) == 10 else ""
-            if any(row.partition(",")[0] in items for rows in (debits, credits) for row in rows.split(";")):
-                return True
     return False
 
 
@@ -280,10 +291,12 @@ def _parse_reload(body: str) -> tuple:
             raise ValueError("Invalid stock ammunition switch reserve")
     else:
         native_guest_weapon.reload_transfer(dict(transfer=f"same@{ammo}@{stacks}",
-            before=before, after=after, reserve_before=reserve_before, reserve_after=reserve_after))
+            before=before, after=after, reserve_before=reserve_before, reserve_after=reserve_after),
+            reflected_ammo=True)
     if switch:
         previous, loaded, returned = switch
-        if (before != 0 or ammo not in AMMO_BY_PATH or previous not in AMMO_BY_PATH or previous == ammo
+        # The native command verifies the exact row, caliber, and mounted class.
+        if (before != 0 or not item_class_name(ammo, 512) or not item_class_name(previous, 512) or previous == ammo
                 or not _RELOAD_COUNT.fullmatch(loaded) or int(loaded) > 4096):
             raise ValueError("Invalid previous ammunition")
         used = {guid, *(row.partition(",")[0] for row in stacks.split(";"))}
@@ -481,7 +494,8 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
         # Contacts are ordered with their shots and reloads on the guest.
-        lane = action if action in (MELEE, DIG) else SHOT
+        record = _REPORT[action]
+        lane = record.combat_lane
         history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(lane, self.completed)
         recorded_owner, receipts = history.get(character, (None, None))
         if recorded_owner != owner:
@@ -557,7 +571,6 @@ class HostCombat:
                                    operation_id=operation, reason=status[:160])
             raise party.RuleError(status or _REPLY_UNAVAILABLE)
 
-        record = _REPORT[action]
         result = {record.result_key: {
             "session": session, "visit": epoch, "map": visit.area, "character": character,
             "sequence": sequence, "operation_id": operation, record.body_key: body, "status": status,

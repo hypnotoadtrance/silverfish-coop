@@ -1,4 +1,5 @@
 import tempfile
+import uuid
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from tools.silverfish import native_host_save, native_resident_bags, native_resident_scientist, native_wire_quest, party
 from tools.silverfish.authored_loot import CRATES
 from tools.silverfish.campaign import CampaignFormatError, CampaignStore
-from tools.silverfish.service import Host
+from tools.silverfish.service import Host, menu_host_checkpoint
 from tools.silverfish.travel import BOROUGH, CROSSROADS, OBSERVATORY, SCIENTIST_SHOP
 
 
@@ -79,6 +80,37 @@ class NativeHostSaveTests(unittest.TestCase):
         state["native_guest_save"] = dict(guest, character_id="different")
         with self.assertRaisesRegex(CampaignFormatError, "does not belong"):
             native_host_save.verify_checkpoint(self.profile, checkpoint)
+
+    def test_scoped_checkpoint_writer_and_title_share_the_native_size_limit(self):
+        save = self.root / "save"
+        with CampaignStore(save, verify_checkpoint=lambda value: native_host_save.verify_checkpoint(self.profile, value)) as store:
+            scope_id = uuid.UUID(store.status()["campaign_id"]).hex
+            scope = native_host_save.SaveScope(self.profile.resolve(), scope_id)
+            native_host_save.directory(scope).mkdir(parents=True)
+
+            def scoped_frame():
+                slot = native_host_save.new_slot()
+                native_host_save.slot_path(scope, slot).write_bytes(b"GVAS" + bytes(32))
+                return native_host_save.record(scope, slot, CROSSROADS)
+
+            host, guest = scoped_frame(), scoped_frame()
+            world = {"map": CROSSROADS, native_host_save.SCOPE_FIELD: scope_id, "native_host_save": host}
+            store.checkpoint(world, {})
+            character = store.create_character(name="Courier", **store.issue_guest("Guest"))["character_id"]
+            state = {character: {"native_guest_save": dict(guest, character_id=character)}}
+            before = store.path.read_bytes(), store.previous_path.read_bytes()
+            limit = host["size"] + guest["size"]
+            with patch.object(native_host_save, "CHECKPOINT_MAX_BYTES", limit - 1):
+                with self.assertRaisesRegex(CampaignFormatError, "total stock save size limit"):
+                    store.checkpoint(world, {}, unleased_states=state)
+                self.assertEqual((store.path.read_bytes(), store.previous_path.read_bytes()), before)
+                current = menu_host_checkpoint(self.root, profile=self.profile, require_scoped=True)
+                self.assertEqual(current["revision"], store.revision)
+            with patch.object(native_host_save, "CHECKPOINT_MAX_BYTES", limit):
+                revision = store.checkpoint(world, {}, unleased_states=state)
+                current = menu_host_checkpoint(self.root, profile=self.profile, require_scoped=True)
+                self.assertEqual(current["revision"], revision)
+                self.assertEqual(current["characters"][character]["state"], state[character])
 
 
 class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):

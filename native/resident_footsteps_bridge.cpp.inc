@@ -1,12 +1,11 @@
     namespace resident_steps = silverfish::native_stock_footsteps;
-    constexpr std::string_view resident_steps_tag = "native-footsteps-v2";
     constexpr std::size_t steps_batch_limit = 16;
 
     void clear_resident_footsteps()
     {
         resident_steps::clear();
         std::unique_lock lock(mutex, std::try_to_lock);
-        if (lock && remote_footsteps.starts_with(resident_steps_tag)) remote_footsteps.clear();
+        if (lock) resident_footstep_frames.clear();
     }
 
     struct ResidentStepPlayer
@@ -33,23 +32,11 @@
         return parsed.ec == std::errc{} && parsed.ptr == end;
     }
 
-    void play_resident_footsteps(const silverfish::session_observation::Snapshot& seat, std::string_view binding,
+    void play_resident_footstep_frame(std::string_view body,
+        const silverfish::session_observation::Snapshot& seat, std::string_view binding,
         std::span<const ResidentStepPlayer> players)
     {
-        std::string pending;
-        {
-            std::unique_lock lock(mutex, std::try_to_lock);
-            if (!lock || !attached || remote_footsteps.empty()) return;
-            if (BridgeClock::now() >= remote_footsteps_expires)
-            {
-                remote_footsteps.clear();
-                return;
-            }
-            if (!remote_footsteps.starts_with(resident_steps_tag)) return;
-            pending.swap(remote_footsteps);
-        }
-        std::string_view body{pending};
-        if (body.back() != '\n' || step_column(body, '\n') != resident_steps_tag ||
+        if (body.empty() || body.back() != '\n' || step_column(body, '\n') != resident_steps_tag ||
             step_column(body, '\n') != seat.map || step_column(body, '\n') != binding ||
             step_column(body, '\n') != seat.pawns.front().name) return;
         struct Step
@@ -79,6 +66,23 @@
         }
         for (const auto& step : std::span{steps}.first(count))
             resident_steps::play(seat, step.source, binding, step.cue);
+    }
+
+    void play_resident_footsteps(const silverfish::session_observation::Snapshot& seat, std::string_view binding,
+        std::span<const ResidentStepPlayer> players)
+    {
+        std::array<ResidentFootstepFrame, resident_footstep_frames_limit> pending;
+        std::size_t count{};
+        {
+            std::unique_lock lock(mutex, std::try_to_lock);
+            if (!lock || !attached || resident_footstep_frames.empty()) return;
+            const auto now = BridgeClock::now();
+            for (auto& frame : resident_footstep_frames)
+                if (frame.expires > now) pending[count++] = std::move(frame);
+            resident_footstep_frames.clear();
+        }
+        for (const auto& frame : std::span{pending}.first(count))
+            play_resident_footstep_frame(frame.payload, seat, binding, players);
     }
 
     void append_resident_footsteps(std::string& frame, const silverfish::session_observation::Snapshot& seat,

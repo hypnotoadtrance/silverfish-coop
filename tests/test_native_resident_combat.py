@@ -403,6 +403,25 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(report=malformed), self.assertRaises(ValueError):
                 combat.parse_body(combat.RELOAD, malformed, 1)
 
+    def test_reflected_ammo_reload_keeps_the_native_scope_and_legacy_round_qualification(self):
+        ammo = "/CoopContent/Ammo/Ammo_Test.Ammo_Test_C"
+        previous = "/CoopContent/Ammo/Ammo_Original.Ammo_Original_C"
+        stacks = f"{'1' * 32},9,8"
+        reload = f"{GUID}|{ammo}|7|8|9|8|{stacks}"
+        raw = "\t".join((combat.RELOAD, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "1", reload))
+        self.assertIsInstance(combat.parse_input(raw.encode("ascii")), combat.ReloadInput)
+        self.assertEqual(combat.parse_body(combat.RELOAD, reload, 1)[1], ammo)
+        with self.assertRaisesRegex(ValueError, "unrecognized round"):
+            combat.native_guest_weapon.reload_transfer({
+                "transfer": f"same@{ammo}@{stacks}", "before": 7, "after": 8, "reserve_before": 9, "reserve_after": 8,
+            })
+        switch = f"{GUID}|{ammo}|0|0|9|9|-|{previous}|0|-"
+        self.assertEqual(combat.parse_body(combat.RELOAD, switch, 2)[7], previous)
+        for malformed in (reload.replace(ammo, ammo + "_other"), switch.replace(previous, ammo),
+                          reload.replace(",9,8", ",9,7"), switch.replace(previous, "../Ammo_Original_C")):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                combat.parse_body(combat.RELOAD, malformed, 1)
+
     async def test_reload_and_subsequent_shot_share_a_sequence_and_replay(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
                                party={"players": {OWNER: {}}, "pending_spawns": {}, "wipe": None},

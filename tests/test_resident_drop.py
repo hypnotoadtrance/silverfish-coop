@@ -1,25 +1,75 @@
 """Verify the drag-and-drop package layout offline."""
 
+import asyncio
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from bootstrap import install_stage, install_stock, release_bundle, release_setup, resident_boot_config, resident_drop
+from bootstrap import install_stage, install_stock, release_bundle, release_setup, resident_boot_config, resident_drop, resident_install
 from tools.silverfish import runtime, service, steam_session
+
+
+class ForegroundStockTests(unittest.IsolatedAsyncioTestCase):
+    async def test_foreground_stock_prewarm_leaves_title_reactive_and_gates_admission(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            work, game = root / "work", root / "game"
+            work.mkdir()
+            paths = [game / relative for relative in runtime.STOCK_BUILD_FILES]
+            digest = sha256()
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = path.name.encode("ascii")
+                path.write_bytes(data)
+                digest.update(sha256(data).digest())
+            runtime.write_json(game / runtime.PORTABLE_STAGE_MANIFEST, {
+                "schema": 1, "native_foreground": True, "lua_files": {}, "game_build": digest.hexdigest(),
+            })
+            loop, started = asyncio.get_running_loop(), asyncio.Event()
+            resume = threading.Event()
+            file_hash = runtime._file_sha256
+            reads = []
+
+            def hash_stock(path):
+                reads.append(path)
+                if len(reads) == 1:
+                    loop.call_soon_threadsafe(started.set)
+                    if not resume.wait(4):
+                        raise RuntimeError("The event loop blocked during a stock hash")
+                return file_hash(path)
+
+            with (runtime.installed_content(work, game), patch.object(runtime, "_file_sha256", side_effect=hash_stock),
+                  runtime.prewarm_foreground_stock(work)):
+                admission = asyncio.create_task(runtime.network_stock_ready())
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    self.assertFalse(admission.done())
+                finally:
+                    resume.set()
+                self.assertTrue(await admission)
+                self.assertTrue(await runtime.network_stock_ready())
+                self.assertEqual(reads, paths)
+                paths[-1].write_bytes(b"replaced cooked content")
+                self.assertFalse(await runtime.network_stock_ready())
 
 
 class ResidentDropTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.root = Path(directory).resolve()
-        self.shipping = self.write(self.root / "Stock Shipping.exe", b"test stock executable")
+        self.game = self.root / "stock"
+        self.shipping = self.write(self.game / runtime.SHIPPING, b"test stock executable")
+        self.write(self.game / "SilverFish.exe", b"launcher")
+        self.write_stock(self.game)
         shipping_sha = sha256(self.shipping.read_bytes()).hexdigest()
         self.enterContext(patch.object(resident_drop, "_SHIPPING_SHA256", shipping_sha))
+        self.enterContext(patch.object(resident_install, "_GAME_BUILD", runtime.stock_game_build(self.game)))
 
         gameplay = bytearray(96)
         gameplay[:2] = b"MZ"
@@ -33,6 +83,7 @@ class ResidentDropTests(unittest.TestCase):
             "SilverfishZoneTravelFixtureSubmitV1", "SilverfishZoneTravelFixtureCopyV1",
         )
         gameplay.extend(b"\0".join(name.encode("ascii") for name in symbols) + b"\0")
+        gameplay.extend(self.provenance("gameplay"))
         self.gameplay = self.write(self.root / "native.dll", gameplay)
 
         self.ue4ss = self.root / "UE4SS"
@@ -59,6 +110,7 @@ class ResidentDropTests(unittest.TestCase):
         self.runtime = {f"{release_setup.RUNTIME}/{install_stage.MANIFEST}": manifest,
                         f"{release_setup.RUNTIME}/python314.dll": b"python dll"}
         self.embedded = b"MZ" + "resident-portable.json\0resident-install.json".encode("utf-16-le")
+        self.embedded += self.provenance("embedded")
         self.packed = self.enterContext(patch.object(release_bundle, "_runtime",
                                                     return_value=(self.runtime, self.embedded)))
 
@@ -66,6 +118,14 @@ class ResidentDropTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
         return path
+
+    def write_stock(self, game):
+        self.write(game / runtime.SHIPPING, b"test stock executable")
+        for name in runtime.STOCK_PACKAGES:
+            self.write(game / runtime.PAKS / name, name.encode("ascii"))
+
+    def provenance(self, name, *, profile="Game__Shipping__Win64", revision="a" * 40):
+        return f"SilverfishReleaseProvenanceV1|{name}|{profile}|{revision}\0".encode("ascii")
 
     def assemble(self, filename, *, include_loader=False, steam_api=None, signatures=None, **options):
         return resident_drop.assemble(
@@ -306,11 +366,12 @@ class ResidentDropTests(unittest.TestCase):
     def test_native_foreground_uses_pinned_portable_startup_without_lua_or_proof_flags(self):
         steam_hash = sha256(self.gameplay.read_bytes()).hexdigest()
         with (patch.object(resident_drop, "STEAM_DLL_SHA256", steam_hash),
-              patch.object(steam_session, "STEAM_DLL_SHA256", steam_hash)):
+              patch.object(steam_session, "STEAM_DLL_SHA256", steam_hash),
+              patch.object(runtime, "QUALIFIED_GAME_BUILD", runtime.stock_game_build(self.game))):
             release = self.assemble("native-foreground.zip", include_loader=True,
                                     native_foreground=True, steam_api=self.gameplay)
             game, work = self.root / "steamapps/common/Silverfish", self.root / "foreground-work"
-            self.write(game / runtime.SHIPPING, self.shipping.read_bytes())
+            self.write_stock(game)
             work.mkdir()
             with ZipFile(release["file"]) as archive:
                 archive.extractall(game)
@@ -338,7 +399,7 @@ class ResidentDropTests(unittest.TestCase):
             self.write(mods / "Unrelated/Scripts/main.lua", b"return true")
             self.write(mods / "Unrelated/enabled.txt", b"")
             self.write(mods / "SilverfishCoop/Scripts/main.lua", b"return true")
-            activation = self.write(mods / "mods.txt", b"SilverfishCoop : 0\nUnrelated : 1\n")
+            activation = self.write(mods / "mods.txt", b"SilverfishCoop : 0\nSilverfishCoopBootstrap : 0\nUnrelated : 1\n")
             arguments = (str(game / runtime.SHIPPING), "+connect_lobby", "1234567890")
             with runtime.installed_content(work, game), patch.dict(os.environ, features, clear=True):
                 self.assertTrue(runtime.foreground_native_stage(work))
@@ -352,18 +413,49 @@ class ResidentDropTests(unittest.TestCase):
                     "native_zones": True, "native_wire_board": True, "native_loot_input": True,
                 })["guest_reload_input"])
                 self.assertRegex(runtime.staged_build(work), r"^[0-9a-f]{64}$")
+                changed_package = game / runtime.STOCK_ARCHIVE
+                original = changed_package.read_bytes()
+                changed_package.write_bytes(original + b" changed cooked game")
+                with self.assertRaisesRegex(ValueError, "stock game files"):
+                    runtime.staged_build(work)
+                changed_package.write_bytes(original)
                 with self.assertRaisesRegex(ValueError, "normal foreground"):
                     runtime.verify_installed_lua(work, argv=(*arguments, "-SilverfishCoopIsolated", "-RenderOffScreen", "-NoSteam"))
                 activation.write_text("SilverfishCoop : 1\n", encoding="ascii")
                 with self.assertRaisesRegex(ValueError, "enabled co-op Lua"):
                     runtime.verify_installed_lua(work, argv=arguments)
                 activation.write_text("SilverfishCoop : 0\n", encoding="ascii")
+                for name in ("resident-install.json", "resident-native-only.json"):
+                    descriptor_path = self.write(addon / name, b"{}")
+                    with self.assertRaisesRegex(ValueError, "automatic portable startup"):
+                        runtime.verify_installed_lua(work, argv=arguments)
+                    descriptor_path.unlink()
+                legacy_marker = self.write(mods / "SilverfishCoopBootstrap/enabled.txt", b"")
+                with self.assertRaisesRegex(ValueError, "enabled co-op Lua"):
+                    runtime.verify_installed_lua(work, argv=arguments)
+                legacy_marker.unlink()
                 with patch.dict(os.environ, {"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF": "1"}):
                     with self.assertRaisesRegex(ValueError, "different feature flags"):
                         runtime.verify_installed_lua(work, argv=arguments)
                 (game / steam_session.STEAM_DLL).write_bytes(b"changed Valve dll")
                 with self.assertRaisesRegex(ValueError, "does not match its pin for steam_api64.dll"):
                     runtime.verify_installed_lua(work, argv=arguments)
+
+    def test_foreground_requires_both_native_dlls_from_shipping_commit(self):
+        gameplay = self.gameplay.read_bytes()
+        self.gameplay.write_bytes(gameplay.replace(self.provenance("gameplay"), self.provenance("gameplay", revision="b" * 40)))
+        with self.assertRaisesRegex(ValueError, "gameplay DLL.*release commit"):
+            self.assemble("stale-gameplay.zip", native_foreground=True, steam_api=self.gameplay)
+        self.gameplay.write_bytes(gameplay)
+        embedded = self.embedded.replace(self.provenance("embedded"), self.provenance("embedded", profile="Debug"))
+        self.packed.return_value = (self.runtime, embedded)
+        with self.assertRaisesRegex(ValueError, "embedded DLL.*release commit and configuration"):
+            self.assemble("wrong-config.zip", native_foreground=True, steam_api=self.gameplay)
+
+    def test_foreground_packager_rejects_mismatched_cooked_stock(self):
+        (self.game / runtime.STOCK_ARCHIVE).write_bytes(b"Mismatched stock data")
+        with self.assertRaisesRegex(ValueError, "installed Project Silverfish build"):
+            self.assemble("wrong-stock-content.zip", native_foreground=True, steam_api=self.gameplay)
 
     def test_native_foreground_requires_steam_and_uses_no_private_proof_options(self):
         with self.assertRaisesRegex(ValueError, "pinned Steamworks"):

@@ -318,6 +318,38 @@ class CampaignStoreTests(unittest.TestCase):
             self.open_store()
         self.assertEqual((self.directory / "campaign.json").read_bytes(), future_save)
 
+    def test_checkpoint_size_budget_preserves_both_generations_and_accepts_the_boundary(self):
+        with self.open_store() as store:
+            store.save_world({"day": 1})
+            original = CampaignStore.decode(store.path.read_bytes())
+        valid_world = {"journal": "é" * 64}
+        limit = 1 + len(json.dumps(
+            {**original, "revision": 2, "world": valid_world}, indent=2, sort_keys=True,
+        ).encode("utf-8"))
+        with self.open_store(max_read_bytes=limit) as store:
+            primary = store.path.read_bytes()
+            previous = store.previous_path.read_bytes()
+            for _ in range(2):
+                with self.assertRaisesRegex(CampaignFormatError, "title picker size limit"):
+                    store.save_world({"journal": "é" * 65})
+                self.assertEqual(store.path.read_bytes(), primary)
+                self.assertEqual(store.previous_path.read_bytes(), previous)
+                self.assertEqual(store.revision, 1)
+            self.assertEqual(store.save_world(valid_world), 2)
+            self.assertEqual(store.path.stat().st_size, limit)
+        with self.open_store(max_read_bytes=limit, require_existing=True) as store:
+            self.assertEqual(store.status()["world"], valid_world)
+
+    def test_checkpoint_rotation_retains_the_accepted_fallback_bytes(self):
+        with self.open_store() as store:
+            store.save_world({"journal": "é" * 100})
+            checkpoint = CampaignStore.decode(store.path.read_bytes())
+            old_body = json.dumps(checkpoint, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            store.path.write_bytes(old_body)
+        with self.open_store(max_read_bytes=len(old_body), require_existing=True) as store:
+            self.assertEqual(store.save_world({"day": 2}), 2)
+            self.assertEqual(store.previous_path.read_bytes(), old_body)
+
     def test_development_schema_one_is_rejected_without_changing_checkpoint(self):
         with self.open_store() as store:
             store.save_world({"day": 1})
@@ -349,12 +381,12 @@ class AsyncCampaignCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
         real_write = self.store._write
 
-        def pause_first_primary(path, data):
-            if path == self.store.path and data["revision"] == 1:
+        def pause_first_primary(path, body):
+            if path == self.store.path and json.loads(body)["revision"] == 1:
                 self.entered.set()
                 if not self.resume.wait(5):
                     raise TimeoutError("test did not release the campaign writer")
-            real_write(path, data)
+            real_write(path, body)
 
         self.enterContext(patch.object(self.store, "_write", side_effect=pause_first_primary))
 

@@ -14,7 +14,7 @@ import uuid
 
 from . import native_host_save, runtime
 from .campaign import (
-    CampaignError, CampaignFormatError, CampaignRevisionChanged, CampaignStore, DELETED, StoreBusyError,
+    CHECKPOINT_MAX_BYTES, CampaignError, CampaignFormatError, CampaignRevisionChanged, CampaignStore, DELETED, StoreBusyError,
     valid_steam_account,
 )
 from .control import NAME
@@ -158,7 +158,7 @@ def campaign_entries(campaign: Path, saved: Path) -> tuple[CampaignEntry, ...]:
 
 def manage_campaign(campaign: Path, saved: Path, entry: CampaignEntry, action: str, character: str | None,
                     cloud_backups=None) -> tuple[tuple[str, str, str, str], ...]:
-    from .service import _MENU_CHECKPOINT_BYTES, _require_resident_host_checkpoint, verify_travel_checkpoint
+    from .service import _require_resident_host_checkpoint, verify_travel_checkpoint
 
     selected, checkpoint = _qualified_campaign(campaign, saved, entry.name)
     campaign_id = str(uuid.UUID(entry.campaign_id))
@@ -187,10 +187,14 @@ def manage_campaign(campaign: Path, saved: Path, entry: CampaignEntry, action: s
         native_host_save.verify_checkpoint(saved.parent, data)
 
     with CampaignStore(selected / "save", require_existing=True, verify_world=verify_travel_checkpoint,
-                       verify_checkpoint=verify, max_read_bytes=_MENU_CHECKPOINT_BYTES) as store:
+                       verify_checkpoint=verify, max_read_bytes=CHECKPOINT_MAX_BYTES) as store:
         if action == "delete-character":
             remaining = store.remove_character(campaign_id, entry.revision, character)
-            native_host_save.prune(storage, {record["slot"] for record in native_host_save.references(remaining)})
+            try:
+                native_host_save.prune(storage, {record["slot"] for record in native_host_save.references(remaining)})
+            except OSError as error:
+                # The next scoped checkpoint can retry pruning. The character is already removed.
+                _LOG.warning("Could not prune a deleted co-op character's stock save: %s", error)
         else:
             store.require_management_revision(campaign_id, entry.revision)
             _erase_campaign(selected, store, storage)

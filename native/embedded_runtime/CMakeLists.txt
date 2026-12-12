@@ -30,6 +30,8 @@ target_compile_definitions(SilverfishCoopEmbeddedRuntime PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN Py_NO_LINK_LIB
     SILVERFISH_RUNTIME_MANIFEST_SHA256="${SILVERFISH_RUNTIME_MANIFEST_SHA256}")
 target_link_libraries(SilverfishCoopEmbeddedRuntime PRIVATE UE4SS bcrypt shell32)
+include(../release_provenance.cmake)
+silverfish_release_provenance(SilverfishCoopEmbeddedRuntime embedded)
 set_target_properties(SilverfishCoopEmbeddedRuntime PROPERTIES
     OUTPUT_NAME main
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/SilverfishCoopEmbeddedRuntime"

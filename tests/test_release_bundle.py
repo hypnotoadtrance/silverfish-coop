@@ -14,6 +14,11 @@ from tools.silverfish import runtime
 
 
 class BundleTests(unittest.TestCase):
+    def test_runtime_requires_matching_manifest_revision_even_when_python_sources_match(self):
+        with patch.object(install_stage, "_manifest", return_value=("", "", {"app_revision": "a" * 40})):
+            with self.assertRaisesRegex(ValueError, "manifest names a different release revision"):
+                bundle._runtime(Path("runtime"), Path("embedded.dll"), {}, revision="b" * 40)
+
     def test_gameplay_and_resident_installer_sources_do_not_require_the_f7_entry(self):
         names = resident_release._RESIDENT_SOURCES | {"tools/silverfish/extra.py", "tests/private.py"}
         rows = [f"100644 blob {number:040x}\t{name}".encode() for number, name in enumerate(sorted(names))]

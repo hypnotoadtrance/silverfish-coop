@@ -14,7 +14,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 import zlib
 
 from . import direct_ip, link, native_host_save
-from .campaign import CampaignError, CampaignFormatError, CampaignStore
+from .campaign import CHECKPOINT_MAX_BYTES, CampaignError, CampaignFormatError, CampaignStore
 
 
 FOLDER = "SilverfishCoopCloud"
@@ -76,8 +76,10 @@ def _slots(profile, checkpoint):
 
     _require_resident_host_checkpoint(profile, checkpoint)
     verify_travel_checkpoint(checkpoint["world"])
+    references = native_host_save.references(checkpoint)
+    native_host_save.verify_reference_sizes(references)
     slots = {}
-    for record in native_host_save.references(checkpoint):
+    for record in references:
         slot = record.get("slot")
         digest = record.get("sha256")
         if (not isinstance(slot, str) or not native_host_save.SLOT.fullmatch(slot)
@@ -104,15 +106,13 @@ def _check_identity(identity):
 
 
 def _read_archive(archive, path, profile):
-    from .service import _MENU_CHECKPOINT_BYTES, _MENU_NATIVE_SAVE_BYTES
-
-    limit = _MENU_CHECKPOINT_BYTES + _MENU_NATIVE_SAVE_BYTES + _IDENTITY_LIMIT
+    limit = CHECKPOINT_MAX_BYTES + native_host_save.CHECKPOINT_MAX_BYTES + _IDENTITY_LIMIT
     members = archive.infolist()
     if (len(members) > 4096 or sum(member.file_size for member in members) > limit
             or any(member.flag_bits & 1 for member in members)):
         raise CampaignFormatError("Co-op backup exceeds the supported size.")
     names = {member.filename: member.file_size for member in members}
-    if len(names) != len(members) or not 0 < names.get(_CHECKPOINT, 0) <= _MENU_CHECKPOINT_BYTES:
+    if len(names) != len(members) or not 0 < names.get(_CHECKPOINT, 0) <= CHECKPOINT_MAX_BYTES:
         raise CampaignFormatError("Invalid co-op backup contents.")
     checkpoint = CampaignStore.decode(archive.read(_CHECKPOINT))
     if path.name != f"SFCoopBackup-{_campaign_hex(checkpoint)}.sav" or checkpoint["revision"] == 0:
@@ -130,10 +130,8 @@ def _read_archive(archive, path, profile):
 
 
 def _open_backup(path):
-    from .service import _MENU_CHECKPOINT_BYTES, _MENU_NATIVE_SAVE_BYTES
-
     # Allow the ZIP index and headers in addition to the checkpoint and save data.
-    if _exact(path, stat.S_ISREG).st_size > _MENU_CHECKPOINT_BYTES + _MENU_NATIVE_SAVE_BYTES + 1024**2:
+    if _exact(path, stat.S_ISREG).st_size > CHECKPOINT_MAX_BYTES + native_host_save.CHECKPOINT_MAX_BYTES + 1024**2:
         raise CampaignFormatError("Co-op backup exceeds the supported size.")
     return ZipFile(path)
 
@@ -240,8 +238,6 @@ class CloudBackups:
         return True
 
     def _local_campaigns(self):
-        from .service import _MENU_CHECKPOINT_BYTES
-
         by_id = {}
         with os.scandir(self.campaigns) as entries:
             local = list(islice(entries, _MAX_CAMPAIGNS + 1))
@@ -256,7 +252,7 @@ class CloudBackups:
                 continue
             for name in (_CHECKPOINT, "campaign.previous.json"):
                 try:
-                    checkpoint = CampaignStore._read(directory / "save" / name, max_read_bytes=_MENU_CHECKPOINT_BYTES)
+                    checkpoint = CampaignStore._read(directory / "save" / name, max_read_bytes=CHECKPOINT_MAX_BYTES)
                 except _ERRORS:
                     continue
                 by_id.setdefault(checkpoint["campaign_id"], set()).add(directory)
@@ -301,8 +297,6 @@ class CloudBackups:
                 _LOG.warning("Could not restore co-op backup %s: %s", path.name, error)
 
     def _restore(self, directory, checkpoint, archive, slots, identity):
-        from .service import _MENU_CHECKPOINT_BYTES
-
         save = directory / "save"
         for branch in (directory, save):
             branch.mkdir(exist_ok=True)
@@ -357,7 +351,7 @@ class CloudBackups:
                     _LOG.warning("Could not remove a deleted guest save generation %s: %s", slot, error)
 
         return CampaignStore.restore_backup(save, checkpoint, install, remove_deleted_generations,
-                                            max_read_bytes=_MENU_CHECKPOINT_BYTES)
+                                            max_read_bytes=CHECKPOINT_MAX_BYTES)
 
     async def backup_after_host(self, campaign, session):
         """Archive the last durable checkpoint when hosting ends."""

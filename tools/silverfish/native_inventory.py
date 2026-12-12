@@ -114,13 +114,18 @@ def take_ammo_target(value):
     return None
 
 
-def valid_take_ammo_result(weapon, ammo, rounds):
-    if not isinstance(weapon, str) or not isinstance(ammo, str) or type(rounds) is not int or rounds < 1:
+def valid_take_ammo_result(weapon, ammo, rounds, *, reflected=False):
+    if (not isinstance(weapon, str) or not isinstance(ammo, str) or type(rounds) is not int
+            or not 1 <= rounds <= MAX_TAKE_AMMO_ROUNDS):
         return False
     if weapon in BOLT_ACTION_UNLOADS:
         return ammo in BOLT_ACTION_AMMO and rounds <= BOLT_ACTION_UNLOAD_CAPACITY
     magazine = TAKE_AMMO_MAGAZINES.get(weapon)
     round_type = AMMO_BY_PATH.get(ammo)
+    if reflected and (magazine is None or round_type is None):
+        # Resident native receipts prove the loaded row and both item classes.
+        return bool(item_class_name(weapon, 512) and item_class_name(ammo, 512)
+                    and (magazine is None or rounds <= magazine.capacity))
     return (magazine is not None and round_type is not None and rounds <= magazine.capacity
             and compatible_magazine_round(magazine.ammo, round_type))
 
@@ -192,7 +197,8 @@ def parse_local_take_ammo(raw, fields):
     command, area, pawn, source, created, ammo, before, remaining, taken, weapon = rows[1]
     if ((command, area, pawn, source, before, remaining, taken) != (
             TAKE_AMMO, fields[4], fields[6], fields[7], fields[8], "0", fields[8])
-            or not valid_guid(created) or created == source or not valid_take_ammo_result(weapon, ammo, int(before))):
+            or not valid_guid(created) or created == source
+            or not valid_take_ammo_result(weapon, ammo, int(before), reflected=True)):
         raise RuntimeError("The local Take Ammo receipt did not verify both inventory rows")
     return {"new_guid": created, "class_path": ammo, "weapon_class": weapon}
 
@@ -206,7 +212,7 @@ async def split_stack(host, bridge, character: str, target, operation: str, *, u
         visit, separator, guid = pieces[0].partition("@") if pieces else ("", "", "")
         if (len(pieces) != 5 or not separator or visit != host.zone_epoch
                 or not (selected := take_ammo_target(f"{guid}|{pieces[1]}")) or not valid_guid(pieces[2])
-                or pieces[2] == guid or not valid_take_ammo_result(pieces[3], pieces[4], selected[1])):
+                or pieces[2] == guid or not valid_take_ammo_result(pieces[3], pieces[4], selected[1], reflected=True)):
             raise party.RuleError("native_inventory_take_ammo_refused_visit_or_report")
         preview_guid = pieces[2]
         native_classes = tuple(pieces[3:])
@@ -269,7 +275,9 @@ async def split_stack(host, bridge, character: str, target, operation: str, *, u
             raise
         proof = snapshot.get(key, {})
         ammo_class = proof.get("class_path")
-        qualified = (valid_take_ammo_result(proof.get("weapon_class"), ammo_class, expected)
+        weapon_class = proof.get("weapon_class")
+        qualified = (valid_take_ammo_result(weapon_class, ammo_class, expected, reflected=resident)
+                     and (not resident or native_classes == (weapon_class, ammo_class))
                      if unload else split_class_path(ammo_class))
         proof_fields = ("map", "pawn", "source_guid", "destination_guid", "quantity_before", "quantity_after", "quantity_moved") if merge else (
             "map", "pawn", "source_guid", "new_guid", "quantity_before", "remaining", "split")

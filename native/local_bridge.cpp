@@ -187,6 +187,8 @@ namespace
     constexpr std::uint32_t local_prop_pose_limit = 768;
     constexpr std::uint32_t stock_loot_motion_limit = 64 * 1024;
     constexpr std::uint32_t remote_footsteps_limit = 2048;
+    constexpr std::size_t resident_footstep_frames_limit = 8;
+    constexpr std::string_view resident_steps_tag = "native-footsteps-v2";
     constexpr std::uint32_t weapon_cues_limit = 16 * 1024;
     constexpr std::size_t weapon_cue_capacity = 36;
     constexpr std::size_t weapon_cue_limit = 1024;
@@ -451,7 +453,13 @@ namespace
     std::string remote_avatar_poses;
     BridgeClock::time_point remote_avatar_pose_received;
     std::string remote_footsteps;
-    std::chrono::steady_clock::time_point remote_footsteps_expires;
+    BridgeClock::time_point remote_footsteps_expires;
+    struct ResidentFootstepFrame
+    {
+        std::string payload;
+        BridgeClock::time_point expires;
+    };
+    std::deque<ResidentFootstepFrame> resident_footstep_frames;
     struct WeaponCue
     {
         std::string record;
@@ -1148,6 +1156,7 @@ namespace
         remote_avatar_poses.clear();
         guest_sprint_frame = {};
         remote_footsteps.clear();
+        resident_footstep_frames.clear();
         weapon_cues_enabled = false;
         clear_weapon_cues();
         native_events_heartbeat = stock_board_heartbeat = host_dig_heartbeat = 0;
@@ -11636,8 +11645,22 @@ extern "C" __declspec(dllexport) int SilverfishBridgePublishFootstepsV1(const ch
     if (!data || !size || size > remote_footsteps_limit) return 0;
     std::lock_guard lock(mutex);
     if (!attached) return 0;
-    remote_footsteps.assign(data, size);
-    remote_footsteps_expires = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    const std::string_view frame{data, size};
+    const auto now = BridgeClock::now();
+    const auto expiry = now + std::chrono::milliseconds(150);
+    if (frame.starts_with("native-footsteps-v2\n"))
+    {
+        while (!resident_footstep_frames.empty() && resident_footstep_frames.front().expires <= now)
+            resident_footstep_frames.pop_front();
+        if (resident_footstep_frames.size() == resident_footstep_frames_limit)
+            resident_footstep_frames.pop_front();
+        resident_footstep_frames.push_back({std::string{frame}, expiry});
+    }
+    else
+    {
+        remote_footsteps.assign(frame);
+        remote_footsteps_expires = expiry;
+    }
     return 1;
 }
 

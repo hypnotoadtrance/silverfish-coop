@@ -67,6 +67,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
             control=Mock(),
             gameplay_action=AsyncMock(side_effect=self.respond),
         )
+        self.client.bridge.snapshot = Mock(side_effect=lambda: self.client.last_game)
         self.view = guest.GuestBarter()
         self.set_state("opening")
         self.addAsyncCleanup(self.view.close)
@@ -90,6 +91,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
     async def confirmation(self):
         self.set_state("confirming")
         event = guest.parse_event(CONFIRM)
+        self.client.last_game[guest.CONFIRM_ROW] = event
         await self.view.sync(self.client, True, [event, event])
         return event
 
@@ -112,12 +114,55 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.confirmation()
         await asyncio.sleep(0)
         self.client.gameplay_action.assert_not_awaited()
-        self.assertTrue(self.view.mutation_pending(self.client.stock_interaction_scope()))
+        visit = self.client.stock_interaction_scope()
+        self.assertTrue(self.view.mutation_pending(visit))
+        self.assertIsNone(self.view.pending_window(visit))
         personal.pending[:] = [combat.MeleeContactInput(scope, 2, f"{'E' * 32}|contact")]
         await asyncio.wait_for(self.view.task, .5)
         self.client.gameplay_action.assert_awaited_once()
         self.assertEqual(self.client.gameplay_action.await_args.args[0], host.EXCHANGE)
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.SETTLE)
+
+    async def test_closing_barter_before_first_submit_releases_the_window(self):
+        for close_row in (True, False):
+            with self.subTest(close_row=close_row):
+                await self.view.close()
+                self.set_state("opening")
+                await self.open_view()
+                self.client.last_game["native_resident_guest_status"] = True
+                self.client.bridge.resident_personal_input_pending = Mock(return_value=False)
+                scope = SESSION, VISIT, SAVE, OBSERVATORY, PAWN
+                personal = SimpleNamespace(pending=[combat.MeleeContactInput(scope, 1, f"{GIVE}|contact")])
+                self.client.guest_personal_actions = personal
+                await self.confirmation()
+                await asyncio.sleep(0)
+                task = self.view.task
+                self.client.gameplay_action.assert_not_awaited()
+                if not close_row:
+                    del self.client.last_game[guest.SESSION]
+                event = guest.parse_event([guest.EVENT_ROW, "close", *STATUS])
+                await self.view.sync(self.client, True, [event] if close_row else [])
+                personal.pending.clear()
+                self.assertTrue(task.cancelled())
+                self.assertFalse(self.view.mutation_pending(self.client.stock_interaction_scope()))
+                self.client.gameplay_action.assert_not_awaited()
+                self.client.bridge.command.assert_not_awaited()
+
+    async def test_first_barter_submit_rechecks_the_current_screen_after_combat_wait(self):
+        await self.open_view()
+        self.client.last_game["native_resident_guest_status"] = True
+        self.client.bridge.resident_personal_input_pending = Mock(return_value=False)
+        scope = SESSION, VISIT, SAVE, OBSERVATORY, PAWN
+        personal = SimpleNamespace(pending=[combat.MeleeContactInput(scope, 1, f"{GIVE}|contact")])
+        self.client.guest_personal_actions = personal
+        await self.confirmation()
+        await asyncio.sleep(0)
+        self.client.bridge.snapshot.side_effect = None
+        self.client.bridge.snapshot.return_value = {"save_scope": SAVE, "map": OBSERVATORY}
+        personal.pending.clear()
+        await asyncio.wait_for(self.view.task, .5)
+        self.client.gameplay_action.assert_not_awaited()
+        self.client.bridge.command.assert_not_awaited()
 
     async def test_catalog_does_not_block_gameplay_and_close_cancels_old_reply(self):
         waiting = asyncio.Event()
@@ -364,6 +409,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.view.sync(self.client, True)
         scope = self.client.stock_interaction_scope()
         self.assertTrue(self.view.mutation_pending(scope))
+        self.assertIsNotNone(self.view.pending_window(scope))
         departure = asyncio.create_task(self.view.flush_mutation(scope))
         await asyncio.sleep(0)
         self.assertFalse(departure.done())

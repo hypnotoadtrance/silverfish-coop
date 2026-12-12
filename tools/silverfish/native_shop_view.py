@@ -496,7 +496,8 @@ class ShopView:
                     or tuple(proof.get(key) for key in ("state", "owner", "map", "source_guid", "quantity_before", "split", "remaining"))
                     != ("unloaded", client.invite["character_id"], area, guid, rounds, rounds, 0)
                     or not valid_guid(ammo := proof.get("new_guid")) or ammo == guid
-                    or not native_inventory.valid_take_ammo_result(proof.get("weapon_class"), proof.get("class_path"), rounds)
+                    or not native_inventory.valid_take_ammo_result(
+                        proof.get("weapon_class"), proof.get("class_path"), rounds, reflected=resident)
                     or resident and any(proof.get(key) != value for key, value in local.items())):
                 raise RuntimeError("The host did not verify Take Ammo in the guest backpack")
         if client.stock_interaction_scope() != expected_scope:

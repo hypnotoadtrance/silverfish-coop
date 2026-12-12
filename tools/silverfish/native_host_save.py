@@ -28,6 +28,7 @@ from .travel import BLACK_MARKET, BOROUGH, DEAD_BRIDGE, SCIENTIST_SHOP
 
 SLOT = re.compile(r"SFCoop_[0-9a-f]{32}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+CHECKPOINT_MAX_BYTES = 128 * 1024**2
 STOCK_START_MODES = ("Mercy", "Respawn_WtPenalty", "Decimation")
 SCOPE_FIELD = "native_save_scope"
 CQC_DROP_SOURCES = ENEMY_LOOT_ZONES[DEAD_BRIDGE].actors
@@ -168,11 +169,39 @@ def guest_record(profile: Profile, saved: dict, character_id: str) -> dict:
 
 
 def references(checkpoint: dict) -> list[dict]:
-    world = checkpoint["world"]
-    host = [world["native_host_save"]] if world.get("native_host_save") else []
-    guest = [record["state"]["native_guest_save"] for record in checkpoint["characters"].values()
-             if record["state"].get("native_guest_save")]
-    return host + guest + _escrow_frames(checkpoint) + list(_wipe_frames(world).values())
+    host, guests, escrow, wipe = _checkpoint_frames(checkpoint)
+    frames = [*guests.values(), *escrow, *wipe.values()]
+    if host is not None:
+        frames.insert(0, host)
+    return frames
+
+
+def _checkpoint_frames(checkpoint):
+    try:
+        world = checkpoint["world"]
+        host = world.get("native_host_save")
+        guests = {}
+        for key, row in checkpoint["characters"].items():
+            if (frame := row["state"].get("native_guest_save")) is not None:
+                guests[key] = frame
+        escrow = _escrow_frames(checkpoint)
+        wipe = _wipe_frames(world)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise CampaignFormatError("The campaign has invalid stock save references") from error
+    if type(wipe) is not dict:
+        raise CampaignFormatError("The campaign has invalid stock wipe save references")
+    return host, guests, escrow, wipe
+
+
+def verify_reference_sizes(frames) -> None:
+    try:
+        sizes = [frame.get("size") for frame in frames]
+    except AttributeError as error:
+        raise CampaignFormatError("The campaign has invalid stock save references") from error
+    if any(type(size) is not int or size < 16 for size in sizes):
+        raise CampaignFormatError("The campaign has invalid stock save sizes")
+    if sum(sizes) > CHECKPOINT_MAX_BYTES:
+        raise CampaignFormatError("The campaign exceeds the total stock save size limit")
 
 
 def _wipe_frames(world: dict) -> dict:
@@ -354,22 +383,26 @@ def _escrow_frames(checkpoint: dict) -> list[dict]:
 
 def verify_checkpoint(profile: Path, checkpoint: dict) -> None:
     profile = checkpoint_profile(profile, checkpoint)
-    host = verify(profile, checkpoint["world"])
+    world = checkpoint["world"]
+    host, guests, escrow, wipe = _checkpoint_frames(checkpoint)
+    if isinstance(profile, SaveScope):
+        frames = [*guests.values(), *escrow, *wipe.values()]
+        if host is not None:
+            frames.append(host)
+        verify_reference_sizes(frames)
+    verify(profile, world)
     slots = {host["slot"]} if host else set()
-    for character_id, character in checkpoint["characters"].items():
-        saved = character["state"].get("native_guest_save")
-        if saved is None:
-            continue
+    for character_id, saved in guests.items():
         frame = guest_record(profile, saved, character_id)
         if frame["slot"] in slots:
             raise CampaignFormatError("Two campaign owners reference the same Unreal save generation")
         slots.add(frame["slot"])
-    for frame in _escrow_frames(checkpoint):
+    for frame in escrow:
         verify_record(profile, frame)
         if frame["slot"] in slots:
             raise CampaignFormatError("A stock escrow shares another Unreal save generation")
         slots.add(frame["slot"])
-    for character, frame in _wipe_frames(checkpoint["world"]).items():
+    for character, frame in wipe.items():
         if character == "host":
             verify_record(profile, frame)
         elif character in checkpoint["characters"]:

@@ -250,6 +250,7 @@ class GuestBarter:
         self.menu = None
         self.task = None
         self.exchange = None
+        self.exchange_submitted = False
         self.stock_id = None
         self.open_attempted = False
         self.confirmation = None
@@ -258,21 +259,26 @@ class GuestBarter:
         self.settling = False
         self.retired = None
 
-    async def close(self):
+    async def _cancel_task(self):
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
+            self.task = None
+        self.exchange = None
+        self.exchange_submitted = False
+
+    async def close(self):
+        await self._cancel_task()
         self.__init__()
 
     def pending_window(self, scope):
-        exchange = self.exchange
-        if exchange is not None and exchange.screen.visit_key == scope and not self.task.done():
-            return native_trade_screen.Window(scope, "barter", exchange.screen.opened, exchange.save)
+        if self.exchange_submitted and self.mutation_pending(scope):
+            return native_trade_screen.Window(scope, "barter", self.exchange.screen.opened, self.exchange.save)
         return None
 
     def mutation_pending(self, scope):
-        return self.pending_window(scope) is not None
+        return self.exchange is not None and self.exchange.screen.visit_key == scope and not self.task.done()
 
     async def flush_mutation(self, scope):
         if self.mutation_pending(scope):
@@ -287,23 +293,25 @@ class GuestBarter:
     async def sync(self, client, active, events=()):
         row = client.last_game.get(SESSION)
         menu = _local_menu(client, row) if active else None
-        if menu is None and self.menu is not None and _waiting_for_link(client, self.menu):
+        observed = menu or self.menu
+        closed = observed is not None and any(event == ScreenState(observed.screen, "close") for event in events)
+        if (menu is None and self.menu is not None and _waiting_for_link(client, self.menu)
+                and (not closed or self.exchange_submitted)):
             return
-        closed = menu is not None and any(event == ScreenState(menu.screen, "close") for event in events)
         if menu is not None and self.retired == menu:
             return
         if self.exchange is not None and _same_visit(client, self.exchange):
-            if not self.task.done():
+            if (not self.task.done() and (self.exchange_submitted
+                    or not closed and menu == self.exchange and row.state == "confirming")):
                 return
-            await self.task
-            self.exchange, self.task = None, None
+            await self._cancel_task()
         if menu != self.menu or closed:
             wallet_after = self.wallet_after if self.menu is not None and _same_visit(client, self.menu) else 0.0
             await self.close()
             self.wallet_after = wallet_after
             self.menu = None if closed else menu
             if closed:
-                self.retired = menu
+                self.retired = observed
         if self.menu is None:
             return
         for event in events:
@@ -418,16 +426,30 @@ class GuestBarter:
                 await asyncio.sleep(.25)
                 continue
             if body is None and refusal is None:
-                if offered and native_resident_combat.pending_item_combat(client, offered, removing=True):
+                first_submit = not self.exchange_submitted
+                if first_submit:
                     if not _still_current(client, menu, "confirming"):
                         return
-                    await asyncio.sleep(.05)
-                    continue
-                offered = None
+                    if offered and native_resident_combat.pending_item_combat(client, offered, removing=True):
+                        await asyncio.sleep(.05)
+                        continue
+                    # The combat callback and the menu poll run independently.
+                    # Read the latest native screen before the first send.
+                    frame = client.bridge.snapshot()
+                    if frame is None:
+                        await asyncio.sleep(.05)
+                        continue
+                    if (frame.get(SESSION) != ScreenState(menu.screen, "confirming")
+                            or frame.get(CONFIRM_ROW) != confirmation):
+                        return
+                    self.exchange_submitted = True
                 try:
                     report = await _proof(client, host.EXCHANGE, menu, operation, target)
                 except (OSError, RuntimeError, ValueError) as error:
                     code = str(error)
+                    if first_submit and isinstance(error, RuntimeError) and code == "game_connection_unavailable":
+                        # The guest rejected the request before calling the transport.
+                        self.exchange_submitted = False
                     if (isinstance(error, ValueError) and _BUSINESS_REFUSAL.fullmatch(code)
                             and code != "barter_refused_operation_conflict"):
                         refusal = code

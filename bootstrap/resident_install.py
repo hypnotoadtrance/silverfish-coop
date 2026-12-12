@@ -16,7 +16,7 @@ from . import install_stage, install_stock, release_setup, resident_boot_config
 from .release_bundle import _pe
 
 
-_GAME_BUILD = "8682dc057e1b38738862760a8c3b848a837c81d72c0e6ddffa3b7f963960374d"
+_GAME_BUILD = runtime.QUALIFIED_GAME_BUILD
 _CONTENT_MANIFEST = Path("silverfish-coop-stage.json")
 _MODS = runtime.SHIPPING.parent / "ue4ss" / "Mods"
 _ACTIVATION = _MODS / "mods.txt"
@@ -56,14 +56,12 @@ def _install_lock(game: Path):
 
 def _game_build(game: Path) -> str:
     install_stock._ordinary(game / "SilverFish.exe")
-    digest = sha256()
-    for relative in (runtime.SHIPPING, *(runtime.PAKS / name for name in runtime.STOCK_PACKAGES)):
-        stock = game / relative
-        install_stock._ordinary(stock)
-        digest.update(bytes.fromhex(runtime._file_sha256(stock)))
-    if digest.hexdigest() != _GAME_BUILD:
+    for relative in runtime.STOCK_BUILD_FILES:
+        install_stock._ordinary(game / relative)
+    digest = runtime.stock_game_build(game)
+    if digest != _GAME_BUILD:
         raise ValueError("The installed Project Silverfish build does not match this co-op package")
-    return digest.hexdigest()
+    return digest
 
 
 def _activation(raw: bytes | None) -> bytes:

@@ -8,6 +8,7 @@ import re
 from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError
 from .control import NAME
 from .direct_ip import _password_bytes
+from .runtime import STOCK_MISMATCH_MESSAGE, network_stock_ready
 from .title_form_model import Choice, Field, Page, Selection
 from .title_host_campaigns import CampaignEntry, character_profile_images
 
@@ -364,6 +365,8 @@ class HostForms:
         except ValueError:
             draft.password = ""
             return self._settings("Enter a password of up to 128 characters, or turn off Require Password.", "password")
+        if not await network_stock_ready():
+            return self._settings(STOCK_MISMATCH_MESSAGE, "start")
         self._page = None
         return Selection("host", host_settings=(name, bind, port), direct_password=password,
                          stock_creator=not self._resume, stock_resume=self._resume, steam_access=draft.steam_access,

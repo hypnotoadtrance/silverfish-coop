@@ -7,6 +7,7 @@ from typing import Protocol
 
 from . import direct_ip
 from .join_admission import CHECKPOINT_PENDING, REFUSAL_MESSAGES
+from .runtime import STOCK_MISMATCH_MESSAGE, network_stock_ready
 from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamLobbyUnavailable, SteamRoute
 from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
 from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
@@ -94,6 +95,9 @@ class JoinForms:
         self._offer = self._generation()
         self._settings.begin_native(self._offer)
         self._action = action
+        if not await network_stock_ready():
+            return self._show("join-stock-unavailable", "Join Game", (_BACK,),
+                              note=STOCK_MISMATCH_MESSAGE, focus="back")
         if action == "join":
             return self._endpoint()
         if self._steam is None:

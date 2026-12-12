@@ -153,6 +153,40 @@ class StackSplitTests(unittest.IsolatedAsyncioTestCase):
             bridge.command.assert_awaited_once()
             host.checkpoint_native.assert_not_awaited()
 
+    async def test_resident_unload_verifies_reflected_weapon_and_ammo_in_both_native_receipts(self):
+        weapon = "/CoopContent/Weapons/Wep_Test.Wep_Test_C"
+        ammo = "/CoopContent/Ammo/Ammo_Test.Ammo_Test_C"
+        nonce, visit, created = "1" * 32, "2" * 32, "A" * 32
+        stock_row = f"{inventory.TAKE_AMMO}\t{OBSERVATORY}\t{PAWN}\t{GUID}\t{created}\t{ammo}\t4\t0\t4\t{weapon}\n"
+        local_fields = (nonce, inventory.TAKE_AMMO_LOCAL, "3" * 32, visit, OBSERVATORY, "4" * 32, PAWN, GUID, "4")
+        local_header = (f"{inventory.TAKE_AMMO_LOCAL_REPLY}\t1\t{nonce}\tconnected\t{OBSERVATORY}\t"
+                        f"{PAWN}\t{GUID}\taccepted\tunloaded\n")
+        local_proof = inventory.parse_local_take_ammo(local_header + stock_row, local_fields)
+        self.assertEqual(local_proof, {"weapon_class": weapon, "class_path": ammo, "new_guid": created})
+        self.assertFalse(inventory.valid_take_ammo_result(weapon, ammo, 4))
+        self.assertFalse(inventory.valid_take_ammo_result(weapon, ammo + "_other", 4, reflected=True))
+
+        raw = (inventory.ACTION_REPLY_HEADER + f"schema\t1\nseq\t1\nack\t{nonce}\taccepted\tunloaded\n"
+               f"session\thost\thosting\t{OBSERVATORY}\t0\t0\n" + stock_row)
+        with TemporaryDirectory() as temporary, CampaignStore(temporary) as store:
+            host = self.host(store)
+            host.resident_native_host, host.zone_epoch = True, visit
+            host.last_game[inventory.TAKE_AMMO_CAPABILITY] = 1
+            decoder = Bridge(Path(temporary), Mock())
+
+            async def dispatch(*arguments, **kwargs):
+                self.assertEqual(arguments, (inventory.TAKE_AMMO, PAWN, GUID, created, "guest", weapon, ammo, "4"))
+                return decoder._local_inventory_action_reply(raw, (nonce, *arguments))
+
+            bridge = SimpleNamespace(command=AsyncMock(side_effect=dispatch))
+            target = f"{visit}@{GUID}|4|{created}|{weapon}|{ammo}"
+            with patch.object(inventory, "retain_guest_save", new=AsyncMock(return_value=True)):
+                result = await inventory.split_stack(host, bridge, "guest", target, OPERATION, unload=True)
+                self.assertEqual(await inventory.split_stack(host, bridge, "guest", target, OPERATION, unload=True), result)
+            self.assertEqual({key: result[inventory.TAKE_AMMO_KEY][key] for key in local_proof}, local_proof)
+            bridge.command.assert_awaited_once()
+            host.checkpoint_native.assert_not_awaited()
+
     async def test_backpack_sort_is_qualified_to_one_guest_and_replays_once(self):
         with TemporaryDirectory() as temporary, CampaignStore(temporary) as store:
             host = self.host(store)

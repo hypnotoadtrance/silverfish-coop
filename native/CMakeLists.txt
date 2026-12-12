@@ -27,6 +27,8 @@ add_library(SilverfishCoopNative SHARED
     transport_items.cpp world_scene.cpp zone_exit.cpp)
 target_compile_features(SilverfishCoopNative PRIVATE cxx_std_23)
 target_link_libraries(SilverfishCoopNative PRIVATE UE4SS)
+include(release_provenance.cmake)
+silverfish_release_provenance(SilverfishCoopNative gameplay)
 if(MSVC)
     target_link_options(SilverfishCoopNative PRIVATE "/PDBALTPATH:SilverfishCoopNative.pdb")
 endif()
@@ -34,3 +36,8 @@ set_target_properties(SilverfishCoopNative PROPERTIES
     OUTPUT_NAME main
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/SilverfishCoopNative"
 )
+
+option(SILVERFISH_BUILD_EMBEDDED_RUNTIME "Build the packaged Python host alongside the gameplay DLL" OFF)
+if(SILVERFISH_BUILD_EMBEDDED_RUNTIME)
+    add_subdirectory(embedded_runtime)
+endif()

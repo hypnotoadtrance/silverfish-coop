@@ -7,7 +7,7 @@ import threading
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from tools.silverfish import embedded_startup, native_host_save
@@ -194,6 +194,37 @@ class SavedCampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different campaign profile"):
             saved_campaign(self.campaign, own_profile / "Saved", "Sibling")
 
+    def test_failed_character_file_cleanup_preserves_deletion_and_publishes_cloud_backup(self):
+        directory, host_slot = self.checkpoint("Expedition")
+        save = directory / "save"
+        with CampaignStore(save) as store:
+            identity = store.issue_guest("Guest")
+            character = store.create_character(name="Courier", **identity)["character_id"]
+            status = store.status()
+            storage = native_host_save.checkpoint_profile(self.profile, status)
+            slot = native_host_save.slot_path(storage, native_host_save.new_slot())
+            slot.write_bytes(b"GVAS" + bytes(40))
+            frame = dict(native_host_save.record(storage, slot.stem, CROSSROADS), character_id=character)
+            store.checkpoint(status["world"], {}, unleased_states={character: {"native_guest_save": frame}})
+        entry, = campaign_entries(self.campaign, self.saved)
+        unlink = Path.unlink
+        cloud = Mock()
+
+        def unlink_except_locked_character(path, *args, **kwargs):
+            if path == slot:
+                raise PermissionError(errno.EACCES, "Sharing violation", path)
+            return unlink(path, *args, **kwargs)
+
+        with (patch.object(Path, "unlink", unlink_except_locked_character),
+              self.assertLogs("tools.silverfish.title_host_campaigns", level="WARNING")):
+            self.assertEqual(manage_campaign(self.campaign, self.saved, entry, "delete-character", character, cloud), ())
+        cloud.publish.assert_called_once_with(directory)
+        updated, = campaign_entries(self.campaign, self.saved)
+        self.assertEqual(updated.revision, entry.revision + 1)
+        self.assertEqual(manage_campaign(self.campaign, self.saved, updated, "characters", None), ())
+        self.assertTrue(slot.is_file())
+        self.assertTrue(host_slot.is_file())
+
     def test_manage_characters_refreshes_the_same_save_after_a_new_character_arrives(self):
         directory, _ = self.checkpoint("Expedition")
         with CampaignStore(directory / "save") as store:
@@ -239,7 +270,7 @@ class SavedCampaignTests(unittest.TestCase):
         }
         checkpoint["characters"] = characters
         CampaignStore._validate(checkpoint)
-        CampaignStore._write(directory / "save" / "campaign.json", checkpoint)
+        CampaignStore._write(directory / "save" / "campaign.json", CampaignStore._encode(checkpoint))
         entry, = campaign_entries(self.campaign, self.saved)
         rows = manage_campaign(self.campaign, self.saved, entry, "characters", None)
         self.assertEqual([row[0] for row in rows], list(characters))

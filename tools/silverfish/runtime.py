@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 import contextlib
 from contextvars import ContextVar
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -111,6 +112,8 @@ WORLD_WEATHER_FIELDS = ("fog_density", "fog_falloff", "cloud_bottom_km", "cloud_
 MANIFEST = Path("Manifest_NonUFSFiles_Win64.txt")
 STOCK_PACKAGES = ("SilverFish-Windows.pak", "SilverFish-Windows.utoc",
                   "SilverFish-Windows.ucas", "global.utoc", "global.ucas")
+STOCK_BUILD_FILES = (SHIPPING, *(PAKS / name for name in STOCK_PACKAGES))
+QUALIFIED_GAME_BUILD = "8682dc057e1b38738862760a8c3b848a837c81d72c0e6ddffa3b7f963960374d"
 STOCK_ARCHIVE = PAKS / "SilverFish-Windows.ucas"
 SHARED_MEDIA = {
     Path("SilverFish/Content/Music/Radio"): ".wav",
@@ -233,6 +236,35 @@ def _file_sha256(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _stock_file_identity(paths: tuple[Path, ...]) -> tuple:
+    identity = []
+    for path in paths:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Expected an ordinary stock game file at {path}")
+        identity.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(identity)
+
+
+@lru_cache(maxsize=8)
+def _stock_content_digest(paths: tuple[Path, ...], _identity: tuple) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(bytes.fromhex(_file_sha256(path)))
+    return digest.hexdigest()
+
+
+def stock_game_build(game: Path) -> str:
+    paths = tuple(game / relative for relative in STOCK_BUILD_FILES)
+    identity = _stock_file_identity(paths)
+    digest = _stock_content_digest(paths, identity)
+    if _stock_file_identity(paths) != identity:
+        _stock_content_digest.cache_clear()
+        raise ValueError("The stock game files changed during verification")
+    return digest
+
+
 def _shared_stock_file(cache: Path, relative: Path, original: Path) -> Path | None:
     if relative == STOCK_ARCHIVE:
         cached = cache / relative.name
@@ -319,11 +351,7 @@ def prepare_game(work: Path, source: Path, ue4ss: Path, signatures: Path | None,
             enabled_mods = f"{CPP_MOD_NAME} : 1\n" + enabled_mods
         write_text(loader / "Mods/mods.txt", enabled_mods)
 
-        digest = hashlib.sha256()
-        for relative in (SHIPPING, *(PAKS / name for name in STOCK_PACKAGES)):
-            with (building / relative).open("rb") as stream:
-                digest.update(hashlib.file_digest(stream, "sha256").digest())
-        metadata = {"schema": 1, "game_build": digest.hexdigest(), "stock_files": len(files)}
+        metadata = {"schema": 1, "game_build": stock_game_build(building), "stock_files": len(files)}
         if cpp_hashes is not None:
             metadata["cpp_death_lab"] = cpp_hashes
         write_json(building / "silverfish-coop-stage.json", metadata)
@@ -332,6 +360,7 @@ def prepare_game(work: Path, source: Path, ue4ss: Path, signatures: Path | None,
 
 
 _installed_layout: ContextVar[tuple[Path, Path] | None] = ContextVar("installed_layout", default=None)
+_foreground_stock_check: ContextVar[tuple[Path, asyncio.Task] | None] = ContextVar("foreground_stock_check", default=None)
 
 
 @contextlib.contextmanager
@@ -428,7 +457,7 @@ def native_death_backend(work: Path, metadata: dict | None = None) -> str | None
 
 def qualified_authored_routes(work: Path) -> bool:
     metadata = read_json(stage_manifest(content_root(work)))
-    return (metadata.get("game_build") == "8682dc057e1b38738862760a8c3b848a837c81d72c0e6ddffa3b7f963960374d"
+    return (metadata.get("game_build") == QUALIFIED_GAME_BUILD
             and native_death_backend(work, metadata) == "cpp")
 
 
@@ -710,7 +739,58 @@ def release_version(metadata: dict) -> str | None:
     return version
 
 
+def _verify_foreground_stock(game: Path, metadata: dict) -> None:
+    if stock_game_build(game) != metadata.get("game_build"):
+        raise ValueError("The installed stock game files do not match the co-op release")
+
+
+STOCK_MISMATCH_MESSAGE = "Game files do not match this co-op build. Verify the game files in Steam and check your mod version."
+
+
+def _warm_stock_identity(game: Path) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        stock_game_build(game)
+
+
+@contextlib.contextmanager
+def prewarm_foreground_stock(work: Path):
+    game = content_root(work)
+    if not foreground_native_stage(work):
+        yield
+        return
+    task = asyncio.create_task(asyncio.to_thread(_warm_stock_identity, game))
+    token = _foreground_stock_check.set((game, task))
+    try:
+        yield
+    finally:
+        _foreground_stock_check.reset(token)
+        task.cancel()
+
+
+async def network_stock_ready() -> bool:
+    check = _foreground_stock_check.get()
+    if check is None:
+        return True
+    game, task = check
+    await asyncio.shield(task)
+    try:
+        metadata = read_json(stage_manifest(game))
+        await asyncio.to_thread(_verify_foreground_stock, game, metadata)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def staged_build(work: Path) -> str:
+    return _staged_build(work, verify_stock=True)
+
+
+def advertised_staged_build(work: Path) -> str:
+    """Supply Steam discovery metadata while the independent stock check runs."""
+    return _staged_build(work, verify_stock=False)
+
+
+def _staged_build(work: Path, *, verify_stock: bool) -> str:
     stage = content_root(work)
     metadata = read_json(stage_manifest(stage))
     if metadata.get("schema") != 1 or not (stage / SHIPPING).is_file():
@@ -724,6 +804,8 @@ def staged_build(work: Path) -> str:
             raise ValueError("The private native runtime requires a clean installation without co-op Lua")
         parts = ["silverfish-coop-private-native-v1", game_build, _code_fingerprint(REPO / "tools/silverfish", ".py")]
     elif foreground_native_stage(work, metadata):
+        if verify_stock:
+            _verify_foreground_stock(stage, metadata)
         parts = ["silverfish-coop-foreground-native-v1", game_build, _code_fingerprint(REPO / "tools/silverfish", ".py")]
     else:
         if not (scripts / "main.lua").is_file():
@@ -2282,7 +2364,7 @@ class Bridge:
         self._local_guest_weapon = receipt["sequence"], receipt["map"], pawn, weapon
         return self._with_guest_weapon(game, pawn, weapon)
 
-    def _parse_status(self, text: str, *, cache: bool = True) -> dict | None:
+    def _parse_status(self, text: str, *, cache: bool = True, reflected_take_ammo: bool = False) -> dict | None:
         fields = [""]
         try:
             if cache and text == getattr(self, "_status_text", None):
@@ -3566,7 +3648,8 @@ class Bridge:
                         quantity_moved=moved)
                 elif (fields[0] == native_inventory.TAKE_AMMO and len(fields) == 10 and data.get("map") == fields[1]
                       and valid_guid(fields[3]) and valid_guid(fields[4]) and fields[3] != fields[4]
-                      and native_inventory.valid_take_ammo_result(fields[9], fields[5], int(fields[6]))):
+                      and native_inventory.valid_take_ammo_result(fields[9], fields[5], int(fields[6]),
+                                                                  reflected=reflected_take_ammo)):
                     data[native_inventory.TAKE_AMMO_KEY] = dict(
                         map=fields[1], pawn=fields[2], source_guid=fields[3], new_guid=fields[4], class_path=fields[5],
                         quantity_before=int(fields[6]), remaining=int(fields[7]), split=int(fields[8]), weapon_class=fields[9],
@@ -4977,7 +5060,8 @@ class Bridge:
     def _local_inventory_action_reply(self, raw: str, fields: tuple[str, ...]) -> dict:
         body = raw.removeprefix(native_inventory.ACTION_REPLY_HEADER)
         lines = body.splitlines()
-        status = (self._parse_status(body, cache=False)
+        reflected = len(fields) == 9 and fields[1] == native_inventory.TAKE_AMMO
+        status = (self._parse_status(body, cache=False, reflected_take_ammo=reflected)
                   if len(raw) <= 4096 and body.endswith("\n") and len(lines) in (4, 5) else None)
         if (not status or status.get("mode") != "host" or status.get("state") != "hosting"
                 or status.get("ack", {}).get("id") != fields[0]):

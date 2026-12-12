@@ -25,6 +25,7 @@ from .guest_request_scope import mark_effect
 
 SCHEMA_VERSION = 2
 DEFAULT_RECONNECT_GRACE = 90.0
+CHECKPOINT_MAX_BYTES = 8 * 1024**2
 _CREDENTIAL_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _DIGEST_RE = re.compile(r"[a-f0-9]{64}")
 _WINDOWS_REPLACE_RETRY_DELAYS = (0.025, 0.05, 0.1, 0.2)
@@ -169,6 +170,7 @@ class CampaignStore:
 
     Optional content validators check restored saves and new world or character
     state before it is published. Identity-only writes reuse the accepted saves.
+    A supplied byte limit applies to both reading and publishing checkpoints.
     """
 
     def __init__(self, directory, *, clock=time.monotonic, verify_world=None, verify_checkpoint=None,
@@ -180,8 +182,11 @@ class CampaignStore:
         self._clock = clock
         self._verify_world = verify_world
         self._verify_checkpoint = verify_checkpoint
+        self._max_checkpoint_bytes = max_read_bytes
         self._mutex = threading.RLock()
         self._writer = threading.Lock()
+        self._async_writer = asyncio.Lock()
+        self._pending_checkpoints = 0
         self._checkpoint_idle = asyncio.Event()
         self._checkpoint_idle.set()
         self._lease_by_id: dict[str, _Lease] = {}
@@ -189,7 +194,7 @@ class CampaignStore:
         self._lock_file = self._lock_directory(self.directory)
         self.recovered = False
         try:
-            self._data = self._load_or_create(require_existing, verify_initial_checkpoint, max_read_bytes)
+            self._data, self._encoded = self._load_or_create(require_existing, verify_initial_checkpoint)
         except BaseException:
             self.close()
             raise
@@ -231,18 +236,21 @@ class CampaignStore:
             raise
         return handle
 
-    def _load_or_create(self, require_existing, verify_initial_checkpoint, max_read_bytes):
+    def _load_or_create(self, require_existing, verify_initial_checkpoint):
         def read_initial(path):
-            data = self._read(path, max_read_bytes=max_read_bytes)
+            body = self._read_bytes(path, max_read_bytes=self._max_checkpoint_bytes)
+            data = self.decode(body)
             if verify_initial_checkpoint is not None:
                 verify_initial_checkpoint(data)
             self._verify_content(data)
-            return data
+            return data, body
 
-        data, self.recovered = self._select_existing(self.path, self.previous_path, read_initial)
-        if data is not None and not self.recovered:
-            return data
-        if data is None:
+        found, self.recovered = self._select_existing(self.path, self.previous_path, read_initial)
+        if found is not None:
+            data, body = found
+            if not self.recovered:
+                return found
+        else:
             if require_existing:
                 raise CampaignFormatError("The selected campaign checkpoint is missing.")
             data = {
@@ -253,8 +261,9 @@ class CampaignStore:
                 "guests": {},
                 "characters": {},
             }
-        self._write(self.path, data)
-        return data
+            body = self._encode(data, max_bytes=self._max_checkpoint_bytes)
+        self._write(self.path, body)
+        return data, body
 
     @staticmethod
     def _select_existing(path, previous_path, read_verified):
@@ -297,30 +306,34 @@ class CampaignStore:
 
     @staticmethod
     def _read(path, *, max_read_bytes=None):
+        return CampaignStore.decode(CampaignStore._read_bytes(path, max_read_bytes=max_read_bytes))
+
+    @staticmethod
+    def _read_bytes(path, *, max_read_bytes):
         try:
             if max_read_bytes is None:
-                body = path.read_text(encoding="utf-8")
-            else:
-                info = path.lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_size > max_read_bytes
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                        or path.resolve(strict=True) != path.absolute()):
-                    raise CampaignFormatError("The campaign checkpoint does not qualify for the title picker.")
-                with path.open("rb") as stream:
-                    body = stream.read(max_read_bytes + 1)
-                if len(body) > max_read_bytes:
-                    raise CampaignFormatError("The campaign checkpoint exceeds the title picker size limit.")
-                body = body.decode("utf-8")
+                return path.read_bytes()
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or path.resolve(strict=True) != path.absolute()):
+                raise CampaignFormatError("The campaign checkpoint does not qualify for the title picker.")
+            if info.st_size > max_read_bytes:
+                raise CampaignFormatError("The campaign checkpoint exceeds the title picker size limit.")
+            with path.open("rb") as stream:
+                body = stream.read(max_read_bytes + 1)
+            if len(body) > max_read_bytes:
+                raise CampaignFormatError("The campaign checkpoint exceeds the title picker size limit.")
+            return body
         except OSError as error:
             raise_if_checkpoint_busy(error)
             raise
-        except (ValueError, RecursionError) as exc:
-            raise CampaignFormatError(f"Invalid campaign JSON in {path.name}.") from exc
-        return CampaignStore.decode(body)
 
     @staticmethod
     def decode(body):
         try:
+            if isinstance(body, bytes):
+                body = body.decode("utf-8")
             data = json.loads(body, object_pairs_hook=_unique_object)
             CampaignStore._validate(data)
         except (ValueError, RecursionError) as exc:
@@ -336,26 +349,29 @@ class CampaignStore:
         damaged native file must not make an older backup eligible to restore.
         """
         cls._validate(checkpoint)
+        body = cls._encode(checkpoint, max_bytes=max_read_bytes)
         primary, previous = (directory / name for name in ("campaign.json", "campaign.previous.json"))
         with cls._lock_directory(directory):
             local = []
             for path in (primary, previous):
                 try:
-                    local.append(cls._read(path, max_read_bytes=max_read_bytes))
+                    local_body = cls._read_bytes(path, max_read_bytes=max_read_bytes)
+                    local.append((cls.decode(local_body), local_body))
                 except FileNotFoundError:
                     continue
             if any(value["campaign_id"] != checkpoint["campaign_id"] or value["revision"] >= checkpoint["revision"]
-                   for value in local):
+                   for value, _ in local):
                 return False
             deleted = {key for key, row in checkpoint["characters"].items() if row["state"].get(DELETED) is True}
-            removed = [row for value in local for key, row in value["characters"].items()
+            removed = [row for value, _ in local for key, row in value["characters"].items()
                        if key in deleted and row["state"].get(DELETED) is not True]
             install_generations()
             if removed:
-                cls._write(previous, checkpoint)
+                cls._write(previous, body)
             elif local:
-                cls._write(previous, max(local, key=lambda value: value["revision"]))
-            cls._write(primary, checkpoint)
+                _, previous_body = max(local, key=lambda revision: revision[0]["revision"])
+                cls._write(previous, previous_body)
+            cls._write(primary, body)
             if removed:
                 remove_deleted_generations(removed)
             return True
@@ -401,16 +417,21 @@ class CampaignStore:
             _validate_state(character["state"])
 
     @staticmethod
-    def _write(path, data):
+    def _encode(data, *, max_bytes=None):
         try:
-            body = json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            body = (json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         except (ValueError, RecursionError) as exc:
             raise CampaignFormatError("Campaign state cannot be serialized as JSON.") from exc
+        if max_bytes is not None and len(body) > max_bytes:
+            raise CampaignFormatError("The campaign checkpoint exceeds the title picker size limit.")
+        return body
 
+    @staticmethod
+    def _write(path, body):
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.",
+                mode="wb", dir=path.parent, prefix=f".{path.name}.",
                 suffix=".tmp", delete=False,
             ) as temp:
                 temp_path = Path(temp.name)
@@ -442,15 +463,16 @@ class CampaignStore:
         # remains available to readers while validation and disk writes run.
         with self._mutex:
             self._require_open()
-            previous = self._data
-            candidate["revision"] = previous["revision"] + 1
+            candidate["revision"] = self._data["revision"] + 1
         self._validate(candidate)
+        body = self._encode(candidate, max_bytes=self._max_checkpoint_bytes)
         if verify_content:
             self._verify_content(candidate)
-        self._write(self.previous_path, candidate if discard_previous else previous)
-        self._write(self.path, candidate)
+        self._write(self.previous_path, body if discard_previous else self._encoded)
+        self._write(self.path, body)
         with self._mutex:
             self._data = candidate
+            self._encoded = body
         return candidate["revision"]
 
     def require_management_revision(self, campaign_id, revision):
@@ -508,7 +530,7 @@ class CampaignStore:
 
     def register_direct_guest(self, guest_id: str, credential: str, *, steam_profile: tuple[str, str] | None = None) -> None:
         """Enroll the same local guest across retries without replacing an existing owner."""
-        with self._writer, self._mutex:
+        with self._writer:
             self._require_open()
             if not _is_uuid(guest_id) or type(credential) is not str or not _CREDENTIAL_RE.fullmatch(credential):
                 raise AuthenticationError("Campaign guest authentication failed.")
@@ -527,7 +549,8 @@ class CampaignStore:
                     if profile["name"] == "Steam player" and "steam_account" in guest:
                         profile.pop("name")
                     # Reconnect attribution is saved with the next campaign checkpoint.
-                    guest.update(profile)
+                    with self._mutex:
+                        guest.update(profile)
                 return
             if len(credential) != 43:
                 raise AuthenticationError("Invalid Direct IP guest credential.")
@@ -539,6 +562,11 @@ class CampaignStore:
                 **profile,
             }
             self._commit(candidate, verify_content=False)
+
+    async def register_direct_guest_async(self, guest_id: str, credential: str, *,
+                                          steam_profile: tuple[str, str] | None = None) -> None:
+        """Enroll a guest without delaying other relay traffic."""
+        await self._run_writer(self.register_direct_guest, guest_id, credential, steam_profile=steam_profile)
 
     def is_direct_guest(self, guest_id: str) -> bool:
         with self._mutex:
@@ -613,7 +641,7 @@ class CampaignStore:
 
             if appearance is None or not valid_profile(profile):
                 raise CharacterError("Invalid stock character profile.")
-        with self._writer, self._mutex:
+        with self._writer:
             self._require_open()
             if guest_id not in self._data["guests"]:
                 raise AuthenticationError("Unknown campaign guest.")
@@ -634,6 +662,11 @@ class CampaignStore:
                 self._add_character(candidate, guest_id, name, state, character_id)
                 self._commit(candidate, verify_content=False)
             return {"character_id": character_id, "name": name}
+
+    async def create_linked_character_async(self, guest_id, name, operation_id, *, appearance=None, profile=None):
+        """Publish a new character before returning its ID to the guest."""
+        return await self._run_writer(self.create_linked_character, guest_id, name, operation_id,
+                                      appearance=appearance, profile=profile)
 
     def list_characters(self, guest_id, credential):
         """Return only the authenticated guest's persistent characters."""
@@ -800,30 +833,35 @@ class CampaignStore:
 
     async def checkpoint_async(self, world, character_states, *, unleased_states=None, retained_states=None, after_commit=None):
         """Commit on a worker and run optional cleanup before releasing the writer."""
-        await self.wait_for_checkpoint()
-        self._checkpoint_idle.clear()
+        return await self._run_writer(self._write_checkpoint, world, character_states, unleased_states, after_commit,
+                                      retained_states=retained_states, checkpoint=True)
+
+    async def _run_writer(self, operation, *args, checkpoint=False, **kwargs):
+        if checkpoint:
+            self._pending_checkpoints += 1
+            self._checkpoint_idle.clear()
         try:
-            writer = asyncio.create_task(asyncio.to_thread(
-                self._write_checkpoint, world, character_states, unleased_states, after_commit,
-                retained_states=retained_states,
-            ))
-            try:
-                return await asyncio.shield(writer)
-            except asyncio.CancelledError:
-                # A cancelled request cannot cancel filesystem work already running.
-                # Drain it before opening the gate or allowing the host to close.
-                while not writer.done():
-                    try:
-                        await asyncio.shield(writer)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not writer.cancelled():
-                    writer.exception()
-                raise
+            async with self._async_writer:
+                writer = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+                try:
+                    return await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    # Filesystem work already running must finish before the next writer or host shutdown.
+                    while not writer.done():
+                        try:
+                            await asyncio.shield(writer)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not writer.cancelled():
+                        writer.exception()
+                    raise
         finally:
-            self._checkpoint_idle.set()
+            if checkpoint:
+                self._pending_checkpoints -= 1
+                if not self._pending_checkpoints:
+                    self._checkpoint_idle.set()
 
     def save_character(self, lease_id, state):
         """Save a connected or grace-reserved character and return the revision."""

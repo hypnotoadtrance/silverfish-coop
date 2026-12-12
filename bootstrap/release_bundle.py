@@ -175,8 +175,10 @@ def _stock_bootstrap(path: Path, sources: dict[str, bytes], temporary: Path) -> 
     return outer
 
 
-def _runtime(source: Path, addon: Path, sources: dict[str, bytes]) -> tuple[dict[str, bytes], bytes]:
+def _runtime(source: Path, addon: Path, sources: dict[str, bytes], *, revision: str) -> tuple[dict[str, bytes], bytes]:
     manifest_hash, addon_hash, package = install_stage._manifest(source, addon)
+    if package.get("app_revision") != revision:
+        raise ValueError("Embedded runtime manifest names a different release revision")
     lock = load_lock()
     locked_wheels = {row["name"]: (row["version"], row["source_sha256"]) for row in lock["wheels"]}
     wheels = package.get("wheels")
@@ -272,7 +274,7 @@ def assemble(output: Path, *, version: str, revision: str, bootstrap: Path, cpp_
         Path(os.path.abspath(path)) for path in (bootstrap, cpp_addon, embedded_addon, embedded_runtime)
     )
     sources = _sources(REPO, revision)
-    runtime, addon = _runtime(embedded_runtime, embedded_addon, sources)
+    runtime, addon = _runtime(embedded_runtime, embedded_addon, sources, revision=revision)
     gameplay = _read(cpp_addon, layout.FILE_LIMIT)
     _pe(gameplay, dll=True, name="gameplay add-on")
     if cpp_addon_sha256 is not None and (not layout.SHA256.fullmatch(cpp_addon_sha256)

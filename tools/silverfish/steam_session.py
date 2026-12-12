@@ -584,7 +584,8 @@ async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool, nati
             raise ValueError("Unexpected Steamworks redistributable")
         if sha256(path.read_bytes()).hexdigest() != STEAM_DLL_SHA256:
             raise ValueError("Unverified Steamworks redistributable")
-        build = runtime.staged_build(work)
+        # Native forms qualify stock before using a lobby or starting a listener.
+        build = (runtime.advertised_staged_build(work) if native_title else runtime.staged_build(work))
         metadata = runtime.read_json(runtime.stage_manifest(runtime.content_root(work)))
         version = runtime.release_version(metadata) or f"dev-{build[:7]}"
         api = Steamworks.open(path)

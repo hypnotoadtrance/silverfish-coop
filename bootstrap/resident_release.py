@@ -98,7 +98,7 @@ def assemble(output: Path, *, version: str, revision: str, cpp_addon: Path, embe
         Path(os.path.abspath(path)) for path in (cpp_addon, embedded_addon, embedded_runtime, ue4ss, signatures)
     )
     sources = release_bundle._sources(release_bundle.REPO, revision, fixed_sources=_RESIDENT_SOURCES)
-    runtime, addon = release_bundle._runtime(embedded_runtime, embedded_addon, sources)
+    runtime, addon = release_bundle._runtime(embedded_runtime, embedded_addon, sources, revision=revision)
     gameplay = release_bundle._read(cpp_addon, layout.FILE_LIMIT)
     release_bundle._pe(gameplay, dll=True, name="gameplay add-on")
     gameplay_sha = sha256(gameplay).hexdigest()

@@ -1,5 +1,7 @@
 import asyncio
+from functools import partial
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -17,6 +19,90 @@ from tools.silverfish.title_join_settings import TitleJoinSettings
 
 
 class DirectIPCampaignSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_enrollment_and_parallel_character_writes_keep_admitted_heartbeats_live(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve()
+        store = self.enterContext(CampaignStore(work / "campaign"))
+        control = self.enterContext(Control(work / "run", resident=True))
+        identity = link.make_server_identity()
+        build, protocol = "a" * 64, service.PROTOCOL
+        host = service.Host(store, control, build, identity, "127.0.0.1", 0, False, None,
+                            native_backend=None, native_events=False, native_guest=False)
+        host.last_game = {"state": "hosting", "map": runtime.MAP}
+        enrollment = direct_ip.Enrollment(store, identity, build, protocol, {}, "")
+        admit = partial(host.admit_link, direct_enrollment=enrollment)
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", runtime.spare_udp_port(), identity, admit,
+                                       host.disconnected, on_request=host.guest_request, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+
+        async def connect(request, *, catalog=False):
+            guest = await link.start_client(catalog_only=catalog)
+            self.addAsyncCleanup(guest.close)
+            admission = await guest.connect(*server.address, identity.certificate_pem,
+                                            dict(request, game_build=build, protocol_version=protocol))
+            self.assertTrue(admission["accepted"], admission)
+            return guest
+
+        active = await connect(store.issue_invitation("Admitted", "Scout"))
+        loop = asyncio.get_running_loop()
+        event_loop_thread = threading.get_ident()
+        writer_started = asyncio.Event()
+        release_writer = threading.Event()
+        write = store._write
+        revision = store.revision
+        paused = {revision + 1, revision + 3}
+
+        def pause_publication(path, body):
+            if path == store.path and json.loads(body)["revision"] in paused:
+                self.assertNotEqual(threading.get_ident(), event_loop_thread)
+                loop.call_soon_threadsafe(writer_started.set)
+                if not release_writer.wait(5):
+                    raise TimeoutError("Fixture did not release the campaign writer")
+            write(path, body)
+
+        async def verify_responsive(expected_revision):
+            await asyncio.wait_for(writer_started.wait(), 2)
+            acknowledged = active.statistics()["keepalive_probes_acked"]
+            async with asyncio.timeout(2):
+                while active.statistics()["keepalive_probes_acked"] <= acknowledged:
+                    await asyncio.sleep(.02)
+            self.assertEqual(store.status()["revision"], expected_revision)
+
+        async def enroll(profile):
+            connected = await direct_ip.connect(work / profile, *server.address, "", build, protocol)
+            request = {field: connected.details[field] for field in ("guest_id", "credential")}
+            return request, await connect(dict(request, catalog=True), catalog=True)
+
+        with patch.object(store, "_write", side_effect=pause_publication):
+            first_enrollment = asyncio.create_task(enroll("first"))
+            try:
+                await verify_responsive(revision)
+            finally:
+                release_writer.set()
+                first_identity, first = await first_enrollment
+            second_identity, second = await enroll("second")
+            writer_started.clear()
+            release_writer.clear()
+            creators = [
+                asyncio.create_task(guest.request(
+                    {"action": "create-character", "operation_id": token, "name": name}
+                ))
+                for guest, token, name in ((first, "a" * 32, "First"), (second, "b" * 32, "Second"))
+            ]
+            try:
+                await verify_responsive(revision + 2)
+                self.assertEqual(store.list_characters(**first_identity), [])
+                self.assertEqual(store.list_characters(**second_identity), [])
+            finally:
+                release_writer.set()
+                first_result, second_result = await asyncio.gather(*creators)
+        self.assertEqual(store.revision, revision + 4)
+        self.assertEqual(first_result["character"]["name"], "First")
+        self.assertEqual(second_result["character"]["name"], "Second")
+        reopened = CampaignStore.read_existing(store.directory)
+        for guest, result in ((first_identity, first_result), (second_identity, second_result)):
+            character = reopened["characters"][result["character"]["character_id"]]
+            self.assertEqual(character["guest_id"], guest["guest_id"])
+
     async def test_direct_enrollment_waits_for_save_using_the_same_guest_identity(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve()
         store = self.enterContext(CampaignStore(work / "campaign"))

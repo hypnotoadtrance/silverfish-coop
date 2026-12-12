@@ -121,8 +121,8 @@ class Enrollment:
             return {"accepted": False, "reason": CHECKPOINT_PENDING}
         try:
             profile = self._steam_profile(address) if self._steam_profile is not None else None
-            self._store.register_direct_guest(request["guest_id"], request["credential"], steam_profile=profile)
-        except CampaignError:
+            await self._store.register_direct_guest_async(request["guest_id"], request["credential"], steam_profile=profile)
+        except (CampaignError, OSError):
             return {"accepted": False, "reason": "guest_unavailable"}
         self._authorized.add(request["guest_id"])
         return {"accepted": True, "game_access": False, "features": self._features}
