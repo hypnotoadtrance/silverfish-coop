@@ -169,6 +169,27 @@ class AuthoredCrossingEventTests(unittest.TestCase):
 
 
 class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_departure_receipt_distinguishes_a_lost_ack_from_an_explicit_refusal(self):
+        bridge = Bridge(Path("unused"), Mock())
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock())
+
+        def reply(payload, _timeout, *, matching, result):
+            ticket, action, scope = payload.decode().strip().split("\t")
+            if not matching:
+                ticket = "1" * 32
+            return f"native-resident-host-reply\t1\t{ticket}\t{action}\t7\t{result}\t{scope}\texit_crossing_unavailable\n"
+
+        bridge.local_bridge.command.side_effect = lambda payload, timeout: reply(
+            payload, timeout, matching=False, result="accepted")
+        with self.assertRaises(LocalCommandReplyUnavailable):
+            await bridge.command("native-resident-host-travel", "scope")
+
+        bridge.local_bridge.command.side_effect = lambda payload, timeout: reply(
+            payload, timeout, matching=True, result="error")
+        with self.assertRaisesRegex(RuntimeError, "^exit_crossing_unavailable$") as refusal:
+            await bridge.command("native-resident-host-travel", "scope")
+        self.assertNotIsInstance(refusal.exception, LocalCommandReplyUnavailable)
+
     def host(self, source, destination):
         host = Host.__new__(Host)
         host.resident_bags = SimpleNamespace(pending={})

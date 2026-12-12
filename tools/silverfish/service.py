@@ -2296,7 +2296,7 @@ class Host:
                 raise RuntimeError("Cannot recover Golden Cube travel from the current campaign map")
             try:
                 snapshot, item = await self.checked_cube(bridge, "gold", "debit", pending["guid"])
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
                 if not self.resident_native_host:
                     raise
                 return {"ok": False, "error": str(error), "pending": True}
@@ -2421,7 +2421,7 @@ class Host:
                 return {**refusal, "pending": True}
             try:
                 snapshot, item = await self.checked_cube(bridge, "blue", "debit", pending["guid"])
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
                 if not self.resident_native_host:
                     raise
                 return {"ok": False, "error": str(error), "pending": True}
@@ -2496,7 +2496,7 @@ class Host:
             args.extend((character, frame["slot"]))
         try:
             placed = await bridge.command(resident_transport.TRAVEL, *args, timeout=5, update_status=False)
-        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
             return {"ok": False, "error": str(error), "pending": True}
         except RuntimeError as error:
             if str(error).startswith("scripted_travel_"):
@@ -2521,12 +2521,8 @@ class Host:
                 return {"ok": False, "error": "scripted_travel_warp_roster_changed", "pending": True}
         except (KeyError, ValueError):
             return {"ok": False, "error": "native_roster_unavailable", "pending": True}
-        target = observed["native_authored_arrival"]["location"]
-        pawns = self.authoritative_pawns(roles)
-        if any(character not in pawns or math.dist(pawns[character]["location"], target) > 400
-               for character in roles.values()):
-            return {"ok": False, "error": "scripted_travel_warp_party_readback_waiting", "pending": True}
-
+        # The native warp verifies each pawn before publishing its receipt.
+        # Players can move away while that receipt reaches the worker.
         module = native_blue if route.kind == "blue" else DRAW_CUBES[route.kind]
         candidate = module.arrive(self.party, route.guid, route.destination)
         revision = await self.checkpoint_native(bridge, candidate, require_guest_frames=required)
@@ -2619,7 +2615,7 @@ class Host:
             guid, destination = pending["guid"], pending["destination"]
             try:
                 snapshot, item = await self.checked_cube(bridge, cube, "debit", guid)
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
                 if not self.resident_native_host:
                     raise
                 return {"ok": False, "error": str(error), "pending": True}

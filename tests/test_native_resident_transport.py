@@ -39,10 +39,14 @@ class ResidentTransportTests(unittest.TestCase):
         header = (transport.REPLY, "1", request[0], *request[2:8], "accepted", "absent")
         reply = "\t".join((*header, "0", "-")) + "\n"
         self.assertEqual(transport.parse_reply(reply, request)["state"], "absent")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(LocalCommandReplyUnavailable):
             transport.parse_reply(reply.replace(GUID, "D" * 32), request)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(LocalCommandReplyUnavailable):
             transport.parse_reply("\t".join((*header, "1", "-")) + "\n", request)
+        refused = reply.replace("accepted\tabsent", "error\tstock_cube_debit_refused")
+        with self.assertRaisesRegex(RuntimeError, "^stock_cube_debit_refused$") as refusal:
+            transport.parse_reply(refused, request)
+        self.assertNotIsInstance(refusal.exception, LocalCommandReplyUnavailable)
 
     def test_gold_requires_the_committed_destination_and_stock_spawn(self):
         state = native_gold.begin(party.load_party(None), GUID, CROSSROADS)
@@ -222,13 +226,32 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
             self.character, self.guest_slot, timeout=5, update_status=False)
 
     async def test_missing_warp_reply_preserves_the_committed_draw(self):
-        self.bridge.command.side_effect = LocalCommandReplyUnavailable("delayed native receipt")
+        self.bridge.command.side_effect = TimeoutError("delayed native receipt")
         result = await Host.place_resident_scripted_party(self.host, self.bridge, self.roles, self.route)
         self.assertFalse(result["ok"])
         self.assertTrue(result["pending"])
         self.assertEqual(native_red.ledger(self.host.party)["pending"], self.draw)
         self.assertEqual(self.host.checkpoint_native.await_count, 1)
         self.bridge.wait_for.assert_not_awaited()
+
+    async def test_same_map_warp_settles_after_the_party_moves_away_from_the_verified_marker(self):
+        self.host.authoritative_pawns.return_value = {
+            "host": {"location": [600, 20, 150]}, self.character: {"location": [750, 20, 150]},
+        }
+        result = await Host.place_resident_scripted_party(self.host, self.bridge, self.roles, self.route)
+        self.assertTrue(result["ok"])
+        self.assertEqual(native_red.ledger(self.host.party)["spent"][GUID], "arrived")
+        self.assertEqual(self.host.checkpoint_native.await_count, 2)
+        self.bridge.command.assert_awaited_once()
+
+    async def test_same_map_warp_does_not_commit_against_a_changed_roster(self):
+        self.host.travel_party_proof.side_effect = (
+            self.roster, self.roster, ("other-driver", self.roster[1], self.roster[2]),
+        )
+        result = await Host.place_resident_scripted_party(self.host, self.bridge, self.roles, self.route)
+        self.assertEqual(result, {"ok": False, "error": "scripted_travel_warp_roster_changed", "pending": True})
+        self.assertEqual(native_red.ledger(self.host.party)["spent"][GUID], "committed")
+        self.assertEqual(self.host.checkpoint_native.await_count, 1)
 
     async def test_same_map_preflight_carries_no_committed_generation(self):
         self.bridge.command.return_value = {"ack": {"message": "stock red cube party warp ready"}}
@@ -261,7 +284,7 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.host.native_zones = self.host.resident_native_host = True
         self.host.stopping = False
         self.host.blue_route = AsyncMock(return_value=(self.last_game, {"destination": OBSERVATORY, "bed": ""}))
-        self.host.checked_cube = AsyncMock(side_effect=LocalCommandReplyUnavailable("delayed stock debit"))
+        self.host.checked_cube = AsyncMock(side_effect=TimeoutError("delayed stock debit"))
         self.host.switch_zone = AsyncMock()
         result = await Host.resume_blue(self.host, self.bridge, None, recovery=False)
         self.assertEqual(result, {"ok": False, "pending": True, "error": "delayed stock debit"})
@@ -343,7 +366,7 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.host.resume_blue = AsyncMock()
         self.bridge.resident_transport_requests = Mock(return_value=())
         self.host.checked_cube = AsyncMock(side_effect=(
-            LocalCommandReplyUnavailable("lost stock debit receipt"),
+            TimeoutError("lost stock debit receipt"),
             (self.last_game, {"state": "absent"}),
         ))
         self.host.switch_zone = AsyncMock(return_value={"ok": True, "map": GOLD_NEXUS, "revision": 7})
@@ -364,6 +387,33 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
             self.bridge, None, GOLD_NEXUS, native_gold.ARRIVAL, self.roles, gold_guid=GUID)
         self.host.control.event.assert_called_once_with(
             "gold_travel_recovered", guid=GUID, debit="absent", map=GOLD_NEXUS, revision=7)
+
+    async def test_drawn_cubes_retry_the_original_debit_after_a_timeout(self):
+        self.host.native_zones = self.host.resident_native_host = True
+        for kind, module, destination in (
+            ("red", native_red, LAB_E206), ("green", native_green, BOROUGH),
+            ("purple", native_purple, CROSSROADS),
+        ):
+            with self.subTest(cube=kind):
+                self.host.party = module.begin(party.new_party(), GUID, LAB_E206, destination)
+                self.host.allowed_maps = {LAB_E206, destination}
+                self.host.stopping = False
+                self.host.switch_zone = AsyncMock(return_value={"ok": True, "map": destination, "revision": 7})
+                self.host.checked_cube = AsyncMock(side_effect=(
+                    TimeoutError("lost debit receipt"), (self.last_game, {"state": "absent"}),
+                ))
+                pending = module.ledger(self.host.party)["pending"]
+                result = await Host.resume_random_cube(self.host, self.bridge, None, kind, recovery=False)
+                self.assertEqual(result, {"ok": False, "pending": True, "error": "lost debit receipt"})
+                self.assertFalse(self.host.stopping)
+                self.assertIs(module.ledger(self.host.party)["pending"], pending)
+                self.host.switch_zone.assert_not_awaited()
+
+                self.assertTrue((await Host.resume_random_cube(self.host, self.bridge, None, kind, recovery=True))["ok"])
+                self.host.switch_zone.assert_awaited_once_with(
+                    self.bridge, None, destination, module.ARRIVAL, self.roles, random_plan=(kind, pending))
+                self.assertEqual([entry.args for entry in self.host.checked_cube.await_args_list],
+                                 [(self.bridge, kind, "debit", GUID)] * 2)
 
     async def test_native_green_qualifies_same_map_before_committing_draw(self):
         self.host.party = party.load_party(None)

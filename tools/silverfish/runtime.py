@@ -130,6 +130,10 @@ _NATIVE_RESIDENT_STATUS_MARKERS = {
     "native-resident-host-status": NATIVE_RESIDENT_HOST_STATUS,
     "native-resident-title-status": NATIVE_RESIDENT_TITLE_STATUS,
 }
+_NATIVE_RESIDENT_HOST_DEPARTURES = {
+    "native-resident-host-travel", native_resident_wipe.TRAVEL,
+    "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
+}
 _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-select", "native-resident-guest-join",
     "native-resident-guest-return", "native-resident-guest-release", "native-resident-guest-fade",
@@ -137,8 +141,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-friendly-fire",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
-    "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
-    "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
+    "native-resident-host-travel-release", *_NATIVE_RESIDENT_HOST_DEPARTURES,
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -5095,8 +5098,8 @@ class Bridge:
         base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
-        receipt_error = (LocalCommandReplyUnavailable
-                         if action in ("native-resident-guest-join", "native-resident-guest-return",
+        receipt_error = (LocalCommandReplyUnavailable if action in _NATIVE_RESIDENT_HOST_DEPARTURES
+                         or action in ("native-resident-guest-join", "native-resident-guest-return",
                                        "native-guest-bind-exact", "native-guest-save-retain") else RuntimeError)
         if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):

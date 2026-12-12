@@ -6,6 +6,7 @@ import re
 
 from . import native_blue, native_gold, native_green, native_purple, native_red
 from .content_paths import named_actor
+from .local_bridge import LocalCommandReplyUnavailable
 from .native_map_preflight import valid_campaign_package
 from .travel import (BEACH, BLACK_MARKET, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, DOCKS, FOREST, GOLD_NEXUS,
                      NORTHEAST_RAIL, OBSERVATORY, RAIL_YARD, REFINERY, SCIENTIST_SHOP, SHOPKEEP, SLUMS, TRASH_PIT)
@@ -67,10 +68,10 @@ def parse_input(raw, game):
 def parse_reply(raw, request):
     fields = raw[:-1].split("\t") if len(raw) <= 1536 and raw.endswith("\n") and "\n" not in raw[:-1] else ()
     if len(request) != 10 or len(fields) != 13 or tuple(fields[:9]) != (REPLY, "1", request[0], *request[2:8]):
-        raise RuntimeError("The stock transport receipt did not match its exact host request")
+        raise LocalCommandReplyUnavailable("The stock transport receipt did not match its exact host request")
     result, status, count, payload = fields[9:]
     if not _STATUS.fullmatch(status) or not _COUNT.fullmatch(count) or int(count) >= 2**31:
-        raise RuntimeError("The stock transport receipt was malformed")
+        raise LocalCommandReplyUnavailable("The stock transport receipt was malformed")
     if result == "error" and payload == "-":
         raise RuntimeError(status)
     kind, operation = request[5:7]
@@ -88,7 +89,7 @@ def parse_reply(raw, request):
             or (not stack and (status == "present" and amount != 1 or status in ("decremented", "already_debited", "restored")))
             or (operation == "debit" and stack and (status == "absent" or amount != int(request[8]) - 1))
             or (operation == "restore" and (not stack or amount != int(request[8])))):
-        raise RuntimeError("The stock transport receipt did not verify the requested operation")
+        raise LocalCommandReplyUnavailable("The stock transport receipt did not verify the requested operation")
     _, _, _, scope, area, pawn, _, _, guid = fields[:9]
     return {"scope": scope, "operation": operation, "map": area, "pawn": pawn, "guid": guid,
             "state": status, "quantity": amount, "payload": "" if payload == "-" else payload}
