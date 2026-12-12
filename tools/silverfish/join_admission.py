@@ -3,6 +3,7 @@
 ENROLLMENT_PENDING = "native_enrollment_pending"
 ENROLLMENT_WAIT = 45.0
 CHECKPOINT_PENDING = "checkpoint_in_progress"
+CHECKPOINT_WAIT = 25.0
 HOST_MAP_UNAVAILABLE = "host_map_unavailable"
 HOST_MAP_UNCONFIRMED = "host_map_unconfirmed"
 HOST_MAP_REFUSALS = frozenset((HOST_MAP_UNAVAILABLE, HOST_MAP_UNCONFIRMED))

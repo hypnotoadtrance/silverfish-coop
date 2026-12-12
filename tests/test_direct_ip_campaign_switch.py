@@ -1,6 +1,8 @@
+import asyncio
 import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 import uuid
@@ -8,12 +10,66 @@ import uuid
 from tools.silverfish import direct_ip, link, runtime, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control
+from tools.silverfish.join_admission import CHECKPOINT_PENDING
 from tools.silverfish.title_form_model import GuestCharacter
 from tools.silverfish.title_join_forms import JoinForms
 from tools.silverfish.title_join_settings import TitleJoinSettings
 
 
 class DirectIPCampaignSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_enrollment_waits_for_save_using_the_same_guest_identity(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve()
+        store = self.enterContext(CampaignStore(work / "campaign"))
+        identity = link.make_server_identity()
+        build, protocol = "a" * 64, service.PROTOCOL
+        enrollment = direct_ip.Enrollment(store, identity, build, protocol, {}, "Lobby password")
+        original_revision = store.revision
+        writer_started, pending = asyncio.Event(), asyncio.Event()
+        release_writer = threading.Event()
+        loop = asyncio.get_running_loop()
+        write_candidate = store._checkpoint_candidate
+        enrollment_attempts = []
+
+        def hold_checkpoint(*args, **kwargs):
+            loop.call_soon_threadsafe(writer_started.set)
+            if not release_writer.wait(8):
+                raise TimeoutError("Fixture did not release the campaign writer")
+            return write_candidate(*args, **kwargs)
+
+        async def enroll(request, address):
+            reply = await enrollment(request, address)
+            if request["direct"] == "enroll":
+                enrollment_attempts.append((request["guest_id"], request["credential"]))
+                if reply == {"accepted": False, "reason": CHECKPOINT_PENDING}:
+                    pending.set()
+            return reply
+
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", runtime.spare_udp_port(), identity,
+                                       lambda _: {"accepted": False}, enroll=enroll)
+        self.addAsyncCleanup(server.close)
+        with patch.object(store, "_checkpoint_candidate", hold_checkpoint):
+            checkpoint = asyncio.create_task(store.checkpoint_async({}, {}))
+            connect = None
+            try:
+                await asyncio.wait_for(writer_started.wait(), 2)
+                connect = asyncio.create_task(direct_ip.connect(
+                    work / "guest", *server.address, "Lobby password", build, protocol))
+                await asyncio.wait_for(pending.wait(), 2)
+                guest, _ = enrollment_attempts[0]
+                self.assertFalse(enrollment.authorized(guest))
+            finally:
+                release_writer.set()
+                await checkpoint
+                if connect is not None:
+                    connected = await asyncio.wait_for(connect, 3)
+
+        self.assertEqual(len(enrollment_attempts), 2)
+        self.assertEqual(enrollment_attempts[0], enrollment_attempts[1])
+        self.assertEqual(connected.details["guest_id"], guest)
+        self.assertTrue(enrollment.authorized(guest))
+        self.assertEqual(store.status()["guest_count"], 1)
+        self.assertEqual(store.revision, original_revision + 2)
+
     async def test_finished_editor_draft_survives_rehosting_the_same_direct_ip_campaign(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve()
         mailbox = work / "title"

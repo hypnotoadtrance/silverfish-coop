@@ -41,6 +41,20 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["accepted"])
         waiting.assert_called_once_with("travel_in_progress")
 
+    async def test_admission_keeps_waiting_as_travel_advances_to_save_and_enrollment(self):
+        travel = {"accepted": False, "reason": "travel_in_progress"}
+        saving = {"accepted": False, "reason": CHECKPOINT_PENDING}
+        enrolling = {"accepted": False, "reason": ENROLLMENT_PENDING}
+        accepted = {"accepted": True}
+        transport = Mock(connect=AsyncMock(side_effect=[travel, saving, saving, enrolling, accepted]))
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 24, 25, 45, 49]))
+        scheduler = SimpleNamespace(sleep=AsyncMock())
+        with (patch("tools.silverfish.service.time", clock),
+              patch("tools.silverfish.service.asyncio", scheduler)):
+            result = await open_admission(transport, self.invite, {}, timeout=1, queue=True)
+        self.assertIs(result, accepted)
+        self.assertEqual(transport.connect.await_count, 5)
+
     async def test_link_rejoin_waits_for_destination_checkpoint_without_holding_admission(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))

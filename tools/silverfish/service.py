@@ -36,7 +36,7 @@ from . import native_map_preflight
 from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
 from .join_admission import (
-    CHECKPOINT_PENDING, ENROLLMENT_PENDING, ENROLLMENT_WAIT, HOST_MAP_REFUSALS, HOST_MAP_UNAVAILABLE,
+    CHECKPOINT_PENDING, CHECKPOINT_WAIT, ENROLLMENT_PENDING, ENROLLMENT_WAIT, HOST_MAP_REFUSALS, HOST_MAP_UNAVAILABLE,
     HOST_MAP_UNCONFIRMED, JoinRefused,
 )
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
@@ -7486,7 +7486,7 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
     if catalogue:
         windows["guest_already_connected"] = link.PEER_IDLE_TIMEOUT + 2.0
     if queue or catalogue:
-        windows[CHECKPOINT_PENDING] = 25.0
+        windows[CHECKPOINT_PENDING] = CHECKPOINT_WAIT
     if queue:
         windows.update(guest_already_connected=14.0, travel_in_progress=25.0, wipe_in_progress=35.0,
                        native_runtime_retiring=NATIVE_RUNTIME_RETIREMENT_WAIT)
@@ -7496,6 +7496,7 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
     started = time.monotonic()
     retirement_seen = False
     after_retirement = None
+    phase_starts = {}
     while True:
         result = await transport.connect(
             invite["host"], invite["port"], invite["certificate"], request, timeout=timeout,
@@ -7511,6 +7512,11 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
         elif retirement_seen and after_retirement is None:
             after_retirement = now
         window_start = after_retirement if after_retirement is not None and reason != NATIVE_RUNTIME_RETIRING else started
+        if queue and reason in ("travel_in_progress", CHECKPOINT_PENDING, ENROLLMENT_PENDING):
+            # Travel can finish just as the destination starts saving or assigning
+            # slots. Allow each observed phase once, even if the host cycles back.
+            phase_start = phase_starts.setdefault(reason, now if phase_starts else window_start)
+            window_start = max(window_start, phase_start)
         if (now - window_start >= windows[reason]
                 or retirement_seen and now - started >= NATIVE_RUNTIME_RETIREMENT_WAIT):
             return result

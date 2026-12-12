@@ -1,5 +1,6 @@
 """Direct IP discovery and persistent guest enrollment over the co-op link."""
 
+import asyncio
 from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
@@ -17,12 +18,14 @@ from cryptography.hazmat.primitives import serialization
 
 from . import link
 from .campaign import CampaignError, CampaignStore
+from .join_admission import CHECKPOINT_PENDING, CHECKPOINT_WAIT, REFUSAL_MESSAGES
 from .runtime import read_json, write_json
 
 
 _SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 _PIN = re.compile(r"[0-9a-f]{64}")
 _REFUSALS = {
+    CHECKPOINT_PENDING: REFUSAL_MESSAGES[CHECKPOINT_PENDING],
     "direct_join_disabled": "The host requires an invitation",
     "direct_wrong_password": "The Direct IP password is incorrect",
     "direct_password_required": "The host requires a Direct IP password",
@@ -114,7 +117,8 @@ class Enrollment:
                 reason = "direct_wrong_password" if password else "direct_password_required"
                 return {"accepted": False, "reason": reason}
             self._attempts.pop(peer, None)
-        await self._store.wait_for_checkpoint()
+        if self._store.checkpoint_in_progress:
+            return {"accepted": False, "reason": CHECKPOINT_PENDING}
         try:
             profile = self._steam_profile(address) if self._steam_profile is not None else None
             self._store.register_direct_guest(request["guest_id"], request["credential"], steam_profile=profile)
@@ -258,10 +262,19 @@ async def connect(profile: Path, host: str, port: int, password: str, game_build
             or type(participant["credential"]) is not str or not _SECRET.fullmatch(participant["credential"])):
         raise ValueError("The local Direct IP guest record is invalid")
     credentials = {name: participant[name] for name in ("guest_id", "credential")}
-    reply = await link.direct_request(host, port, {
+    request = {
         "direct": "enroll", "campaign": campaign, **credentials, "password": password,
         "game_build": game_build, "protocol_version": protocol,
-    }, certificate=certificate)
+    }
+    reply = await link.direct_request(host, port, request, certificate=certificate)
+    if reply.get("reason") == CHECKPOINT_PENDING:
+        try:
+            async with asyncio.timeout(CHECKPOINT_WAIT):
+                while reply.get("reason") == CHECKPOINT_PENDING:
+                    await asyncio.sleep(.5)
+                    reply = await link.direct_request(host, port, request, certificate=certificate)
+        except TimeoutError:
+            raise Refused(CHECKPOINT_PENDING) from None
     if verified_fingerprint is not None:
         remember_host()
     reply = _accepted(reply)

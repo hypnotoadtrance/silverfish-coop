@@ -6,6 +6,7 @@ import time
 from typing import Protocol
 
 from . import direct_ip
+from .join_admission import CHECKPOINT_PENDING, REFUSAL_MESSAGES
 from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamLobbyUnavailable, SteamRoute
 from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
 from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
@@ -36,6 +37,7 @@ _PASSWORD_FAILURES = {
     "direct_wrong_password": "Incorrect password. Try again.",
 }
 _FAILURES = {
+    CHECKPOINT_PENDING: REFUSAL_MESSAGES[CHECKPOINT_PENDING],
     "invalid_endpoint": "Enter a numeric IP address and a valid UDP port.",
     "direct_join_disabled": "The host has disabled Direct IP.",
     "direct_password_rate_limited": "Too many password attempts. Try again shortly.",
