@@ -2675,6 +2675,50 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(staged[0][0], link._GAMEPLAY_CHANGE_HEADER)
         self.assertEqual(staged[1:], [(link._LOOT_MOTION_HEADER, frame) for frame in motion[1:]])
 
+    async def test_latest_world_notice_survives_a_full_quic_queue_and_unreal_eviction(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.host._protocols[self.request["guest_id"]]
+        pending = protocol._quic._datagrams_pending
+        original = Random(90).randbytes(link._FRAGMENT_SIZE + 40)
+        epoch = "a" * 32
+        pulse = link._HEARTBEAT_SEQUENCE.pack(31)
+        arrived = asyncio.Event()
+        self.client.set_gameplay_change_handler(arrived.set)
+        with patch.object(link.QuicConnectionProtocol, "transmit"), patch.object(protocol, "_transmit_soon"):
+            protocol.forward_game_packet(original)
+            old_group = tuple(pending)
+            self.assertEqual(len(old_group), 2)
+            for _ in range(link._MAX_QUEUED_FRAMES - len(old_group)):
+                protocol.forward_game_packet(b"old Unreal update")
+            game = list(pending)
+
+            self.host.send_gameplay_change(epoch)
+            protocol.transmit()
+            first = link._GAMEPLAY_CHANGE_HEADER + link._GAMEPLAY_NOTICE.pack(bytes.fromhex(epoch), 1)
+            self.assertEqual(list(pending), [first, *game])
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, pulse))
+
+            protocol.forward_game_packet(b"fresh Unreal update")
+            self.assertFalse(any(fragment in pending for fragment in old_group))
+            self.assertTrue(protocol._queue_presentation(link._FOOTSTEP_HEADER, b"step"))
+            self.host.send_gameplay_change(epoch)
+            protocol.transmit()
+            latest = link._GAMEPLAY_CHANGE_HEADER + link._GAMEPLAY_NOTICE.pack(bytes.fromhex(epoch), 2)
+            self.assertEqual(list(pending)[:2], [link._HEARTBEAT_HEADER + pulse, latest])
+            self.assertEqual(len(pending), link._MAX_QUEUED_FRAMES + 2)
+            self.assertEqual(len(pending), len(protocol._game_enqueued))
+            self.assertEqual(self.host.statistics()["relay_queue_evicted_frames"], len(old_group))
+        quic = protocol._quic
+        with (patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+              patch.object(quic, "_write_ack_frame"),
+              patch.object(quic, "_write_connection_limits"),
+              patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + 160)):
+            protocol.transmit()
+            self.assertGreater(len(pending), 0)
+            self.assertNotIn(latest, pending)
+        await asyncio.wait_for(arrived.wait(), 1)
+        self.assertTrue(self.client.gameplay_changed(epoch))
+
     async def test_application_invalid_body_and_handler_error_keep_link_usable(self):
         async def on_request(_, payload):
             if payload.get("fail"):

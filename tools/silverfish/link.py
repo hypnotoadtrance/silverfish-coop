@@ -230,6 +230,12 @@ def _presentation_key(header: bytes, data: bytes) -> bytes | None:
     return None
 
 
+def _priority_datagram_count(pending: deque[bytes]) -> int:
+    heartbeat = int(bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
+    notice = len(pending) > heartbeat and pending[heartbeat].startswith(_GAMEPLAY_CHANGE_HEADER)
+    return heartbeat + notice
+
+
 Address = tuple[str, int]
 Admission = dict[str, Any]
 Admit = Callable[[Admission], Admission | Awaitable[Admission]]
@@ -1358,7 +1364,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         # Evict the oldest queued packet as a group when the path is congested.
         # Unreal implements its own reliability above this datagram transport.
         stats = self._stats
-        first_game = int(bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
+        first_game = _priority_datagram_count(pending)
         before = len(pending)
         while len(pending) - first_game + count > _MAX_QUEUED_FRAMES:
             oldest = pending[first_game]
@@ -1425,20 +1431,23 @@ class _LinkProtocol(QuicConnectionProtocol):
         expires = queued_at + _GAME_QUEUE_AGE
         pending = self._quic._datagrams_pending
         frame = header + data
-        heartbeat_pending = bool(pending and pending[0].startswith(_HEARTBEAT_HEADER))
-        if header == _HEARTBEAT_HEADER:
-            if len(data) != _HEARTBEAT_SEQUENCE.size:
+        if header in (_HEARTBEAT_HEADER, _GAMEPLAY_CHANGE_HEADER):
+            heartbeat = header == _HEARTBEAT_HEADER
+            if heartbeat and len(data) != _HEARTBEAT_SEQUENCE.size:
                 return False
-            # Keep the latest heartbeat eligible even when gameplay fills its queue.
-            if heartbeat_pending:
-                pending[0], self._game_enqueued[0] = frame, now
-                self._stats.heartbeat_frames_replaced += 1
+            # Reserve one heartbeat and one world notice ahead of the game queue.
+            # A notice that prompts a state refresh can overtake buffered motion.
+            index = int(not heartbeat and bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
+            if len(pending) > index and pending[index].startswith(header):
+                pending[index], self._game_enqueued[index] = frame, queued_at
+                if heartbeat:
+                    self._stats.heartbeat_frames_replaced += 1
             else:
-                if not pending:
-                    self._next_game_expiry = now + _GAME_QUEUE_AGE
-                pending.appendleft(frame)
-                self._game_enqueued.appendleft(now)
+                pending.insert(index, frame)
+                self._game_enqueued.insert(index, queued_at)
                 self._stats.relay_queue_max_frames = max(self._stats.relay_queue_max_frames, len(pending))
+            if self._next_game_expiry is None or expires < self._next_game_expiry:
+                self._next_game_expiry = expires
             return True
         if (key := _presentation_key(header, data)) is not None:
             for index, queued in enumerate(pending):
@@ -1453,7 +1462,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                     elif header == _AVATAR_POSE_HEADER:
                         self._stats.avatar_pose_datagrams_replaced += 1
                     return True
-        if len(pending) - heartbeat_pending >= _MAX_QUEUED_FRAMES:
+        if len(pending) - _priority_datagram_count(pending) >= _MAX_QUEUED_FRAMES:
             if header == _WEAPON_SHOT_HEADER:
                 self._stats.weapon_cues_rejected_full_queue += 1
             return False
