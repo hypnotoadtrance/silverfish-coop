@@ -1,11 +1,13 @@
 """Compare recorded co-op report windows around one observed spike."""
 
 import argparse
+from bisect import bisect_right
 import csv
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 
 START = "started_unix_ms"
@@ -25,6 +27,16 @@ METRICS = {
 BYTE_FIELDS = tuple(METRICS[metric] for metric in ("adapter", "wifi", "ethernet", "steam", "sdk", "quic"))
 PRESENTMON_FIELDS = {"Application", "ProcessID", "SwapChainAddress", "CPUStartQPCTime",
                     "FrameTime", "GPUBusy", "DisplayLatency", "DisplayedTime"}
+
+
+class PresentationFrame(NamedTuple):
+    pid: int
+    swapchain: str
+    cpu_start: float
+    cpu_ms: float | None
+    gpu_ms: float | None
+    displayed_at: float | None
+    displayed_ms: float | None
 
 
 def utc_timestamp(value):
@@ -99,11 +111,10 @@ def pacing_samples(values):
             "max_us": round(samples[-1] * 1000)}
 
 
-def presentation_window(path, report, window):
+def presentation_frames(path, report):
     offset = report.get("qpc_unix_offset_ms")
     if type(offset) not in (int, float) or not math.isfinite(offset) or offset <= 0:
         raise ValueError(f"{path} requires the network report from the same PC with a Windows QPC clock offset")
-    chains = {}
     with path.open(encoding="utf-8-sig", newline="") as capture:
         frames = csv.DictReader(capture)
         if not PRESENTMON_FIELDS.issubset(frames.fieldnames or ()):
@@ -120,31 +131,60 @@ def presentation_window(path, report, window):
             latency = milliseconds(row["DisplayLatency"])
             duration = milliseconds(row["DisplayedTime"])
             displayed_at = start + latency if latency is not None else None
-            cpu_match = window[START] <= start < window[END]
-            display_match = (displayed_at is not None and duration is not None and duration > 0
-                             and displayed_at < window[END] and displayed_at + duration > window[START])
-            if not cpu_match and not display_match:
-                continue
-            cpu, gpu, display = chains.setdefault((pid, swapchain), ([], [], []))
-            if cpu_match:
-                if (frame_time := milliseconds(row["FrameTime"])) is not None and frame_time > 0:
-                    cpu.append(frame_time)
-                if (gpu_time := milliseconds(row["GPUBusy"])) is not None:
-                    gpu.append(gpu_time)
-            if display_match:
-                display.append(duration)
+            yield PresentationFrame(int(pid), swapchain, start, milliseconds(row["FrameTime"]),
+                                    milliseconds(row["GPUBusy"]), displayed_at, duration)
+
+
+def presentation_window(path, report, window):
+    chains = {}
+    for frame in presentation_frames(path, report):
+        cpu_match = window[START] <= frame.cpu_start < window[END]
+        display_match = (frame.displayed_at is not None and frame.displayed_ms is not None and frame.displayed_ms > 0
+                         and frame.displayed_at < window[END] and frame.displayed_at + frame.displayed_ms > window[START])
+        if not cpu_match and not display_match:
+            continue
+        cpu, gpu, display = chains.setdefault((frame.pid, frame.swapchain), ([], [], []))
+        if cpu_match:
+            if frame.cpu_ms is not None and frame.cpu_ms > 0:
+                cpu.append(frame.cpu_ms)
+            if frame.gpu_ms is not None:
+                gpu.append(frame.gpu_ms)
+        if display_match:
+            display.append(frame.displayed_ms)
     return {"capture": str(path), "swapchains": [
-        {"pid": int(pid), "swapchain": chain, "cpu_frame": pacing_samples(cpu),
+        {"pid": pid, "swapchain": chain, "cpu_frame": pacing_samples(cpu),
          "gpu_busy": pacing_samples(gpu), "displayed_frame": pacing_samples(display)}
         for (pid, chain), (cpu, gpu, display) in chains.items()
     ]}
 
 
+def longest_presentation(path, report, windows):
+    gameplay = sorted((window for window in windows if all(field is not None for field in context(window))),
+                      key=lambda window: window[START])
+    starts = [window[START] for window in gameplay]
+    best = None
+    for frame in presentation_frames(path, report):
+        if frame.displayed_at is None or not frame.displayed_ms or (best and frame.displayed_ms <= best[0].displayed_ms):
+            continue
+        index = bisect_right(starts, frame.displayed_at) - 1
+        if index >= 0 and frame.displayed_at < gameplay[index][END]:
+            best = frame, gameplay[index]
+    if best is None:
+        raise ValueError("the first report and its PresentMon capture have no displayed frames starting during gameplay")
+    return best
+
+
 def comparison(reports, at, metric, presentmon=None):
-    _, _, windows = reports[0]
-    field = METRICS[metric]
-    if at is None:
-        reference = peak_window(windows, field)
+    reference_path, reference_report, windows = reports[0]
+    displayed = None
+    match_at = at
+    if metric == "display":
+        if not presentmon or not (capture := presentmon.get(reference_path.resolve())):
+            raise ValueError("--peak display needs --presentmon for the first report")
+        displayed, reference = longest_presentation(capture, reference_report, windows)
+        match_at = displayed.displayed_at
+    elif at is None:
+        reference = peak_window(windows, METRICS[metric])
         if reference is None:
             raise ValueError(f"the first report has no {metric} samples")
     else:
@@ -162,7 +202,7 @@ def comparison(reports, at, metric, presentmon=None):
         else:
             match = max((row for row in windows
                          if context(row) == (area, members) and overlap(row, reference)
-                         and (at is None or row[START] <= at < row[END])),
+                         and (match_at is None or row[START] <= match_at < row[END])),
                         key=lambda row: overlap(row, reference), default=None)
         entry = {"report": str(path), "role": report.get("role"), "version": report.get("version"),
                  "omitted_intervals": report["sample_timeline"].get("omitted_intervals")}
@@ -175,8 +215,16 @@ def comparison(reports, at, metric, presentmon=None):
             if presentmon and (capture := presentmon.get(path.resolve())):
                 entry["presentation"] = presentation_window(capture, report, match)
         rows.append(entry)
-    return {"reference_started_utc": utc_display(reference[START]), "reference_ended_utc": utc_display(reference[END]),
-            "selected_by": "reported_time" if at is not None else metric, "reports": rows}
+    result = {"reference_started_utc": utc_display(reference[START]), "reference_ended_utc": utc_display(reference[END]),
+              "selected_by": "reported_time" if at is not None else metric, "reports": rows}
+    if displayed is not None:
+        result["reference_display"] = {
+            "pid": displayed.pid, "swapchain": displayed.swapchain,
+            "start_utc": utc_display(displayed.displayed_at),
+            "end_utc": utc_display(displayed.displayed_at + displayed.displayed_ms),
+            "displayed_us": round(displayed.displayed_ms * 1000),
+        }
+    return result
 
 
 def main():
@@ -184,7 +232,8 @@ def main():
     parser.add_argument("reports", type=Path, nargs="+", help="Reference report first, then host or guest reports")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--at", type=utc_timestamp, help="Select the sample containing this ISO 8601 time with offset")
-    selection.add_argument("--peak", choices=METRICS, default="adapter", help="Select a peak in the reference report")
+    selection.add_argument("--peak", choices=(*METRICS, "display"), default="adapter",
+                           help="Select a peak in the first report or its PresentMon capture")
     parser.add_argument("--presentmon", action="append", default=[], nargs=2, metavar=("REPORT", "CSV"), type=Path,
                         help="Match an optional PresentMon capture to its network report")
     args = parser.parse_args()

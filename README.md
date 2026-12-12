@@ -97,7 +97,7 @@ In another `rc-fdbfb02` session, Mira’s view in Depot shows the other four con
 
 ## Limitations and known issues
 
-See the [Known Issues backlog](docs/KNOWN-ISSUES.md) for open reports and the [Steam retest route](docs/KNOWN-ISSUES.md#current-playtest-checks) for checks to group in one campaign.
+See the [Known Issues backlog](docs/KNOWN-ISSUES.md) for open reports, the [Steam retest route](docs/KNOWN-ISSUES.md#current-playtest-checks) for the next grouped session, and the [stabilization audit](docs/PROJECT-AUDIT.md) for the current evidence and completion criteria.
 
 - **Campaign coverage.** Co-op is still in development. Some quests and dialogue triggers, faction updates, inventory actions, NPC behaviors, map exits, and scripted events lack complete multiplayer coverage.
 - **Visual and physical state.** Muted tests have covered guest-carried physics props, red flares, boar ragdoll dragging, and selected enemies and anomalies. Coverage varies by actor, weapon, item, and map. Release notes list the checks for each ZIP.

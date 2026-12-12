@@ -73,3 +73,42 @@ class DisplayPacingTests(unittest.TestCase):
             reports.presentation_window(capture, {}, window)
         with self.assertRaisesRegex(ValueError, "--qpc_time_ms"):
             reports.presentation_window(capture, {"qpc_unix_offset_ms": 1000}, window)
+
+    def test_display_peak_matches_the_on_screen_start_across_seats(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        host, guest = folder / "host.json", folder / "guest.json"
+        capture = folder / "host-present.csv"
+        game = "SilverFish-Win64-Shipping.exe"
+        with capture.open("w", newline="", encoding="utf-8") as file:
+            rows = csv.writer(file)
+            rows.writerow(("Application", "ProcessID", "SwapChainAddress", "CPUStartQPCTime",
+                           "FrameTime", "GPUBusy", "DisplayLatency", "DisplayedTime"))
+            rows.writerows([
+                (game, 14, "0x1", 40, 7, 2, 10, 200),     # Outside qualified gameplay.
+                (game, 14, "0x1", 90, 16, 4, 20, 75),     # CPU started before the selected sample.
+                (game, 14, "0x1", 125, 21, 4, "NA", "NA"),
+                ("Other.exe", 42, "0x3", 125, 21, 4, 10, 300),
+                (game, 14, "0x2", 225, 8, 2, 10, 40),
+            ])
+        metadata = {"sample_timeline": {"omitted_intervals": 0}, "qpc_unix_offset_ms": 1000}
+        depot = {"map": "Depot", "lobby_members": 3}
+        title = {reports.START: 1000, reports.END: 1100, "map": None, "lobby_members": None}
+        hitch = {**depot, reports.START: 1100, reports.END: 1200}
+        later = {**depot, reports.START: 1200, reports.END: 1300}
+        peer_at_start = {**depot, reports.START: 1080, reports.END: 1130}
+        peer_after_start = {**depot, reports.START: 1130, reports.END: 1230}
+        data = [(host, metadata, [title, hitch, later]),
+                (guest, metadata, [peer_at_start, peer_after_start])]
+        result = reports.comparison(data, None, "display", {host.resolve(): capture})
+        self.assertEqual(result["selected_by"], "display")
+        self.assertEqual(result["reference_display"], {
+            "pid": 14, "swapchain": "0x1", "start_utc": reports.utc_display(1110),
+            "end_utc": reports.utc_display(1185), "displayed_us": 75000,
+        })
+        self.assertEqual(result["reports"][0]["window"], hitch)
+        self.assertEqual(result["reports"][1]["window"], peer_at_start)
+        self.assertEqual(result["reports"][1]["overlap_ms"], 30)
+        with self.assertRaisesRegex(ValueError, "for the first report"):
+            reports.comparison(data, None, "display", {guest.resolve(): capture})
+        with self.assertRaisesRegex(ValueError, "no displayed frames starting during gameplay"):
+            reports.comparison([(host, metadata, [title])], None, "display", {host.resolve(): capture})

@@ -118,6 +118,12 @@ Pair each CSV with the network report from the same PC and session. Use the reco
 python tools/compare_network_reports.py guest-report.json host-report.json --presentmon guest-report.json guest-present.csv --at 2026-12-11T16:30:00-07:00
 ```
 
+Without a recorded hitch time, select the longest-displayed frame that started during a known gameplay interval with `--peak display`. Put the affected player's report first and pair it with their CSV. The comparison prints that frame's display times and selects each peer's window containing the same on-screen start.
+
+```powershell
+python tools/compare_network_reports.py guest-report.json host-report.json --presentmon guest-report.json guest-present.csv --peak display
+```
+
 Within the same totals and peaks, the `single_datagram_*` and `bundled_datagrams_*` counters cover packets carrying one or several DATAGRAM frames without reliable streams. Compare `packet_bytes` with `payload_bytes` in the same group to see how much of the packet carries framing, ACKs, or other control data. These counters are subsets of the datagram packet totals.
 
 The `quic_packet_mix` totals and peak intervals also group Unreal datagrams by their original payload size. The queued counts cover datagrams admitted to the outgoing relay queue, including any later eviction. The decoded counts cover complete incoming datagrams after decompression and reassembly. If a spike occurs, reports from both the host and an affected guest help compare the original packet sizes with Steam traffic and Windows adapter usage in the same interval.
