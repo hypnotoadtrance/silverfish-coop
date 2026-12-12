@@ -477,6 +477,8 @@ class _Report:
             "by_map_and_lobby_size": [{"map": area, "lobby_members": members, **traffic.result()}
                                      for (area, members), traffic in self.groups.items()],
         }
+        if time.get_clock_info("monotonic").implementation == "QueryPerformanceCounter()":
+            report["qpc_unix_offset_ms"] = round(self.epoch_offset * 1000, 3)
         if "interval_counts" in self.total.frame_timing:
             report["frame_interval_upper_us"] = FRAME_INTERVAL_UPPER_US
         if self.steam_gap_seconds:

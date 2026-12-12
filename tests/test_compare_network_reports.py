@@ -1,0 +1,54 @@
+import csv
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from tools import compare_network_reports as reports
+
+
+class DisplayPacingTests(unittest.TestCase):
+    def test_presentation_uses_the_selected_windows_and_keeps_swapchains_separate(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        host, guest = folder / "host.json", folder / "guest.json"
+        presentmon = folder / "guest-present.csv"
+        with presentmon.open("w", newline="", encoding="utf-8") as file:
+            rows = csv.writer(file)
+            rows.writerow(("Application", "ProcessID", "SwapChainAddress", "CPUStartQPCTime",
+                           "FrameTime", "GPUBusy", "DisplayLatency", "DisplayedTime"))
+            game = "SilverFish-Win64-Shipping.exe"
+            rows.writerows([
+                (game, 14, "0x1", 40, 7, 2, 10, 15),
+                (game, 14, "0x1", 110, 16, 4, 5, 16),
+                (game, 14, "0x1", 125, 18, 6, 5, 16),
+                (game, 14, "0x1", 130, 12, 3, "NA", "NA"),
+                (game, 14, "0x2", 450, 8, 2, 3, 10),
+                (game, 14, "0x1", 999, 8, 2, 150, 12),
+                (game, 14, "0x1", 1100, 900, 800, 10, 1000),
+                ("Other.exe", 42, "0x3", 114, 500, 400, 5, 500),
+            ])
+        host_window = {reports.START: 1100, reports.END: 1980, "map": "Depot", "lobby_members": 3}
+        guest_window = {**host_window, reports.START: 1060, reports.END: 2010}
+        metadata = {"sample_timeline": {"omitted_intervals": 0}}
+        data = [(host, metadata, [host_window]),
+                (guest, {**metadata, "qpc_unix_offset_ms": 1000}, [guest_window])]
+        result = reports.comparison(data, 1200, "adapter", {guest.resolve(): presentmon})
+        first, second = result["reports"]
+        self.assertNotIn("presentation", first)
+        self.assertEqual(second["overlap_ms"], 880)
+        chain, small_chain = second["presentation"]["swapchains"]
+        self.assertEqual(chain, {
+            "pid": 14, "swapchain": "0x1", "cpu_frame": {"samples": 4, "p95_us": 18000, "max_us": 18000},
+            "gpu_busy": {"samples": 4, "p95_us": 6000, "max_us": 6000},
+            "displayed_frame": {"samples": 3, "p95_us": 16000, "max_us": 16000},
+        })
+        self.assertEqual((small_chain["swapchain"], small_chain["displayed_frame"]["samples"]), ("0x2", 1))
+
+    def test_presentation_requires_a_matching_clock_and_the_required_columns(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        capture = folder / "partial.csv"
+        capture.write_text("Application,ProcessID,CPUStartDateTime\n", encoding="utf-8")
+        window = {reports.START: 0, reports.END: 1000}
+        with self.assertRaisesRegex(ValueError, "Windows QPC clock offset"):
+            reports.presentation_window(capture, {}, window)
+        with self.assertRaisesRegex(ValueError, "--qpc_time_ms"):
+            reports.presentation_window(capture, {"qpc_unix_offset_ms": 1000}, window)

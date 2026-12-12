@@ -104,6 +104,18 @@ python tools/compare_network_reports.py host-report.json guest1-report.json gues
 
 Use reports from the same session and PCs with synchronized clocks. The output includes the matching map and lobby size, the overlap in milliseconds, and the original sample from each PC. Samples can start at different times, so compare the overlap before drawing conclusions. Missing measurements stay blank, and each receive rate uses the duration of that PC's sample.
 
+For a visible hitch, you can record display pacing alongside the co-op report using the PresentMon 2.6.1 console tool. During the same session, run the following from the folder containing the executable. Increase the 60-second recording if you need more time to pass through the affected area. [Official PresentMon release](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1)
+
+```powershell
+.\PresentMon-2.6.1-x64.exe --process_name SilverFish-Win64-Shipping.exe --v2_metrics --qpc_time_ms --no_track_input --no_console_stats --timed 60 --terminate_after_timed --output_file guest-present.csv
+```
+
+Pair each CSV with the network report from the same PC and session. Use the recorded hitch time to select the interval. The comparison reports CPU frame time, GPU busy time, and how long frames stayed on screen for each swap chain. A frame displayed across the beginning of the interval counts toward display pacing. A missing display sample stays blank. [PresentMon capture metrics](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md)
+
+```powershell
+python tools/compare_network_reports.py guest-report.json host-report.json --presentmon guest-report.json guest-present.csv --at 2026-12-11T16:30:00-07:00
+```
+
 Within the same totals and peaks, the `single_datagram_*` and `bundled_datagrams_*` counters cover packets carrying one or several DATAGRAM frames without reliable streams. Compare `packet_bytes` with `payload_bytes` in the same group to see how much of the packet carries framing, ACKs, or other control data. These counters are subsets of the datagram packet totals.
 
 The `quic_packet_mix` totals and peak intervals also group Unreal datagrams by their original payload size. The queued counts cover datagrams admitted to the outgoing relay queue, including any later eviction. The decoded counts cover complete incoming datagrams after decompression and reassembly. If a spike occurs, reports from both the host and an affected guest help compare the original packet sizes with Steam traffic and Windows adapter usage in the same interval.

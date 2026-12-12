@@ -128,7 +128,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     interaction_window={"guest_interaction_replies": 2, "guest_interactions_over_100_ms": 1,
                                         "guest_interaction_round_trip_max_us": 127_000})
 
-        report = peer.result("guest", VERSION)
+        with patch.object(time, "get_clock_info", return_value=SimpleNamespace(implementation="QueryPerformanceCounter()")):
+            report = peer.result("guest", VERSION)
+        self.assertEqual(report["qpc_unix_offset_ms"], 1_000_000)
         self.assertEqual(report["overall"]["peak_receive_interval"]["ended_unix_ms"], 1_011_000)
         timeline = report["sample_timeline"]
         rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
