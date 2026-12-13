@@ -364,8 +364,13 @@ namespace
         return true;
     }
 
+    bool tint_style(U::UStruct* owner, void* data, const U::TCHAR* name, Color color);
+    constexpr Color menu_amber{.74f, .34f, .032f, 1.f};
+    constexpr Color menu_note{.89f, .61f, .27f, 1.f};
+
     bool copy_style(U::UObject* target, U::UObject* source, const U::TCHAR* property_name,
-        const U::TCHAR* path, const U::TCHAR* argument, const U::TCHAR* type, std::optional<float> font_size = {})
+        const U::TCHAR* path, const U::TCHAR* argument, const U::TCHAR* type, std::optional<float> font_size = {},
+        std::optional<Color> tint = {})
     {
         auto* from = field<U::FStructProperty>(source, property_name);
         auto* function = native_function(target, path);
@@ -383,6 +388,9 @@ namespace
         const std::unique_ptr<std::byte, decltype(release)> cleanup{data.data(), release};
         to->CopyCompleteValue(data.data(), from->ContainerPtrToValuePtr<void>(source));
         if (font_size) *size_property->ContainerPtrToValuePtr<float>(data.data()) = *font_size;
+        // Apply the accent to the copied text style only. Preserve the stock
+        // color if a later build changes how Slate stores it.
+        if (tint && struct_type(to, slate_color)) (void)tint_style(function, data.data(), argument, *tint);
         target->ProcessEvent(function, data.data());
         return true;
     }
@@ -667,6 +675,12 @@ namespace
                 font_size) ||
             !copy_style(label, reference->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
                 STR("InColorAndOpacity"), slate_color))) return reject("button_label_style");
+        // Only our title rows receive the menu palette. Tint the whole stock
+        // button so its hover, focus and press brushes still work. Portraits
+        // are siblings and keep their original colors.
+        if (formatted)
+            (void)plain_struct_set(widget, STR("/Script/UMG.UserWidget:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), linear_color, menu_amber);
         if (formatted && formatted->font_size < 22.f)
             (void)scalar_set<U::FEnumProperty>(widget, STR("/Script/UMG.Widget:SetClipping"), STR("InClipping"), std::uint8_t{1});
         if (!show(widget, Visibility::visible)) return reject("button_visibility");
@@ -674,13 +688,13 @@ namespace
     }
 
     std::string_view label(U::UObject* tree, U::UObject* canvas, U::UObject* stock, std::string_view value,
-                           float size, double y, double height)
+                           float size, double y, double height, std::optional<Color> tint = {})
     {
         auto* widget = construct_child(tree, text_class);
         if (!widget) return "label_widget";
         if (!copy_style(widget, stock, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct, size) ||
             !copy_style(widget, stock, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
-                STR("InColorAndOpacity"), slate_color)) return "label_style";
+                STR("InColorAndOpacity"), slate_color, {}, tint)) return "label_style";
         if (!text(widget, native_function(widget, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), value, true)) return "label_text";
         if (!scalar_set<U::FBoolProperty>(widget, STR("/Script/UMG.TextBlock:SetAutoWrapText"), STR("InAutoTextWrap"), true) ||
             !show(widget, Visibility::hit_test_invisible)) return "label_layout";
@@ -747,7 +761,7 @@ namespace
                                    const surface::Field& spec, double y, std::string_view& failure)
     {
         const auto reject = [&failure](std::string_view code) -> std::optional<Edit> { failure = code; return {}; };
-        if (const auto reason = label(tree, canvas, stock_label, spec.label, 17, y, field_caption_height); !reason.empty())
+        if (const auto reason = label(tree, canvas, stock_label, spec.label, 17, y, field_caption_height, menu_note); !reason.empty())
             return reject(reason);
         auto* widget = construct_child(tree, editable_class);
         if (!widget) return reject("editable_widget");
@@ -1116,15 +1130,15 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     auto* rail = construct_child(tree, border_class);
     auto* divider = construct_child(tree, border_class);
     if (!rail || !divider) return fail("render_border_widget");
-    if (!cover(rail, {.006f, .004f, .002f, .95f}) || !cover(divider, {.42f, .20f, .012f, 1.0f}))
+    if (!cover(rail, {.001f, .0006f, .0002f, .95f}) || !cover(divider, {.42f, .20f, .012f, 1.0f}))
         return fail("render_border_style");
     next->rail = attach(canvas, rail);
     if (!next->rail.Get() || !place(attach(canvas, divider), {padding, next->height - 7}, {content_width, 2}, 0))
         return fail("render_border_slot");
-    if (const auto reason = label(tree, canvas, reference->label, heading.text, 27, 0, heading_height); !reason.empty())
+    if (const auto reason = label(tree, canvas, reference->label, heading.text, 27, 0, heading_height, menu_amber); !reason.empty())
         return fail(reason);
     if (note.lines)
-        if (const auto reason = label(tree, canvas, reference->label, note.text, 15, heading_height, note_height); !reason.empty())
+        if (const auto reason = label(tree, canvas, reference->label, note.text, 15, heading_height, note_height, menu_note); !reason.empty())
             return fail(reason);
 
     double y = first;
