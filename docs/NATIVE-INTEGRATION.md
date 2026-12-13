@@ -2,17 +2,9 @@
 
 The Windows player package uses the C++ gameplay add-on and an embedded Python session worker. This page records what the candidate actually ran and where earlier gameplay evidence applies. [Latest test build](RELEASES.md#latest-test-build) · [Known issues](KNOWN-ISSUES.md)
 
-## Private package without Lua
+## Native package without Lua
 
-The rc-99aabfe release ZIP contains stamped gameplay and embedded-runtime DLLs and a worker manifest for the same source commit. Its installation checks accepted the clean layout, rejected an obsolete activation descriptor, and accepted the updated layout after that descriptor was moved.
-
-| Check | Result |
-| --- | --- |
-| Packaged worker | 390 focused tests passed from the ZIP. Coverage included avatar presentation, guest combat, linked door and switch actions, props, and personal inventory. |
-| Native title startup | One isolated Windows launch reached the co-op title with the same gameplay DLL, embedded DLL, and worker as the release ZIP. It used the private activation profile. The process shut down and the isolated save baseline matched. |
-| Separate-PC Steam | The rc-99aabfe gameplay changes still need live verification. A two-player Steam Public session on rc-faa3d8d reached character creation and joined successfully. Its gameplay reports inform the current route. |
-
-[Candidate source](https://github.com/hypnotoadtrance/silverfish-coop/commit/99aabfe84eac10d221bb62d19a0479062358abb4) · [Packaged worker verifier](../tests/verify_packaged_worker.py) · [Previous candidate verification](https://github.com/hypnotoadtrance/silverfish-coop/blob/99aabfe84eac10d221bb62d19a0479062358abb4/docs/NATIVE-INTEGRATION.md)
+See the [current audit](PROJECT-AUDIT.md) and [multiplayer regression record](MULTIPLAYER-REGRESSION.md) for release, worker and two-player results. Private test controls and recordings stay outside the Windows download.
 
 ## Transport verification
 

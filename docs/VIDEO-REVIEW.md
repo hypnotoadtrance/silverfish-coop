@@ -4,15 +4,15 @@ The private Direct IP test records two offscreen game viewports with their HUDs 
 
 ## Record
 
-Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The harness rebuilds the bridge for rc-64f07d4 and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
+Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The harness rebuilds the bridge and menu for rc-a844d04 and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
 
 ```powershell
 # Choose an unused directory when rebuilding. The builder creates a detached
 # fixture checkout under ~/.codex/worktrees/<name>/silverfish-coop.
-$build = '../SilverfishOutcome03'
+$build = '../SilverfishEncounterReview'
 python -B -m tests.build_native_fresh_host --output $build
 
-# Run these lines only when reusing an existing build.
+# For another take with the same build, start here.
 $package = Get-Content -LiteralPath "$build/package.json" -Raw | ConvertFrom-Json
 $env:PYTHONPATH = (Resolve-Path -LiteralPath "$build/runtime/site-packages").Path
 python -B tests/live_native_fresh_host.py --archive $package.file --sha256 $package.sha256 --source $package.source_checkout --review-video
@@ -26,7 +26,15 @@ Append `--dock` to the live command to check the fresh campaign after joining. T
 
 The test also compares the live warehouse worker’s identity with the host’s resolved target. No attack is performed. Keyboard focus, reach, audio playback, damage and death need separate checks. The camera moves briefly from the host to the radio table. Use the stage markers and `dock` observations in the result file for timing. When comparing an older run, a missing or unreadable baseline makes a state comparison inconclusive.
 
+### Paired combat check
+
+Use `--encounter` in place of `--dock` to include the same checks and then test a guest attack against one stock Dock worker. The fixture supplies a disposable matching inventory slot in both guest records. It triggers the stock input in the guest process and reads the worker's life and health plus the inventory count in both processes. The result requires matching damage and inventory changes and a second death observation after two seconds. The fixture does not set enemy health or death.
+
+The guest keeps its own camera until death. Moving it for the review changes the contact trace. The input fixture can reposition the pawn and restore it within one tick, so the rendered frames can miss the actual hit. Check the `encounter` receipts in `native-fresh-host-result.json` for that step. This route does not test free aim, a handheld controller, wildlife, or Steam transport.
+
 ## Review and replay
+
+If the game exits during its final PNG write, the encoder records the incomplete filename under `interrupted`, keeps the file and checks coverage using the last complete frame.
 
 Open `review.html` in the printed case directory. Scrub the video, jump to an action, step a frame or replay the final 15 seconds. `native-fresh-host-result.json` contains the automated assertions. `review.mp4.json` contains the test build digest, process IDs, clip digest, markers, source sample times, held and missing frame counts and review notes.
 

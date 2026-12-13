@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -200,7 +201,84 @@ async def play_pair(seats, shared, proof, review):
     if (shared / "dock-enabled.json").is_file():
         proof["step"] = "dock"
         await check_dock(seats, shared, proof, review)
+    if (shared / "encounter-enabled.json").is_file():
+        proof["step"] = "encounter"
+        await check_encounter(seats, shared, proof, review)
     proof["step"] = "complete"
+
+
+def check_saved_pair(directory: Path, profile: Path) -> dict:
+    """Read the primary checkpoint via the title picker after both processes exit."""
+    from tools.silverfish import service
+
+    checkpoint = service.menu_host_checkpoint(directory, profile=profile, require_scoped=True)
+    assert checkpoint and checkpoint == json.loads((directory / "save/campaign.json").read_bytes())
+    assert service.menu_host_start(directory, profile=profile, require_scoped=True) == ("resume", TUTORIAL)
+    assert len(checkpoint["guests"]) == len(checkpoint["characters"]) == 1
+    character, = checkpoint["characters"].values()
+    assert character["guest_id"] in checkpoint["guests"]
+    assert character["state"]["creator_appearance"] and character["state"]["creator_profile"]
+    storage = checkpoint["world"]["native_host_save"]
+    path, = (profile / "Saved/SaveGames/SilverfishCoop").glob("*/" + storage["slot"] + ".sav")
+    data = path.read_bytes()
+    assert len(data) == storage["size"] and sha256(data).hexdigest() == storage["sha256"]
+    return {"revision": checkpoint["revision"], "scoped_bytes": len(data), "resume": True, "guest": True}
+
+
+async def check_encounter(seats, shared, proof, review):
+    steps = proof["encounter"] = []
+
+    async def request(step):
+        number = len(steps)
+        roles = ("guest",) if step == "input" else ("host", "guest")
+        # Both actors follow the same step counter, including guest-only input.
+        pids = {role: seats[role].bridge.process.pid for role in ("host", "guest")}
+        runtime.write_json(shared / f"encounter-{number}.json", dict(pids, step=step))
+        replies = {}
+        steps.append(dict(step=step, replies=replies))
+        for role in roles:
+            row = await read_until(shared / f"encounter-{number}-{role}.json", seats[role],
+                                   lambda value: "verified" in value, timeout=9)
+            replies[role] = row
+            if (row["pid"], row["role"], row["scope"], row["step"], row["verified"]) != (
+                    pids[role], role, proof[role + "_avatar"]["scope"], step, True):
+                raise RuntimeError(f"{role} {step} failed: {row.get('error', 'wrong visit')}")
+            print(step, role, row["message"], flush=True)
+        return [row["message"] for row in replies.values()]
+
+    async def read():
+        state = []
+        for message in await request("read"):
+            label, alive, hp, count = message.split("|")
+            assert label == "worker" and alive in ("0", "1")
+            state.append((alive == "1", float(hp), int(count)))
+        return state
+
+    review.mark("Dock worker / prepare guest")
+    assert await request("prepare") == ["encounter-prepared"] * 2
+    await asyncio.sleep(2)
+    host, guest = await read()
+    assert host[0] and guest[0] and min(host[1], guest[1]) > 0 and host[2] == guest[2] == 8
+    last_sequence = 0
+    for index in range(8):
+        review.mark(f"Dock worker / guest input {index + 1}")
+        result, = await request("input")
+        label, sequence, before, after, births = result.split("|")
+        assert label == "input" and int(sequence) > last_sequence and int(births) > 0
+        last_sequence = int(sequence)
+        assert int(before) == guest[2] == int(after) + 1
+        await asyncio.sleep(1.6)
+        host, guest = await read()
+        if not host[0] or not guest[0]:
+            await asyncio.sleep(2)
+            host, guest = await read()
+            break
+        assert abs(host[1] - guest[1]) < .01, "Worker health disagrees after guest input"
+        assert host[2] == guest[2] == int(after), "Guest inventory disagrees after input"
+    assert host[2] == guest[2] == int(after), "Inventory debit disagrees"
+    assert host[0] == guest[0], "Worker death disagrees"
+    assert not host[0], "Both workers still alive after guest inputs"
+    review.mark("Dock worker / death confirmed on both seats")
 
 
 def dock_findings(rows):
@@ -254,7 +332,7 @@ async def check_dock(seats, shared, proof, review):
         raise AssertionError(proof["dock_findings"])
 
 
-async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False):
+async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False, encounter=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -271,7 +349,9 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     case = ISOLATED / "proof" / ("native-title-live-pair-" + token)
     shared = case / "pair"
     shared.mkdir(parents=True)
-    if dock:
+    if encounter:
+        runtime.write_json(shared / "encounter-enabled.json", {"enabled": True})
+    if dock or encounter:
         runtime.write_json(shared / "dock-enabled.json", {"enabled": True})
     port = runtime.spare_udp_port()
     runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
@@ -302,7 +382,8 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     review.start()
                     for role, replica in replicas.items():
                         process = processes[role] = smoke.launch_portable(
-                            replica, profiles[role], rendered=True, review_video=review.enabled)
+                            replica, profiles[role], rendered=True, review_video=review.enabled,
+                            player_view=encounter and role == "guest")
                         proof["launches"] += 1
                         proof["pids"][role] = process.pid
                     limit = ((deadline - datetime.now(timezone.utc)).total_seconds() - 20
@@ -326,6 +407,8 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     proof["processes_stopped"] = all(not isinstance(result, BaseException) for result in results)
                     if not proof["processes_stopped"]:
                         raise RuntimeError(f"Could not stop both private processes: {results}")
+        if not stage_only:
+            proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"])
         proof["verified"] = stage_only or proof["step"] == "complete"
     except BaseException as error:
         proof["failure"] = f"{type(error).__name__}: {error}"
@@ -364,11 +447,13 @@ if __name__ == "__main__":
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--review-video", action="store_true", help="Record both private rendered views for visual review")
     parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
+    parser.add_argument("--encounter", action="store_true", help="Run Dock checks and a guest encounter")
     options = parser.parse_args()
-    if options.stage_only and (options.review_video or options.dock):
+    if options.stage_only and (options.review_video or options.dock or options.encounter):
         parser.error("Video review and Dock checks require live game processes")
     if options.deadline is not None and options.deadline.tzinfo is None:
         parser.error("--deadline must include a UTC offset")
     asyncio.run(verify(options.archive.resolve(strict=True), options.sha256,
                        source_checkout=options.source.resolve(strict=True),
-                       stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock))
+                       stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock,
+                       encounter=options.encounter))

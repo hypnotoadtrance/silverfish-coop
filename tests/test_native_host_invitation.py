@@ -22,6 +22,7 @@ class HostInvitationMailboxTests(unittest.TestCase):
         self.store = self.enterContext(CampaignStore(self.run.parent / "save"))
         host = service.Host.__new__(service.Host)
         host.control, host.store, host.bind, host.port = self.control, self.store, "0.0.0.0", 17777
+        host.last_game = {"state": "hosting"}
         host.game_build = "f" * 64
         host.identity = SimpleNamespace(certificate_pem="private fixture certificate")
         for flag in ("native_zones", "native_zone_walls", "native_guest_controls", "expanded_zones", "native_shop_view",

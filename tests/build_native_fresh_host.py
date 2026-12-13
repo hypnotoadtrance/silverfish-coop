@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "64f07d453887a9d7218b6a82b93be980891ca28e"
+RELEASE = "a844d04a8f29ae63e985cda6b84708cb6e98707f"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -168,9 +168,9 @@ def compile_unit(entry: dict, source: Path, output: Path, cache: Path, dev_shell
 
 
 def native_build(cache: Path, source: Path, output: Path, manifest: str, revision: str) -> dict[str, Path]:
-    # Only these two translation units and the revision stamps are relinked.
+    # Relink every changed translation unit and both revision stamps.
     changed = set(git(source, "diff", "--name-only", CACHE_REVISION, revision, "--", "native").splitlines())
-    if changed - {"native/local_bridge.cpp", "native/native_fresh_host_avatar.cpp.inc",
+    if changed - {"native/local_bridge.cpp", "native/title_surface.cpp", "native/native_fresh_host_avatar.cpp.inc",
                   "native/native_review_capture.cpp.inc", "native/embedded_runtime/embedded_runtime.cpp"}:
         raise ValueError("Native sources diverged from the pinned object cache")
     cmake = cache / "CMakeCache.txt"
@@ -195,6 +195,12 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         compiled = compile_unit(match, unit, directory, cache, dev_shell,
                                 manifest=manifest if component == "embedded" else None)
 
+        rebuilt = [(match, compiled)]
+        if component == "gameplay" and "native/title_surface.cpp" in changed:
+            title = source / "native/title_surface.cpp"
+            title_entry, = (entry for entry in entries if Path(entry["file"]).name == title.name)
+            rebuilt.append((title_entry, compile_unit(title_entry, title, directory, cache, dev_shell)))
+
         # Stamp the private source revision into the two private DLLs.
         provenance_name = f"{target}_provenance.cpp"
         stamp, = (entry for entry in entries if Path(entry["file"]).name == provenance_name)
@@ -206,7 +212,7 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         rule = f"CXX_SHARED_LIBRARY_LINKER__{target}_{CONFIG}"
         command, = json.loads(subprocess.check_output([ninja, "-C", str(cache), "-t", "compdb", "-x", rule]))
         args = command["command"].split("link.exe /nologo ", 1)[1].removesuffix(' && cd ."')
-        for entry, obj in ((match, compiled), (stamp, stamp_obj)):
+        for entry, obj in [*rebuilt, (stamp, stamp_obj)]:
             args = replace(args, entry["output"], f'"{obj}"')
         for option, filename in (("out", "main.dll"), ("implib", "main.lib"), ("pdb", "main.pdb")):
             args, count = re.subn(rf"/{option}:\S+", lambda _: f'/{option}:"{directory / filename}"', args)

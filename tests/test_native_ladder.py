@@ -42,6 +42,7 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
             last_game={"state": "hosting", "save_scope": SCOPE, "map": CROSSROADS},
             last_seen=time.monotonic(), zone_epoch=VISIT, native_guest=True, native_zones=True,
             resident_native_host=True, stopping=False, transitioning=False,
+            native_checkpoint_unsafe=False, _checkpoint_guard_scope=None,
             native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": PAWN}},
             party={"players": {CHARACTER: {"downed": False}}, "wipe": None},
             authenticated_guest=lambda peer: ("guest", CHARACTER) if peer == "peer" else None,
@@ -51,6 +52,7 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
         )
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
         host.native_request_visit = lambda: service.Host.native_request_visit(host)
+        host.native_request_refusal = lambda *args, **kwargs: service.Host.native_request_refusal(host, *args, **kwargs)
         host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         host.guest_lease_ids = lambda: {CHARACTER: "lease"}
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[

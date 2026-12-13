@@ -34,18 +34,14 @@ namespace review_video
         const std::array<double, 3> aim{degrees * std::atan2(-35., std::hypot(dx, dy)),
                                         degrees * std::atan2(-dy, -dx), 0.};
         reflected::Call turn{control, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(aim)};
-        reflected::Call move{camera, STR("/Script/Engine.SceneComponent:K2_SetWorldLocation"), 4, 0x119};
-        auto* hit = move.structure(STR("SweepHitResult"), 0x20, 0xf8, STR("/Script/Engine.HitResult"));
-        if (!turn.structure(STR("NewRotation"), 0, sizeof(aim), STR("/Script/CoreUObject.Rotator")) ||
-            !move.structure(STR("NewLocation"), 0, sizeof(eye), STR("/Script/CoreUObject.Vector")) ||
-            !move.set_bool(STR("bSweep"), 0x18, false) || !move.set_bool(STR("bTeleport"), 0x118, true) ||
-            !hit || !hit->HasAnyPropertyFlags(U::CPF_OutParm)) return;
+        if (!turn.structure(STR("NewRotation"), 0, sizeof(aim), STR("/Script/CoreUObject.Rotator"))) return;
         turn.copy_at(0, aim);
         turn.invoke(control);
-        hit->InitializeValue_InContainer(move.data.data());
-        move.copy_at(0, eye);
-        move.invoke(camera);
-        hit->DestroyValue_InContainer(move.data.data());
+        // The controller alone may not turn the view until the next frame.
+        // Set rotation and position on the same sample for the observer.
+        using namespace silverfish::native_guest_melee;
+        StockCameraPose previous{};
+        (void)apply_stock_camera_pose(camera, control, StockCameraPose{aim, eye}, previous);
     }
 
     void tick(U::UEngine* engine)
@@ -75,9 +71,13 @@ namespace review_video
 
     // Use the stock first-person camera for the final inspection. Moving
     // the local pawn would invite movement correction during guest admission.
-    void face_peer(const silverfish::session_observation::Pawn& local, U::AActor* peer)
+    void face_peer(const silverfish::session_observation::Pawn& local, U::AActor* peer, bool finished = false)
     {
-        if (!enabled() || !local.actor || !peer) return;
+        // Camera offsets change the local contact trace. In input tests keep
+        // the participant at its stock viewpoint and frame only the observer.
+        if (!enabled() || !local.actor || !peer ||
+            (!finished && std::wstring_view{GetCommandLineW()}.find(L" -SilverfishReviewPlayerView ") != std::wstring_view::npos))
+            return;
         observer.emplace(local.actor);
         subject.emplace(peer);
         controller.emplace(local.controller);

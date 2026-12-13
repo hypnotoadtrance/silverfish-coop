@@ -3,6 +3,7 @@
 from contextlib import ExitStack, asynccontextmanager
 import asyncio
 import re
+import os
 from unittest.mock import patch
 
 from tools.silverfish import native_stock_switch, runtime, service
@@ -160,9 +161,56 @@ async def _check_avatar(engine, pair, role, recipe):
     if host and "generation" in evidence:
         await _record_host_peer(engine, pair, evidence)
 
-
     if evidence.get("verified") and (pair / "dock-enabled.json").is_file():
         await _dock_checks(engine, pair, role, scope)
+        if (pair / "encounter-enabled.json").is_file():
+            await _encounter(engine, pair, role, scope)
+
+
+async def _encounter(engine, pair, role, scope):
+    for number in range(20):
+        try:
+            request = await _read_until(pair / f"encounter-{number}.json", lambda row: row.get(role) == engine.pid, 20)
+        except TimeoutError:
+            return
+        step = request["step"]
+        if step == "input" and role != "guest":
+            continue
+        target = pair / f"encounter-{number}-{role}.json"
+        evidence = dict(pid=engine.pid, scope=scope, role=role, step=step)
+        try:
+            name = {"prepare": role, "read": "read-" + role, "input": "input"}[step]
+            # The resident title validates the process environment on admission.
+            # Enable only the private fixture call, then restore the exact flags.
+            flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",
+                     "NATIVE_STOCK_DOCK_COMBAT_PROOF") if step == "input" else ()
+            keys = ["SILVERFISH_COOP_" + flag for flag in flags]
+            prior = {key: os.environ.get(key) for key in keys}
+            try:
+                for key in keys:
+                    os.environ[key] = "1"
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            reply = await engine.bridge.command("native-resident-host-creator-fixture", scope,
+                                                                "fresh-avatar-fight-" + name, timeout=4)
+                            break
+                        except RuntimeError as error:
+                            if str(error) not in ("native_resident_shot_fixture_input_busy", "encounter_equip_pending"):
+                                raise
+                            await asyncio.sleep(.15)
+            finally:
+                for key, value in prior.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            if reply["save_scope"] != scope or reply["ack"]["result"] != "accepted":
+                raise RuntimeError("Encounter left the private visit")
+            evidence.update(verified=True, sequence=reply["sequence"], message=reply["ack"]["message"])
+        except Exception as error:
+            evidence.update(verified=False, error=str(error)[:300] or type(error).__name__)
+        runtime.write_json(target, evidence)
 
 
 _trace = []

@@ -23,6 +23,19 @@ class ReviewVideoTests(unittest.TestCase):
         self.assertEqual(recorder.markers, [])
         self.assertEqual(list(self.case.iterdir()), [])
 
+    def test_interrupted_last_write_is_retained_and_cannot_extend_coverage(self):
+        complete = self.case / "ScreenShot00000.png"
+        complete.write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82")
+        last = self.case / "ScreenShot00001.png"
+        for data in (b"", b"\x89PNG" + b"x" * 30):
+            last.write_bytes(data)
+            stop = 12 * video.PERIOD
+            streams = {"guest": [(1, complete), (stop, last)], "host": [(stop, complete)]}
+            self.assertEqual(video._trim_interrupted(streams), {"guest": {"file": last.name, "time_ns": stop}})
+            self.assertEqual(streams["guest"], [(1, complete)])
+            self.assertIn("guest", video.coverage_error(streams, dict(passed=True, markers=[(stop, "Stop")])))
+            self.assertEqual(last.read_bytes(), data)
+
     def test_shared_clock_blanks_missing_views_without_looking_ahead(self):
         origin = 1700000000000000000
         stamps = [origin + 1, origin + 7 * video.PERIOD]

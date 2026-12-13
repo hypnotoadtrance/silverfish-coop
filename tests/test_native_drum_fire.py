@@ -27,7 +27,7 @@ class GroundFireTests(unittest.IsolatedAsyncioTestCase):
             await playback.project(client, clear, visit)
             await playback.project(client, clear, visit)
         self.assertEqual(command.await_count, 3)
-        self.assertEqual(playback.applied, ((visit, save), 4))
+        self.assertEqual(playback.applied, ((visit, save, 0), 4))
         self.assertEqual(command.await_args.args[-1], "4:-")
 
     async def test_resident_playback_uses_the_current_lease_and_applies_removal_once(self):

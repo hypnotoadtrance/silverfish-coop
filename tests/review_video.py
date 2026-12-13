@@ -186,11 +186,30 @@ def coverage_error(available, timing):
     return None
 
 
+def _trim_interrupted(role_frames):
+    # A game stopped during its final screenshot can leave a partial PNG.
+    # Retain that file for inspection and check coverage using actual samples.
+    interrupted = {}
+    for role, frames in role_frames.items():
+        if not frames:
+            continue
+        stamp, path = frames[-1]
+        with path.open("rb") as source:
+            if source.seek(0, 2) >= 20:
+                source.seek(-12, 2)
+                if source.read() == b"\0\0\0\0IEND\xaeB\x60\x82":
+                    continue
+        interrupted[role] = {"file": path.name, "time_ns": stamp}
+        frames.pop()
+    return interrupted
+
+
 def encode(case):
     timing = json.loads((case / TIMING).read_text(encoding="utf-8"))
     if (case / MOVIE).exists() or (case / INDEX).exists() or timing["case"] != case.name:
         raise ValueError("Review already published or wrong case directory")
     role_frames = {role: _frames(case, role, timing["start"], timing["stop"]) for role in ("host", "guest")}
+    interrupted = _trim_interrupted(role_frames)
     available = {role: frames for role, frames in role_frames.items() if frames}
     if not available:
         raise RuntimeError("No isolated screenshots. Check the review fixture and rendered launch flags.")
@@ -200,7 +219,7 @@ def encode(case):
     if count > 125 * FPS or count < 2:
         raise RuntimeError("Missing or inconsistent video timestamps")
     error = coverage_error(available, timing)
-    receipt = dict(timing, fps=FPS, duration=count/FPS, views={}, origin_ns=origin, coverage_error=error,
+    receipt = dict(timing, interrupted=interrupted, fps=FPS, duration=count/FPS, views={}, origin_ns=origin, coverage_error=error,
                    disposition="unreviewed" if timing["passed"] and not error else "protected")
     receipt["markers"] = [{"label": label, "seconds": round((stamp-origin)/1e9, 3)}
                           for stamp, label in timing["markers"]]

@@ -262,6 +262,101 @@ namespace fresh_host_avatar
         review_video::face_peer(stock->pawns.front(), rig->pawn);
         return receipt("fresh-avatar-rendered", id, face, plume, body, asset(weapon, STR("SkinnedAsset")), false);
     }
+    // Private solo guest only. Seed the same disposable item in both copies of
+    // the guest inventory. Never write the target's health, state or location.
+    TitleResult encounter(U::UWorld* world, std::string_view scope, std::string_view action)
+    {
+        namespace items = silverfish::native_guest_item;
+        const bool setup = action == "fresh-avatar-fight-host" || action == "fresh-avatar-fight-guest";
+        const bool host = action == "fresh-avatar-fight-host" || action == "fresh-avatar-fight-read-host";
+        const bool press = action == "fresh-avatar-fight-input";
+        if (!setup && !host && !press && action != "fresh-avatar-fight-read-guest")
+            return reject("encounter_action_unavailable");
+        U::AActor* pawn{};
+        U::UObject* save{};
+        const auto stock = observation::observe(world, host ? observation::Seat::host : observation::Seat::guest, dock, false);
+        if (!stock || stock->pawns.empty()) return reject("encounter_scope_unavailable");
+        if (host)
+        {
+            const auto session = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
+            if (!session || session->scope != scope || !session->roster || !session->connection ||
+                session->connection->pawns.empty()) return reject("encounter_host_unavailable");
+            auto* original = session->connection->pawns.front().save;
+            const auto peers = silverfish::native_host_guest_save::live_guests(*session->roster, original, scope);
+            if (peers.size() != 1 || peers.front().save == original) return reject("encounter_peer_unavailable");
+            pawn = peers.front().pawn;
+            save = peers.front().save;
+        }
+        else
+        {
+            const auto visit = silverfish::native_guest_join::ordinary_visit(*stock);
+            if (!visit || visit->scope != scope) return reject("encounter_guest_unavailable");
+            pawn = stock->pawns.front().actor;
+            save = visit->save;
+        }
+        if (!reflection::live_actor(pawn, world) || !reflection::live(save)) return reject("encounter_owner_unavailable");
+        auto* worker = reflection::find<U::AActor>(STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"));
+        if (!reflection::live_actor(worker, world)) return reject("encounter_worker_unavailable");
+        auto* health = reflection::member<U::FDoubleProperty>(worker, STR("Health"));
+        const auto alive = reflection::flag(worker, STR("Alive"));
+        if (!health || !alive) return reject("encounter_schema_unavailable");
+        const double hp = health->GetPropertyValueInContainer(worker);
+        if (!std::isfinite(hp)) return reject("encounter_health_unavailable");
+        auto* equipment = reflection::member<U::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
+        auto* type = row ? row->GetStruct().Get() : nullptr;
+        auto* guid = reflection::field<U::FStructProperty>(type, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+        auto* ammo = reflection::field<U::FIntProperty>(type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
+        if (!type || !guid || !ammo || guid->GetSize() != 16) return reject("encounter_inventory_schema");
+        U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 2 || slots.Num() > 16) return reject("encounter_slot_unavailable");
+        auto* slot = slots.GetRawPtr(1);
+        const std::array<std::uint32_t, 4> key{0x186ccc71, 0x14a04063, 0x818ac0e7, 0xf2bc6003};
+        if (setup)
+        {
+            auto* item = stock_class(pistol_path);
+            auto* defaults = item ? item->GetClassDefaultObject().Get() : nullptr;
+            const auto release = [row](void* value) { row->DestroyAndFreeValue(value); };
+            std::unique_ptr<void, decltype(release)> value(row->AllocateAndInitializeValue(), release);
+            if (!value || !defaults || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()))
+                return reject("encounter_stock_item_unavailable");
+            std::memcpy(guid->ContainerPtrToValuePtr<void>(value.get()), key.data(), sizeof(key));
+            ammo->SetPropertyValueInContainer(value.get(), 8);
+            row->CopyCompleteValue(slot, value.get());
+            if (!host)
+            {
+                auto* equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 5);
+                if (!equip) equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 8);
+                auto* index = reflection::field<U::FIntProperty>(equip, STR("Index"));
+                if (!index || index->GetOffset_Internal() != 0) return reject("encounter_equip_schema");
+                alignas(8) std::array<std::byte, 8> arguments{};
+                index->SetPropertyValueInContainer(arguments.data(), 1);
+                pawn->ProcessEvent(equip, arguments.data());
+            }
+            return {true, true, "encounter-prepared"};
+        }
+        if (std::memcmp(guid->ContainerPtrToValuePtr<void>(slot), key.data(), sizeof(key)))
+            return reject("encounter_slot_changed");
+        static std::string result;
+        if (press)
+        {
+            if (!*alive || hp <= 0) return reject("encounter_worker_down");
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            if (!reflection::exact(held, pistol_path)) return reject("encounter_equip_pending");
+            const auto identity = items::local_equipped_identity(pawn, held);
+            if (identity.empty()) return reject("encounter_equipment_identity");
+            const auto input = weapon_input::press_ordinary_fixture(pawn, save, identity, worker);
+            if (!input.accepted) return reject(input.message);
+            result = std::format("input|{}|{}|{}|{}", input.sequence, input.before, input.after, input.projectile_births);
+        }
+        else
+        {
+            result = std::format("worker|{}|{}|{}", *alive ? 1 : 0, hp, ammo->GetPropertyValueInContainer(slot));
+            review_video::face_peer(stock->pawns.front(), worker, !*alive);
+        }
+        return {true, press, result};
+    }
+
     // The stock targets are fixed to this disposable map. Never accept an
     // arbitrary actor, command, encounter outcome or Unreal function name.
     TitleResult dock_check(U::UWorld* world, std::string_view scope, std::string_view action)
@@ -329,6 +424,7 @@ silverfish::native_save_scope::TitleResult stock_fresh_host_avatar_fixture(
     using namespace fresh_host_avatar;
     if (!RC::Unreal::IsInGameThreadRaw() || !world || observation::world_package(world) != dock ||
         silverfish::native_save_scope::selected_id() != scope) return reject("fresh_avatar_fixture_scope_unavailable");
+    if (action.starts_with("fresh-avatar-fight-")) return encounter(world, scope, action);
     if (action.starts_with("fresh-avatar-dock-")) return dock_check(world, scope, action);
     if (action == "fresh-avatar-prepare") return prepare(world, scope);
     constexpr std::string_view view_action = "fresh-avatar-view@";
