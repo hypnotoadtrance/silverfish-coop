@@ -1,0 +1,374 @@
+"""Verify fresh host appearance and optional shared Dock outcomes over native Direct IP."""
+
+import argparse
+import asyncio
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+from time import monotonic
+from unittest.mock import patch
+import uuid
+from zipfile import ZipFile
+
+from live_native_title_pair import ISOLATED, TUTORIAL, Seat, apply_archive, native_pawn, read_until
+from live_native_title_pair import embedded_startup, resident_avatar, runtime, smoke, stock_save_hashes
+from bootstrap import resident_boot_config, resident_drop
+from tools.silverfish.udp_ownership import verify_loopback_socket
+from tests.review_video import Review
+
+
+TITLE = Path("titles/local")
+BINARIES = runtime.SHIPPING.parent
+MODS = BINARIES / "ue4ss/Mods"
+EMBEDDED = MODS / runtime.PRIVATE_NATIVE_MOD
+LOADER = BINARIES / runtime.CPP_RUNTIME_DLL
+BOOT = EMBEDDED / runtime.PRIVATE_NATIVE_DESCRIPTOR
+MANIFEST = EMBEDDED / "runtime/runtime-manifest.json"
+
+
+def qualify_bundle(bundle):
+    fixed = {
+        LOADER, BINARIES / "dwmapi.dll", BINARIES / "ue4ss/LICENSE", BINARIES / "ue4ss/UE4SS-settings.ini",
+        BINARIES / runtime.CPP_ADDON_DLL, MODS / runtime.CPP_MOD_NAME / "enabled.txt",
+        EMBEDDED / "dlls/main.dll", EMBEDDED / "enabled.txt", BOOT,
+        runtime.PORTABLE_STAGE_MANIFEST, Path("SilverFish/Silverfish-Coop-README.txt"),
+    }
+    paths = [PurePosixPath(member.filename) for member in bundle.infolist()]
+    allowed = {path.as_posix() for path in fixed}
+    runtime_dir = PurePosixPath((EMBEDDED / "runtime").as_posix())
+    if (not {BOOT.as_posix(), LOADER.as_posix(), MANIFEST.as_posix()} <= {path.as_posix() for path in paths}
+            or any(path.as_posix() not in allowed and
+                   (not path.is_relative_to(runtime_dir) or path.suffix.casefold() == ".lua") for path in paths)):
+        raise ValueError("Use the private fresh-host archive with native-only co-op modules")
+
+
+@contextmanager
+def stage_replica(game, bundle, work, name, port, proof, source_checkout):
+    if game not in (ISOLATED / "A", ISOLATED / "B") or game.resolve(strict=True) != game:
+        raise ValueError("Use the existing isolated A and B replicas")
+    prior = (MODS / "SilverfishCoop", MODS / "SilverfishCoopBootstrap", MODS / "mods.txt",
+             EMBEDDED / runtime.PORTABLE_NATIVE_DESCRIPTOR, EMBEDDED / resident_boot_config.DESCRIPTOR)
+    hold = game / f".fresh-host-hold-{uuid.uuid4().hex}"
+    hold.mkdir()
+    moved = []
+    log = game / BINARIES / "ue4ss/UE4SS.log"
+    try:
+        for relative in (*prior, log.relative_to(game)):
+            source = game / relative
+            if not os.path.lexists(source):
+                continue
+            runtime._ordinary_private_path(source, directory=source.is_dir())
+            target = hold / source.name
+            source.rename(target)
+            moved.append((source, target))
+
+        with apply_archive(game, bundle, proof["archive_files_restored"], qualify=lambda game, _: None):
+            loader_hash = runtime._file_sha256(game / LOADER)
+            official = resident_boot_config.install_stock.UE4SS_OFFICIAL
+            if loader_hash not in (official[runtime.CPP_RUNTIME_DLL], resident_drop._OBJECT_INDEX_LOADER_SHA256):
+                raise ValueError("The private archive uses an unrecognized UE4SS loader")
+            with patch.dict(official, {runtime.CPP_RUNTIME_DLL: loader_hash}), patch.object(runtime, "REPO", source_checkout):
+                descriptor = resident_boot_config.configure(
+                    game, work, campaign=name, port=port, native_only=True, isolated=True, bind="127.0.0.1",
+                )
+            try:
+                yield {
+                    "gameplay_sha256": runtime._file_sha256(game / BINARIES / runtime.CPP_ADDON_DLL),
+                    "worker_manifest_sha256": runtime._file_sha256(game / MANIFEST),
+                    "embedded_sha256": runtime._file_sha256(game / EMBEDDED / "dlls/main.dll"),
+                    "loader_sha256": loader_hash,
+                }
+            finally:
+                descriptor.unlink(missing_ok=True)
+    finally:
+        if log.is_file():
+            runtime._ordinary_private_path(log)
+            log.rename(work / "UE4SS.log")
+        for source, target in reversed(moved):
+            if source.parent.resolve(strict=True) != source.parent or os.path.lexists(source):
+                raise ValueError(f"Cannot restore original replica file {source}")
+            runtime._ordinary_private_path(target, directory=target.is_dir())
+            target.rename(source)
+        hold.rmdir()
+        proof["replica_files_restored"][game.name] = True
+
+
+def require_idle_replicas(replicas):
+    output = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process "
+         "-Filter \"Name = 'SilverFish-Win64-Shipping.exe'\" | Select-Object -ExpandProperty ExecutablePath)"],
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout
+    running = {Path(path) for path in json.loads(output or "[]") if path}
+    if running & {game / runtime.SHIPPING for game in replicas.values()}:
+        raise RuntimeError("An isolated replica is already running")
+
+
+def avatar_wire_evidence(frame, prepared):
+    rows = resident_avatar.guest_rows(frame.get("gameplay", {}).get(resident_avatar.FRAME),
+                                      TUTORIAL, frame.get("zone_epoch"))
+    for row in rows or ():
+        player_id, revision = resident_avatar.decode_row(row)
+        if player_id != prepared["player_id"]:
+            continue
+        fields = row.split("|")
+        if (fields[7:10] == ["0.12500,0.37500,0.62500,1.00000", prepared["face"], prepared["plumage"]]
+                and (fields[14], fields[16]) == (prepared["armor_class"], prepared["held_class"])):
+            return {"player_id": player_id, "revision": revision, "row": row}
+    return None
+
+
+async def play_pair(seats, shared, proof, review):
+    host, guest = (seats[role] for role in ("host", "guest"))
+    host_pid, guest_pid = (seat.bridge.process.pid for seat in (host, guest))
+    proof["step"] = "fresh_host"
+    review.mark("Fresh campaign and character creation")
+    creator, host_input, hosted = await asyncio.gather(
+        read_until(shared / "host-creator-input.json", host, lambda row: row["verified"], timeout=100),
+        read_until(shared / "host-title-input.json", host, lambda row: row["verified"], timeout=100),
+        read_until(host.campaign / "run/status.json", host, lambda row: row.get("state") == "hosting"
+                   and row.get("game", {}).get("map") == TUTORIAL, timeout=100),
+    )
+    scope = hosted["game"]["save_scope"]
+    assert all(row["pid"] == host_pid for row in (creator, host_input, hosted))
+    assert creator["scope"] == scope
+    assert creator["listener_absent_before_finish"] and host_input["title_tsv_absent"]
+    assert hosted["game"]["native_stock_creator"]["state"] == "verified"
+    assert native_pawn(hosted["game"]["pawns"]["local"]["name"])
+    assert hosted["endpoint"] == {"address": "127.0.0.1", "port": host.port}
+    assert hosted["game"]["server_connection"] is False
+    verify_loopback_socket(host_pid, host.port)
+    proof.update(host_creator=creator, map=TUTORIAL, host_port=host.port)
+    runtime.write_json(shared / "host-ready.json",
+                       {"pid": host_pid, "campaign": host.campaign.name, "port": host.port, "map": TUTORIAL})
+    print("Fresh host completed stock creation and entered Tutorial Dock", flush=True)
+
+    proof["step"] = "guest_join"
+    review.mark("Host ready in Tutorial Dock / guest joining")
+    guest_status = guest.client / "run/status.json"
+    guest_input, joined, peer = await asyncio.gather(
+        read_until(shared / "guest-title-input.json", guest, lambda row: row["verified"], timeout=135),
+        read_until(guest_status, guest, lambda row: row.get("state") == "connected"
+                   and row.get("gameplay_fresh") is True, timeout=150),
+        read_until(shared / "host-peer.json", host, lambda row: row["verified"], timeout=150),
+    )
+    assert guest_input["title_tsv_absent"] and guest_input["open_host_no_password_prompt"]
+    assert guest_input["host_pid"] == peer["pid"] == host_pid and guest_input["pid"] == joined["pid"] == guest_pid
+    character = guest_input["character_id"]
+    game = joined["game"]
+    assert character == joined["character_id"] == peer["character_id"]
+    assert game["save_scope"] == uuid.UUID(character).hex and peer["scope"] == scope
+    assert game["map"] == TUTORIAL and game["server_connection"] and native_pawn(game["pawns"]["local"]["name"])
+    assert peer["generation"] == hosted["generation"] and native_pawn(peer["pawn"])
+    guest_port = joined["unreal_local_port"]
+    assert guest_port != host.port
+    verify_loopback_socket(guest_pid, guest_port)
+    proof.update(core_pair_verified=True, guest_title=guest_input, guest_unreal_port=guest_port,
+                 host_peer_pawn=peer["pawn"], guest_local_pawn=game["pawns"]["local"]["name"])
+    print("Guest joined the fresh host over Direct IP and both peers verified its stock pawn", flush=True)
+
+    proof["step"] = "host_avatar_projection"
+    review.mark("Both players admitted / inspect equipment")
+    prepared, rendered = await asyncio.gather(
+        read_until(shared / "host-avatar.json", host, lambda row: row["verified"], timeout=40),
+        read_until(shared / "guest-avatar.json", guest, lambda row: row["verified"], timeout=40),
+    )
+    assert (prepared["pid"], prepared["scope"]) == (host_pid, scope)
+    assert (rendered["pid"], rendered["scope"], rendered["character_id"]) == (guest_pid, game["save_scope"], character)
+    assert rendered["player_id"] == prepared["player_id"]
+    for field in ("face", "plumage", "armor_mesh", "held_mesh", "armor_class", "held_class"):
+        assert rendered[field] == prepared[field], (field, prepared[field], rendered[field])
+    received = await read_until(guest_status, guest, lambda row: avatar_wire_evidence(row, prepared) is not None,
+                               timeout=8)
+    assert all(seat.bridge.process.poll() is None for seat in seats.values())
+    proof.update(host_avatar=prepared, guest_avatar=rendered, guest_wire=avatar_wire_evidence(received, prepared),
+                 step="visual_check")
+    review.mark("Guest confirmed host rig / observer framing")
+    if review.enabled:
+        await asyncio.sleep(5)
+        if any(seat.bridge.process.poll() is not None for seat in seats.values()):
+            raise RuntimeError("A seat exited during the visual check")
+    print("Both peers are in Tutorial Dock and the guest's live avatar matches the host's face, eyes, armor and held rig",
+          flush=True)
+
+    if (shared / "dock-enabled.json").is_file():
+        proof["step"] = "dock"
+        await check_dock(seats, shared, proof, review)
+    proof["step"] = "complete"
+
+
+def dock_findings(rows):
+    issues = []
+    devices = ("Prop_Radio01_C_3", "CircutBox_BP_C_1")
+    for stage, expected in (("baseline", ("off", "on")), ("change", ("on", "off")),
+                            ("changed", ("on", "off")), ("restore", ("off", "on")),
+                            ("restored", ("off", "on"))):
+        for role in (("guest",) if stage in ("change", "restore") else ("guest", "host")):
+            row = rows[stage][role]
+            for device, desired in zip(("radio", "circuit"), expected):
+                if row[device] != desired:
+                    issues.append(f"{stage} {role} {device} expected {desired}, saw {row[device]}")
+            if stage in ("changed", "restored"):
+                # A matching final state alone can hide a rolled-back preview.
+                # Require receipts for the exact devices in both processes.
+                receipts = {entry[1]["actor"].rsplit(".", 1)[-1]: entry[1]["powered"]
+                            for entry in row.get("trace", [])
+                            if entry[0] == role and isinstance(entry[1], dict) and entry[1].get("origin") == "player"}
+                for name, desired in zip(devices, expected):
+                    if receipts.get(name) is not (desired == "on"):
+                        issues.append(f"{stage} {role} missing {name} receipt")
+        if "host" in rows[stage]:
+            host, guest = rows[stage]["host"], rows[stage]["guest"]
+            if (host["life"] != "alive" or guest["life"] != "alive" or not host["resolved"]
+                    or not guest["worker"] or guest["worker"] != host["worker"]):
+                issues.append(f"{stage} worker identity or live target unavailable")
+    return issues
+
+
+async def check_dock(seats, shared, proof, review):
+    rows = proof["dock"] = {}
+    for stage, delay in (("baseline", 0), ("change", 1.5), ("changed", 5), ("restore", 1.5), ("restored", 5)):
+        # Wait past the four-second local preview before reading each settled state.
+        await asyncio.sleep(delay)
+        roles = ("guest",) if stage in ("change", "restore") else ("guest", "host")
+        pids = {role: seats[role].bridge.process.pid for role in roles}
+        review.mark("Dock / " + stage)
+        runtime.write_json(shared / f"dock-{stage}.json", pids)
+        rows[stage] = {}
+        for role in roles:
+            row = await read_until(shared / f"dock-{stage}-{role}.json", seats[role],
+                                   lambda value: value.get("verified") is True, timeout=10)
+            if (row["scope"], row["pid"], row["role"], row["stage"]) != (
+                    proof[role + "_avatar"]["scope"], pids[role], role, stage):
+                raise RuntimeError("Dock observation belongs to a different session")
+            rows[stage][role] = row
+            print(stage, role, row["radio"], row["circuit"], row["worker"], row["life"], flush=True)
+    proof["dock_findings"] = dock_findings(rows)
+    if proof["dock_findings"]:
+        raise AssertionError(proof["dock_findings"])
+
+
+async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False):
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
+        raise ValueError("The private archive does not match its pinned SHA-256")
+    stock_root = ISOLATED / "title-stock-baseline"
+    stock = sorted((stock_root / "Saved/SaveGames").glob("*.sav"))
+    immutable = {slot: sha for slot, sha in stock_save_hashes(stock_root).items() if slot.casefold() != "config.sav"}
+    if not immutable:
+        raise ValueError("The isolated stock save baseline is missing")
+    for source in stock:
+        runtime._ordinary_private_path(source)
+    replicas = {role: ISOLATED / letter for role, letter in (("host", "A"), ("guest", "B"))}
+    require_idle_replicas(replicas)
+    token = uuid.uuid4().hex[:8]
+    name = "native-title-pair-" + token
+    case = ISOLATED / "proof" / ("native-title-live-pair-" + token)
+    shared = case / "pair"
+    shared.mkdir(parents=True)
+    if dock:
+        runtime.write_json(shared / "dock-enabled.json", {"enabled": True})
+    port = runtime.spare_udp_port()
+    runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
+    proof = {"verified": False, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
+             "archive": str(archive), "archive_sha256": digest, "launches": 0, "pids": {},
+             "campaign": name, "archive_files_restored": {}, "replica_files_restored": {}}
+    profiles, processes, seats = {}, {}, {}
+    review = Review(case, review_video)
+    start = monotonic()
+    print(case, flush=True)
+    try:
+        with ZipFile(archive) as bundle, ExitStack() as fixtures:
+            qualify_bundle(bundle)
+            for role, replica in replicas.items():
+                work = case / role
+                profile = profiles[role] = work / TITLE / "game-user"
+                saves = profile / "Saved/SaveGames"
+                saves.mkdir(parents=True)
+                for source in stock:
+                    shutil.copy2(source, saves / source.name)
+                pins = fixtures.enter_context(stage_replica(replica, bundle, work, name, port, proof, source_checkout))
+                assert pins == proof.setdefault("build", pins), "The two replicas received different builds"
+            if not stage_only:
+                try:
+                    if deadline is not None and (deadline - datetime.now(timezone.utc)).total_seconds() < 60:
+                        raise TimeoutError("Less than 60 seconds remain for the pair")
+                    proof["step"] = "launch"
+                    review.start()
+                    for role, replica in replicas.items():
+                        process = processes[role] = smoke.launch_portable(
+                            replica, profiles[role], rendered=True, review_video=review.enabled)
+                        proof["launches"] += 1
+                        proof["pids"][role] = process.pid
+                    limit = ((deadline - datetime.now(timezone.utc)).total_seconds() - 20
+                             if deadline is not None else None)
+                    async with asyncio.timeout(limit):
+                        for role, process in processes.items():
+                            work = case / role
+                            mailbox = await smoke.discover_mailbox(work / TITLE / "run/game-bridge", process)
+                            selection = runtime.read_json(mailbox / embedded_startup.UNIFIED_FILE)
+                            assert selection == {"schema": 1, "campaign": name, "bind": "127.0.0.1", "port": port}
+                            seats[role] = Seat(
+                                profiles[role], work / "campaigns" / name, work / "clients/local", port,
+                                runtime.Bridge(mailbox, process),
+                            )
+                        await play_pair(seats, shared, proof, review)
+                finally:
+                    review.mark("Stop" if proof["step"] == "complete" else "Failed at " + proof["step"])
+                    proof["exit_before_cleanup"] = {role: process.poll() for role, process in processes.items()}
+                    results = await asyncio.gather(*(runtime.stop_game(process) for process in processes.values()),
+                                                   return_exceptions=True)
+                    proof["processes_stopped"] = all(not isinstance(result, BaseException) for result in results)
+                    if not proof["processes_stopped"]:
+                        raise RuntimeError(f"Could not stop both private processes: {results}")
+        proof["verified"] = stage_only or proof["step"] == "complete"
+    except BaseException as error:
+        proof["failure"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        proof["single_player_saves_unchanged"] = all(
+            {slot: sha for slot, sha in stock_save_hashes(profile).items() if slot.casefold() != "config.sav"} == immutable
+            for profile in (stock_root, *profiles.values()))
+        proof["verified"] = (proof["verified"] and proof["single_player_saves_unchanged"]
+                             and proof["replica_files_restored"] == {"A": True, "B": True}
+                             and proof["archive_files_restored"] == {"A": True, "B": True})
+        proof["seconds"] = round(monotonic() - start, 2)
+        result = case / "native-fresh-host-result.json"
+        runtime.write_json(result, proof)
+        print(result, flush=True)
+        if review.enabled and proof["launches"]:
+            try:
+                proof["review"] = review.finish(proof)
+            except Exception as error:
+                proof["review"] = {"error": str(error)}
+                print("Video review failed:", error, flush=True)
+            runtime.write_json(result, proof)
+    if not proof["verified"]:
+        raise RuntimeError(f"The fresh-host route did not verify. See {result}")
+    if review.enabled and "error" in proof["review"]:
+        raise RuntimeError(proof["review"]["error"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--source", type=Path, default=runtime.REPO,
+                        help="source checkout that matches the embedded fixture worker")
+    parser.add_argument("--deadline", type=datetime.fromisoformat)
+    parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--review-video", action="store_true", help="Record both private rendered views for visual review")
+    parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
+    options = parser.parse_args()
+    if options.stage_only and (options.review_video or options.dock):
+        parser.error("Video review and Dock checks require live game processes")
+    if options.deadline is not None and options.deadline.tzinfo is None:
+        parser.error("--deadline must include a UTC offset")
+    asyncio.run(verify(options.archive.resolve(strict=True), options.sha256,
+                       source_checkout=options.source.resolve(strict=True),
+                       stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock))

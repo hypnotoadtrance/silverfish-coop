@@ -6,15 +6,15 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 ## Next Steam retest
 
-Use **rc-99aabfe** with one host and one guest. Start a fresh Public campaign in the Observatory and use a single trip to Crossroads. Enable Friendly Fire before checking player hits.
+Use **rc-64f07d4** with one host and one guest. Start a fresh Public campaign in the Observatory and use a single trip to Crossroads. Enable Friendly Fire before checking player hits.
 
 1. **Join and first jump.** Create a guest with three High Jump stacks. Check the guest's first jumps for rubberbanding. Have the host equip gear and a weapon, then move and attack. The guest should see the host's customized appearance, worn gear, held weapon, and animations.
-2. **TV and melee.** Have the guest switch a TV on and off. Both seats should agree on its power and show. Check melee alignment, hit feedback, and Friendly Fire in both directions.
+2. **TV and melee.** Have the guest toggle a radio and TV. Wait five seconds, compare power and playback on both PCs, then toggle back. Check melee alignment, hit feedback, and Friendly Fire in both directions.
 3. **Crossroads.** Have the guest unlatch and open the upstairs warehouse office door. Check that bottle impacts and breakage agree between seats. Confirm a guest-killed boar dies on both PCs and a guest-destroyed Signal Jammer stays destroyed. Compare melee NPC attack animations from both seats and record which player the NPC targets.
 
 If a third player joins, test concurrent character creation and trader handoff. The earlier three-player trading crash remains open. A separate reconnect check can cover a guest restart, return to the same character, and **Save and Quit**. Performance and novel scripted projectile effects also still need live coverage. [Timing capture](PLAYING-COOP.md#network-timing)
 
-Package checks and one isolated native title startup passed. Steam gameplay verification is pending for this build. [Verification record](PROJECT-AUDIT.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
+On rc-64f07d4 the Direct IP pair passed the host appearance and guest radio and circuit checks. TV playback, the Crossroads latch and guest kills still need a field test. Steam gameplay verification is pending for this build. [Verification record](PROJECT-AUDIT.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
 
 ## rc-faa3d8d playtest
 

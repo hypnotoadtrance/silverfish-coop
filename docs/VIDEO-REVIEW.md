@@ -1,0 +1,54 @@
+# Inspect both sides of a Silverfish playtest
+
+The private Direct IP test records two offscreen game viewports with their HUDs and places them on the same clock. The MP4 has the host on the left and the guest on the right. Use it for visual regressions, including guest appearance, menus and the sequence of a join. Keep performance runs unrecorded.
+
+## Record
+
+Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The harness rebuilds the bridge for rc-64f07d4 and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
+
+```powershell
+# Choose an unused directory when rebuilding. The builder creates a detached
+# fixture checkout under ~/.codex/worktrees/<name>/silverfish-coop.
+$build = '../SilverfishOutcome03'
+python -B -m tests.build_native_fresh_host --output $build
+
+# Run these lines only when reusing an existing build.
+$package = Get-Content -LiteralPath "$build/package.json" -Raw | ConvertFrom-Json
+$env:PYTHONPATH = (Resolve-Path -LiteralPath "$build/runtime/site-packages").Path
+python -B tests/live_native_fresh_host.py --archive $package.file --sha256 $package.sha256 --source $package.source_checkout --review-video
+```
+
+Omit `--review-video` for the normal test. With it, only the private fixture issues the fixed Unreal viewport screenshot command. The isolated launcher uses copied profiles, no Steam, no sound and no desktop or microphone capture. The test camera frames the host after the guest has checked its components. Treat this view as staged. Stock arrival and the framing step have separate markers.
+
+## Shared world check
+
+Append `--dock` to the live command to check the fresh campaign after joining. This works with or without recording. Use the same fixture revision on both seats. The scenario starts with the radio off and the warehouse circuit on. It injects guest presses at the captured component boundary. Both devices must change, stay changed beyond the four-second preview and return to baseline. The test checks local device state in both processes and both sides of the guest report.
+
+The test also compares the live warehouse worker’s identity with the host’s resolved target. No attack is performed. Keyboard focus, reach, audio playback, damage and death need separate checks. The camera moves briefly from the host to the radio table. Use the stage markers and `dock` observations in the result file for timing. When comparing an older run, a missing or unreadable baseline makes a state comparison inconclusive.
+
+## Review and replay
+
+Open `review.html` in the printed case directory. Scrub the video, jump to an action, step a frame or replay the final 15 seconds. `native-fresh-host-result.json` contains the automated assertions. `review.mp4.json` contains the test build digest, process IDs, clip digest, markers, source sample times, held and missing frame counts and review notes.
+
+1. Check the case and build. Open the paired MP4 with Video Understanding when appropriate. Review only isolated test footage. The recorder never uploads media. Passing a clip to a model for review can upload it.
+2. Sample across the take, then inspect the relevant marker at full resolution. Compare the action, the other seat's visible result and the corresponding log or test assertion. A loaded mesh alone cannot prove the character appeared correctly. Record obstructed or missing views as inconclusive.
+3. Keep a timestamped finding and the relevant role. Recheck the same interval after a fix. Mark an unresolved issue protected and release it only after verification.
+
+```powershell
+$case = 'path printed by the runner'
+python -B -m tests.review_video $case protected --note 'Guest, 39-42s. Face out of frame.'
+# Use reviewed for a normal take or resolved to release a protected clip.
+python -B -m tests.review_video $case resolved --note 'Compared the replacement take and confirmed framing.'
+```
+
+The test targets five samples per second per seat for up to 120 seconds. Timestamps use completed screenshot file times on the same computer. Before the first frame and after a gap of one second the panel reads “No sample.” Earlier markers can have negative offsets in the receipt and seek to the beginning. The video has no audio. Do not infer precise latency, frame pacing, or sound playback from it.
+
+## Failure handling and storage
+
+The external runner stops both replicas before encoding. An exception can still yield a protected clip with one or both views. The original test failure remains in its report. Unencoded frames stay in the case if encoding fails. After correcting the encoder issue, use `python -B -m tests.review_video $case encode` to retry from the timing receipt. Only verified encodes release their temporary PNGs. An abrupt exit of the runner itself can leave incomplete evidence.
+
+Each capture checks the local 10 GB review budget and reserves 2 GB of headroom for the bounded take. Run one pair at a time. On later recorded runs, reviewed or resolved clips at least seven days old expire if their identity and checksum still match. Protected, changed and unreviewed recordings stay put. The compact receipts retain the findings. Keep all media outside Git and the release archive.
+
+## Reuse
+
+When adding a visual scenario, include the private capture fixture in its isolated build and call its tick on the game thread. Use `Review.start()` before launching the rendered replicas with the opt-in flag. Call `mark()` at meaningful action boundaries and `finish()` after teardown, including on failure. Reuse the same two processes for compatible checks. Record the actual role and event names without credentials or full command payloads. Run `python -B -m unittest tests.test_review_video` for the storage and timing checks.

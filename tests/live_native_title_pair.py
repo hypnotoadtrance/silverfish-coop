@@ -28,7 +28,7 @@ from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
 
 @contextmanager
-def apply_archive(game: Path, bundle: ZipFile, restoration: dict):
+def apply_archive(game: Path, bundle: ZipFile, restoration: dict, *, qualify=smoke.qualify_release):
     if game not in (ISOLATED / "A", ISOLATED / "B") or game.resolve(strict=True) != game:
         raise ValueError("Use the existing project-local A and B replicas")
     metadata = {runtime.PORTABLE_STAGE_MANIFEST.as_posix(), "SilverFish/Silverfish-Coop-README.txt"}
@@ -66,7 +66,7 @@ def apply_archive(game: Path, bundle: ZipFile, restoration: dict):
                     created.append(directory)
             changed[target] = original
             target.write_bytes(data)
-        yield smoke.qualify_release(game, None)
+        yield qualify(game, None)
     finally:
         for target, original in changed.items():
             assert target.is_relative_to(game) and target.resolve() == target, target

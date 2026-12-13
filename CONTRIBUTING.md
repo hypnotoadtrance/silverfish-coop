@@ -13,6 +13,6 @@ Keep game files, extracted assets, private saves, passwords, invitations, and bu
 
 ## Build and test
 
-Use the stock game, the pinned dependencies, and a Windows checkout for native builds and live tests. Source reviews, documentation changes, and portable tests can run in an ordinary clone. [Test staging](docs/PLAYING-COOP.md#stage-the-development-build) · [Native build guide](native/README.md) · [Release verification](docs/RELEASING.md)
+Use the stock game, the pinned dependencies, and a Windows checkout for native builds and live tests. Source reviews, documentation changes, and portable tests can run in an ordinary clone. [Test staging](docs/PLAYING-COOP.md#stage-the-development-build) · [Native build guide](native/README.md) · [Release verification](docs/RELEASING.md) · [Video review](docs/VIDEO-REVIEW.md)
 
 If you use a coding agent, start it in the checkout and give it the issue, expected behavior, and affected role or map. Review its diff and test evidence before opening a pull request. Isolated playtest operators can read session state and submit supported actions through the local command interface. [Machine-readable controls](docs/PLAYING-COOP.md#machine-readable-controls)

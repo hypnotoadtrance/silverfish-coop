@@ -22,6 +22,8 @@ Use the base game's existing poses and animations whenever they fit the action. 
 
 # Automated testing
 
+For visible regressions, use the [paired video review workflow](docs/VIDEO-REVIEW.md) on a representative isolated run when supported. Compare timestamped host and guest footage with the scripted assertions before claiming visual success. Keep recordings out of releases and disable capture for performance measurements. Preserve a brief finding and the build identifier when marking a recording reviewed.
+
 Reuse the existing isolated game replicas. For new replicas on the same volume, pass `stage --stock-cache` with the project-local shared stock cache so the IoStore archive, radio tracks, and TV clips use hard links. The cache has `SilverFish-Windows.ucas` at its root and stores media under its original `SilverFish/Content` paths. Keep mods, configuration and user data private to each replica. Keep the shared stock copy separate from the live Steam installation.
 
 Group related gameplay changes before running live tests. Use a small set of representative smoke tests for the shared paths changed by the batch. Run them in muted, isolated replicas with copied checkpoints. Add a focused check when the batch changes a distinct path that the representative tests do not exercise.

@@ -716,12 +716,16 @@ async def verify_nonmirrored_startup(host, guest, proof):
                             create_character=stock_character, wait_for_host_pause=pause_from_memory)
 
 
-def launch_portable(game: Path, profile: Path, *, rendered: bool = False) -> GameProcess:
+def launch_portable(game: Path, profile: Path, *, rendered: bool = False, review_video: bool = False) -> GameProcess:
     image = game / runtime.SHIPPING
     install_stage._ordinary(image)
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("SILVERFISH_COOP_")}
+    if review_video and not rendered:
+        raise ValueError("Video review requires rendered replicas")
     arguments = subprocess.list2cmdline([str(image)])
     renderer = "" if rendered else " -nullrhi"
+    if review_video:
+        renderer += " -SilverfishReviewVideo"
     arguments += (f' -SilverfishCoopIsolated -userdir="{profile}" -unattended -NoSplash -windowed{renderer}'
                   " -RenderOffScreen -nosteam -nosound -ResX=640 -ResY=480"
                   " -ini:Input:[/Script/Engine.InputSettings]:DefaultViewportMouseCaptureMode=NoCapture,"
