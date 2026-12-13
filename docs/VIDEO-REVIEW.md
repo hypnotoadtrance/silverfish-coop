@@ -4,7 +4,7 @@ The private Direct IP test records two offscreen game viewports with their HUDs 
 
 ## Record
 
-Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The harness rebuilds the bridge and menu for rc-a844d04 and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
+Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The builder pins the base revision in `tests/build_native_fresh_host.py`, recompiles changed translation units and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
 
 ```powershell
 # Choose an unused directory when rebuilding. The builder creates a detached
@@ -31,6 +31,14 @@ The test also compares the live warehouse worker’s identity with the host’s 
 Use `--encounter` in place of `--dock` to include the same checks and then test a guest attack against one stock Dock worker. The fixture supplies a disposable matching inventory slot in both guest records. It triggers the stock input in the guest process and reads the worker's life and health plus the inventory count in both processes. The result requires matching damage and inventory changes and a second death observation after two seconds. The fixture does not set enemy health or death.
 
 The guest keeps its own camera until death. Moving it for the review changes the contact trace. The input fixture can reposition the pawn and restore it within one tick, so the rendered frames can miss the actual hit. Check the `encounter` receipts in `native-fresh-host-result.json` for that step. This route does not test free aim, a handheld controller, wildlife, or Steam transport.
+
+### Crossroads
+
+Add `--crossroads` to the **build** command above and use a new output directory. Run the normal paired command with that package and source checkout. The harness detects the Crossroads fixture automatically. Keep the Dock options off for this run.
+
+The isolated stock creator starts a disposable campaign in Crossroads, skipping travel. The private build supplies three High Jump choices at guest capture, enables Friendly Fire and looks for a wild boar and a neutral freelancer. If either is missing, it asks an unused map spawner to run the corresponding stock squad recipe. The host records whether each target already existed, spawned or was missing. The harness positions the players, stages guest loadouts and injects gameplay actions. It reads the same named office latch, door, TV, jammer and bottle on both sides. For the moving NPCs it waits for the same replicated identity on both seats. The host hostility trigger enters the stock damage handler directly.
+
+Read `crossroads` in `native-fresh-host-result.json` in order. Each step includes the seat, process, action, scope, reply and elapsed time. `jump_height` records peak displacement in centimeters. The test compares living boar health within one point to allow for whole-number replication. Look for at least one reduced, positive sample in `boar_health` to establish a nonfatal hit. A one-hit death only verifies the terminal state. If the first swing leaves the bottle unchanged on both sides, the guest can try once more and the report records `glass_retry`. Check `crossroads_findings` even when later checks pass. A missing actor, an occupied NPC or a blocked swing can make an encounter inconclusive. Compare the baseline, network identity and settled observations before diagnosing a regression. The fixture never sets a target's health, kill state or combat target. Wild NPCs can interfere. The video shows staged views and cannot prove damage attribution, actual keyboard input, audio or exact playback timing.
 
 ## Review and replay
 

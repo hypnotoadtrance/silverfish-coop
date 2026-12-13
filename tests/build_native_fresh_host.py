@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "a844d04a8f29ae63e985cda6b84708cb6e98707f"
+RELEASE = "15f71b749cd9c680075abac0be097cbd7b0f7984"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -51,13 +51,63 @@ def git(cwd: Path, *args: str, env=None) -> str:
     return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=cwd, env=env, text=True).strip()
 
 
-def fixture_inputs() -> dict[str, bytes]:
+def crossroads_creator() -> bytes:
+    # After the stock creator has written the disposable save and the guest
+    # branch has returned, select the Crossroads arrival from Observatory.
+    src = subprocess.check_output(["git", "show", f"{RELEASE}:native/stock_creator.cpp"], cwd=REPO).decode()
+    anchor = "        const auto destination = attempt.resolve(target);"
+    src = replace(src, anchor, """
+        const auto prepared = save::observe_creator_save(world, attempt.scope);
+        auto* level = prepared ? field<U::FStrProperty>(prepared->save, STR("Level")) : nullptr;
+        auto* entrance = prepared ? field<U::FStrProperty>(prepared->save, STR("Entrance")) : nullptr;
+        if (!level || !entrance || target_leaf != "Tut_Dock_P")
+        {
+            return_to_title(attempt, world, Stage::failed, "Private map start unavailable");
+            return;
+        }
+        level->SetPropertyValueInContainer(prepared->save, U::FString{STR("CrossRoads_P")});
+        entrance->SetPropertyValueInContainer(prepared->save, U::FString{STR("Obsv_Etr")});
+        const auto destination = attempt.resolve("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P");""")
+    return replace(src, "leaf(std::string_view{*destination}) != target_leaf",
+                   'leaf(std::string_view{*destination}) != "CrossRoads_P"').encode()
+
+
+def fixture_inputs(crossroads=False) -> dict[str, bytes]:
     files = {f"tools/silverfish/{target}": (REPO / "tests" / source).read_bytes()
              for source, target in ACTORS.items()}
     files["native/native_fresh_host_avatar.cpp.inc"] = (
         REPO / "tests/fixtures/native_fresh_host_avatar.cpp.inc").read_bytes()
     files["native/native_review_capture.cpp.inc"] = (
         REPO / "tests/fixtures/native_review_capture.cpp.inc").read_bytes()
+    if crossroads:
+        files["native/stock_creator.cpp"] = crossroads_creator()
+        items = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_item.cpp"], cwd=REPO)
+        contact = (REPO / "tests/fixtures/native_crossroads_host_hit.cpp.inc").read_text(encoding="utf-8-sig")
+        files["native/guest_item.cpp"] = items + b"\n" + contact.encode()
+        # Set the guest editor's choice at capture. The normal encoder,
+        # catalogue, admission, save and movement paths still have to agree.
+        profile = subprocess.check_output(["git", "show", f"{RELEASE}:native/stock_guest_profile.cpp"], cwd=REPO).decode()
+        anchor = "    const auto recipe = route == Route::preset ? starting_preset(editor) : starting_kit(editor);"
+        files["native/stock_guest_profile.cpp"] = replace(profile, anchor, """
+    const auto selected = character(save);
+    if (route != Route::custom || !selected) return {};
+    auto* array = field<U::FArrayProperty>(selected->type, traits_field);
+    auto* element = name_element(array);
+    const U::FName jump{STR("DoubleJump"), U::FNAME_Find};
+    if (!element || jump.IsNone()) return {};
+    U::FScriptArrayHelper effects(array, array->ContainerPtrToValuePtr<void>(selected->data));
+    effects.EmptyValues();
+    for (int i = 0; i < 3; ++i)
+        element->SetPropertyValue(effects.GetRawPtr(effects.AddValue()), jump);
+""" + anchor).encode()
+        npc = subprocess.check_output(["git", "show", f"{RELEASE}:native/campaign_npc.cpp"], cwd=REPO)
+        population = (REPO / "tests/fixtures/native_crossroads_population.cpp.inc").read_text(encoding="utf-8-sig")
+        files["native/campaign_npc.cpp"] = npc + b"\n" + population.encode()
+        # Use the same one-projectile fixture with enough rounds for the entire visit.
+        primary = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_primary_input.cpp"], cwd=REPO).decode()
+        files["native/guest_primary_input.cpp"] = replace(primary, "Wep_RustyPistol.Wep_RustyPistol_C",
+                                                         "Wep_BattleRifle_01.Wep_BattleRifle_01_C").encode()
+        files["native/native_crossroads.cpp.inc"] = (REPO / "tests/fixtures/native_crossroads.cpp.inc").read_bytes()
     return files
 
 
@@ -97,6 +147,12 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
                    "if (scripted || !door_input::consume_resident_interaction(press->sequence)) return;\n        }")
     text = text[:begin] + body + text[end:]
     signature = "    silverfish::native_save_scope::TitleResult run_resident_host(NativeCommand action,"
+    if "native/stock_creator.cpp" in inputs:
+        text = "#define SILVERFISH_TEST_CROSSROADS 1\n#include \"enemy_loot.hpp\"\n#include <Unreal/UObjectGlobals.hpp>\n" + text
+        text = replace(text, "auto intent = door_input::captured_resident_door(press->sequence)",
+                       "auto intent = scripted ? door::from_press(seat, press->component) : door_input::captured_resident_door(press->sequence)")
+    if "native/native_crossroads.cpp.inc" in inputs:
+        text = "#include <Unreal/AActor.hpp>\nbool crossroads_spawn(RC::Unreal::UWorld*, bool);\nbool crossroads_host_contact(RC::Unreal::AActor*, RC::Unreal::AActor*);\n" + text
     text = replace(text, signature, '    #include "native_review_capture.cpp.inc"\n'
                    '    #include "native_fresh_host_avatar.cpp.inc"\n\n' + signature)
     dispatch = "                dispatch_native_command(engine);"
@@ -170,7 +226,9 @@ def compile_unit(entry: dict, source: Path, output: Path, cache: Path, dev_shell
 def native_build(cache: Path, source: Path, output: Path, manifest: str, revision: str) -> dict[str, Path]:
     # Relink every changed translation unit and both revision stamps.
     changed = set(git(source, "diff", "--name-only", CACHE_REVISION, revision, "--", "native").splitlines())
-    if changed - {"native/local_bridge.cpp", "native/title_surface.cpp", "native/native_fresh_host_avatar.cpp.inc",
+    if changed - {"native/local_bridge.cpp", "native/title_surface.cpp", "native/stock_creator.cpp",
+                  "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
+                  "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp", "native/guest_item.cpp", "native/guest_primary_input.cpp", "native/guest_item.hpp",
                   "native/native_review_capture.cpp.inc", "native/embedded_runtime/embedded_runtime.cpp"}:
         raise ValueError("Native sources diverged from the pinned object cache")
     cmake = cache / "CMakeCache.txt"
@@ -196,10 +254,13 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
                                 manifest=manifest if component == "embedded" else None)
 
         rebuilt = [(match, compiled)]
-        if component == "gameplay" and "native/title_surface.cpp" in changed:
-            title = source / "native/title_surface.cpp"
-            title_entry, = (entry for entry in entries if Path(entry["file"]).name == title.name)
-            rebuilt.append((title_entry, compile_unit(title_entry, title, directory, cache, dev_shell)))
+        if component == "gameplay":
+            for relative_extra in ("native/title_surface.cpp", "native/stock_creator.cpp",
+                                   "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp", "native/guest_item.cpp", "native/guest_primary_input.cpp"):
+                if relative_extra in changed:
+                    extra = source / relative_extra
+                    entry, = (row for row in entries if Path(row["file"]).name == extra.name)
+                    rebuilt.append((entry, compile_unit(entry, extra, directory, cache, dev_shell)))
 
         # Stamp the private source revision into the two private DLLs.
         provenance_name = f"{target}_provenance.cpp"
@@ -268,6 +329,7 @@ def package(output: Path, source: Path, revision: str, runtime: Path, libraries:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--crossroads", action="store_true", help="Use the private Crossroads arrival")
     parser.add_argument("--output", required=True, type=Path, help="new private build directory in project Tools")
     parser.add_argument("--cache", default=TOOLS / "NativeRC-e577883", type=Path, help="existing exact rc-99aabfe CMake cache")
     args = parser.parse_args()
@@ -275,13 +337,14 @@ def main() -> None:
     if output.parent != TOOLS or not re.fullmatch(r"[A-Za-z0-9_-]+", output.name):
         parser.error("use a new child directory of the project Tools folder")
     output.mkdir()
-    source, revision = source_overlay(output, fixture_inputs())
+    source, revision = source_overlay(output, fixture_inputs(args.crossroads))
     runtime = output / "runtime"
     manifest = embedded_runtime_build.build(TOOLS / "EmbeddedRuntimePackageProbe/upstream", source, revision, runtime)
     print(f"Built private Python worker {revision}", flush=True)
     libraries = native_build(args.cache.resolve(strict=True), source, output, manifest, revision)
     print("Linked private native gameplay and embedded DLLs", flush=True)
     record = package(output, source, revision, runtime, libraries)
+    record["crossroads"] = args.crossroads
     record["source_checkout"] = str(source)
     report = json.dumps(record, sort_keys=True, indent=2) + "\n"
     (output / "package.json").write_text(report, encoding="utf-8")

@@ -9,6 +9,11 @@ namespace fresh_host_avatar
     using reflection::object_field;
 
     constexpr std::string_view dock = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P";
+#ifdef SILVERFISH_TEST_CROSSROADS
+    constexpr std::string_view fixture_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+#else
+    constexpr auto fixture_map = dock;
+#endif
     constexpr auto stock_pawn = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto armor_path = STR("/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C");
     constexpr auto pistol_path = STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C");
@@ -209,7 +214,7 @@ namespace fresh_host_avatar
         const auto parsed = std::from_chars(player.data(), player.data() + player.size(), id);
         if (parsed.ec != std::errc{} || parsed.ptr != player.data() + player.size() || id < 0)
             return reject("fresh_avatar_guest_player_id_unavailable");
-        const auto stock = observation::observe(world, observation::Seat::guest, dock, false);
+        const auto stock = observation::observe(world, observation::Seat::guest, fixture_map, false);
         const auto visit = stock ? silverfish::native_guest_join::ordinary_visit(*stock) : std::nullopt;
         if (!visit || visit->scope != scope || stock->pawns.empty()) return reject("fresh_avatar_guest_visit_unavailable");
 
@@ -262,6 +267,59 @@ namespace fresh_host_avatar
         review_video::face_peer(stock->pawns.front(), rig->pawn);
         return receipt("fresh-avatar-rendered", id, face, plume, body, asset(weapon, STR("SkinnedAsset")), false);
     }
+#ifdef SILVERFISH_TEST_CROSSROADS
+    constexpr auto encounter_path = STR("/Game/Classes/Weapons/Wep_BattleRifle_01.Wep_BattleRifle_01_C");
+    constexpr int encounter_rounds = 16;
+#else
+    constexpr auto encounter_path = pistol_path;
+    constexpr int encounter_rounds = 8;
+#endif
+    TitleResult encounter_slot(U::AActor* pawn, U::UObject* save, bool setup, bool host, int* rounds = nullptr, bool melee_slot = false)
+    {
+        auto* equipment = reflection::member<U::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
+        auto* type = row ? row->GetStruct().Get() : nullptr;
+        auto* guid = reflection::field<U::FStructProperty>(type, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+        auto* ammo = reflection::field<U::FIntProperty>(type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
+        if (!type || !guid || !ammo || guid->GetSize() != 16) return reject("encounter_inventory_schema");
+        U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 2 || slots.Num() > 16) return reject("encounter_slot_unavailable");
+        auto* slot = slots.GetRawPtr(melee_slot ? 0 : 1);
+        std::array<std::uint32_t, 4> key{0x186ccc71, 0x14a04063, 0x818ac0e7, 0xf2bc6003};
+        if (melee_slot) key = {0xebd502c9, 0x01224172, 0xb283c30a, 0xf740991e};
+        if (setup)
+        {
+            auto* item = stock_class(melee_slot ?
+                STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C") : encounter_path);
+            auto* defaults = item ? item->GetClassDefaultObject().Get() : nullptr;
+            const auto release = [row](void* value) { row->DestroyAndFreeValue(value); };
+            std::unique_ptr<void, decltype(release)> value(row->AllocateAndInitializeValue(), release);
+            if (!value || !defaults || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()))
+                return reject("encounter_stock_item_unavailable");
+            std::memcpy(guid->ContainerPtrToValuePtr<void>(value.get()), key.data(), sizeof(key));
+            ammo->SetPropertyValueInContainer(value.get(), melee_slot ? 0 : encounter_rounds);
+            row->CopyCompleteValue(slot, value.get());
+            if (!host)
+            {
+                auto* equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 5);
+                if (!equip) equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 8);
+                auto* index = reflection::field<U::FIntProperty>(equip, STR("Index"));
+                if (!index || index->GetOffset_Internal() != 0) return reject("encounter_equip_schema");
+                alignas(8) std::array<std::byte, 8> arguments{};
+                index->SetPropertyValueInContainer(arguments.data(), melee_slot ? 0 : 1);
+                pawn->ProcessEvent(equip, arguments.data());
+            }
+            return {true, true, "encounter-prepared"};
+        }
+        if (std::memcmp(guid->ContainerPtrToValuePtr<void>(slot), key.data(), sizeof(key)))
+            return reject("encounter_slot_changed");
+        if (rounds) *rounds = ammo->GetPropertyValueInContainer(slot);
+        return {true, false, "slot-ready"};
+    }
+
+#ifdef SILVERFISH_TEST_CROSSROADS
+    #include "native_crossroads.cpp.inc"
+#endif
     // Private solo guest only. Seed the same disposable item in both copies of
     // the guest inventory. Never write the target's health, state or location.
     TitleResult encounter(U::UWorld* world, std::string_view scope, std::string_view action)
@@ -302,41 +360,9 @@ namespace fresh_host_avatar
         if (!health || !alive) return reject("encounter_schema_unavailable");
         const double hp = health->GetPropertyValueInContainer(worker);
         if (!std::isfinite(hp)) return reject("encounter_health_unavailable");
-        auto* equipment = reflection::member<U::FArrayProperty>(save, STR("PlayerEquipment"));
-        auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
-        auto* type = row ? row->GetStruct().Get() : nullptr;
-        auto* guid = reflection::field<U::FStructProperty>(type, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
-        auto* ammo = reflection::field<U::FIntProperty>(type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
-        if (!type || !guid || !ammo || guid->GetSize() != 16) return reject("encounter_inventory_schema");
-        U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
-        if (slots.Num() < 2 || slots.Num() > 16) return reject("encounter_slot_unavailable");
-        auto* slot = slots.GetRawPtr(1);
-        const std::array<std::uint32_t, 4> key{0x186ccc71, 0x14a04063, 0x818ac0e7, 0xf2bc6003};
-        if (setup)
-        {
-            auto* item = stock_class(pistol_path);
-            auto* defaults = item ? item->GetClassDefaultObject().Get() : nullptr;
-            const auto release = [row](void* value) { row->DestroyAndFreeValue(value); };
-            std::unique_ptr<void, decltype(release)> value(row->AllocateAndInitializeValue(), release);
-            if (!value || !defaults || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()))
-                return reject("encounter_stock_item_unavailable");
-            std::memcpy(guid->ContainerPtrToValuePtr<void>(value.get()), key.data(), sizeof(key));
-            ammo->SetPropertyValueInContainer(value.get(), 8);
-            row->CopyCompleteValue(slot, value.get());
-            if (!host)
-            {
-                auto* equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 5);
-                if (!equip) equip = stock_action(pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"), 2, 8);
-                auto* index = reflection::field<U::FIntProperty>(equip, STR("Index"));
-                if (!index || index->GetOffset_Internal() != 0) return reject("encounter_equip_schema");
-                alignas(8) std::array<std::byte, 8> arguments{};
-                index->SetPropertyValueInContainer(arguments.data(), 1);
-                pawn->ProcessEvent(equip, arguments.data());
-            }
-            return {true, true, "encounter-prepared"};
-        }
-        if (std::memcmp(guid->ContainerPtrToValuePtr<void>(slot), key.data(), sizeof(key)))
-            return reject("encounter_slot_changed");
+        int rounds{};
+        const auto prepared = encounter_slot(pawn, save, setup, host, &rounds);
+        if (setup || prepared.message != "slot-ready") return prepared;
         static std::string result;
         if (press)
         {
@@ -351,7 +377,7 @@ namespace fresh_host_avatar
         }
         else
         {
-            result = std::format("worker|{}|{}|{}", *alive ? 1 : 0, hp, ammo->GetPropertyValueInContainer(slot));
+            result = std::format("worker|{}|{}|{}", *alive ? 1 : 0, hp, rounds);
             review_video::face_peer(stock->pawns.front(), worker, !*alive);
         }
         return {true, press, result};
@@ -422,8 +448,12 @@ silverfish::native_save_scope::TitleResult stock_fresh_host_avatar_fixture(
     RC::Unreal::UWorld* world, std::string_view scope, std::string_view action)
 {
     using namespace fresh_host_avatar;
-    if (!RC::Unreal::IsInGameThreadRaw() || !world || observation::world_package(world) != dock ||
+    if (!RC::Unreal::IsInGameThreadRaw() || !world || observation::world_package(world) != fixture_map ||
         silverfish::native_save_scope::selected_id() != scope) return reject("fresh_avatar_fixture_scope_unavailable");
+#ifdef SILVERFISH_TEST_CROSSROADS
+    constexpr std::string_view prefix = "fresh-avatar-cr-";
+    if (action.starts_with(prefix)) return crossroads_check(world, scope, action.substr(prefix.size()));
+#endif
     if (action.starts_with("fresh-avatar-fight-")) return encounter(world, scope, action);
     if (action.starts_with("fresh-avatar-dock-")) return dock_check(world, scope, action);
     if (action == "fresh-avatar-prepare") return prepare(world, scope);

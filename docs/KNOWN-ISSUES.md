@@ -6,7 +6,7 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 ## Next Steam retest
 
-Use **rc-a844d04** with one host and one guest. Start a fresh Public campaign in the Observatory and use a single trip to Crossroads. Enable Friendly Fire before checking player hits.
+Use **rc-15f71b7** with one host and one guest. Start a fresh Public campaign in the Observatory and use a single trip to Crossroads. Enable Friendly Fire before checking player hits.
 
 1. **Join and first jump.** Create a guest with three High Jump stacks. Check the guest's first jumps for rubberbanding. Have the host equip gear and a weapon, then move and attack. The guest should see the host's customized appearance, worn gear, held weapon, and animations.
 2. **TV and melee.** Have the guest toggle a radio and TV. Wait five seconds, compare power and playback on both PCs, then toggle back. Check melee alignment, hit feedback, and Friendly Fire in both directions.
@@ -14,7 +14,7 @@ Use **rc-a844d04** with one host and one guest. Start a fresh Public campaign in
 
 If a third player joins, test concurrent character creation and trader handoff. The earlier three-player trading crash remains open. A separate reconnect check can cover a guest restart, return to the same character, and **Save and Quit**. Performance and novel scripted projectile effects also still need live coverage. [Timing capture](PLAYING-COOP.md#network-timing)
 
-On rc-a844d04 two Direct IP runs passed the host appearance, guest radio and circuit checks. Guest damage and death synced on a Dock worker. TV playback, the Crossroads latch and guest kills against wildlife still need a field test. Steam gameplay verification is pending for this build. [Regression record](MULTIPLAYER-REGRESSION.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
+The isolated Direct IP pair verified matching three-stack jumps, the warehouse office latch and door, guest TV power and clip selection, guest melee damage to the host, bottle breakage, jammer removal, boar death and a freelancer targeting the host after taking damage. The harness supplies inputs and stages positions. Use the route above to check real controls, attack feedback and separate-PC Steam play. [Regression record](MULTIPLAYER-REGRESSION.md) · [Extended scenarios from the previous handoff](https://github.com/hypnotoadtrance/silverfish-coop/blob/6f2091bf61cc318945614b921644e8c09516f336/docs/KNOWN-ISSUES.md#current-playtest-checks)
 
 ## rc-faa3d8d playtest
 

@@ -1,6 +1,23 @@
 # Multiplayer regression record
 
-## December 12, 2026
+## December 12, 2026 · Crossroads
+
+**[rc-15f71b7](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261213.52601.0-rc.g15f71b7)** on Windows. We expanded the private [paired Direct IP route](VIDEO-REVIEW.md#crossroads) to start a disposable campaign directly on Crossroads. We used the same two processes for all checks in each run. The test supplies inputs and positions, can ask unused stock spawners for missing actors and checks both sides against live game state. The public ZIP omits the Crossroads test controls and recordings.
+
+| Check | Observed result |
+| --- | --- |
+| Appearance and jump | The guest saw the fresh host’s custom face, eyes, armor and held equipment. Three High Jump stacks originally gave 600 on the host and 975 on the guest. After rebinding movement, both reported 975 and reached approximately 3.2 m. |
+| Office and TV | The guest unlatched, opened and closed the upstairs office door. Both peers agreed after each 4.5 second wait. TV power and selected clip agreed after the guest switched it on. Both saw it switch off. |
+| Friendly Fire and glass | The guest’s swing reduced host health from 250 to approximately 226 and left guest health unchanged. Paired footage showed the acid splash and both seats removed the bottle. A swing can miss on both seats. |
+| NPC hostility | We triggered the stock damage handler on a neutral freelancer. The guest previously saw full health and no target. Both now observed reduced health within one point and host player ID as the combat target. The host continued to run the AI. |
+| Boar | One nonfatal hit had left about 270 health on the host versus 230 on the guest. With live damage reports enabled, both recorded 350, 230.45 and 150.75 before agreeing on death and corpse position. The test checks the death flag, since the final health number can be zero or negative. |
+| Signal Jammer | Both peers identified the same jammer and position and saw the actor disappear after guest input. This check does not exercise journal credit. |
+
+295 targeted packaged tests passed. Clean install, obsolete descriptor rejection and isolated startup passed. Both seats shut down and restored the original replica files and singleplayer saves. Development and verification used 14 paired sessions plus two isolated startup checks, for 30 game launches. The final candidate used three of those pairs and one startup. The last pair passed the full route, including a one-hit boar death. The multi-hit sample came from another run of the same build. Earlier attempts exposed the regressions above, busy input, missing targets and interference from other NPCs.
+
+Some camera views were obstructed after scripted repositioning. The readings establish actor state even when the target is off camera. Use the [Steam route](KNOWN-ISSUES.md#current-playtest-checks) to check actual aim, audio, hit feedback, attack animations, travel and separate-PC timing.
+
+## December 12, 2026 · Earlier Dock pass
 
 **[rc-a844d04](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261213.25653.0-rc.ga844d04)** on Windows. Both game instances use isolated user folders and disposable profiles. Tests use Direct IP on loopback. The Steam tests exercise an adapter and simulated sessions without a second Steam account.
 

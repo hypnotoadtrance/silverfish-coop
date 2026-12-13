@@ -16,9 +16,10 @@ from unittest.mock import patch
 import uuid
 from zipfile import ZipFile
 
-from live_native_title_pair import ISOLATED, TUTORIAL, Seat, apply_archive, native_pawn, read_until
+from live_native_title_pair import ISOLATED, TUTORIAL, Seat, apply_archive, read_until
 from live_native_title_pair import embedded_startup, resident_avatar, runtime, smoke, stock_save_hashes
 from bootstrap import resident_boot_config, resident_drop
+from tools.silverfish.travel import CROSSROADS
 from tools.silverfish.udp_ownership import verify_loopback_socket
 from tests.review_video import Review
 
@@ -111,9 +112,9 @@ def require_idle_replicas(replicas):
         raise RuntimeError("An isolated replica is already running")
 
 
-def avatar_wire_evidence(frame, prepared):
+def avatar_wire_evidence(frame, prepared, area=TUTORIAL):
     rows = resident_avatar.guest_rows(frame.get("gameplay", {}).get(resident_avatar.FRAME),
-                                      TUTORIAL, frame.get("zone_epoch"))
+                                      area, frame.get("zone_epoch"))
     for row in rows or ():
         player_id, revision = resident_avatar.decode_row(row)
         if player_id != prepared["player_id"]:
@@ -126,6 +127,11 @@ def avatar_wire_evidence(frame, prepared):
 
 
 async def play_pair(seats, shared, proof, review):
+    area = CROSSROADS if (shared / "crossroads-enabled.json").is_file() else TUTORIAL
+
+    def native_pawn(name):
+        return isinstance(name, str) and name.startswith(f"Player_FP_C {area}.{area.split('/')[-1]}:PersistentLevel.")
+
     host, guest = (seats[role] for role in ("host", "guest"))
     host_pid, guest_pid = (seat.bridge.process.pid for seat in (host, guest))
     proof["step"] = "fresh_host"
@@ -134,7 +140,7 @@ async def play_pair(seats, shared, proof, review):
         read_until(shared / "host-creator-input.json", host, lambda row: row["verified"], timeout=100),
         read_until(shared / "host-title-input.json", host, lambda row: row["verified"], timeout=100),
         read_until(host.campaign / "run/status.json", host, lambda row: row.get("state") == "hosting"
-                   and row.get("game", {}).get("map") == TUTORIAL, timeout=100),
+                   and row.get("game", {}).get("map") == area, timeout=100),
     )
     scope = hosted["game"]["save_scope"]
     assert all(row["pid"] == host_pid for row in (creator, host_input, hosted))
@@ -145,13 +151,13 @@ async def play_pair(seats, shared, proof, review):
     assert hosted["endpoint"] == {"address": "127.0.0.1", "port": host.port}
     assert hosted["game"]["server_connection"] is False
     verify_loopback_socket(host_pid, host.port)
-    proof.update(host_creator=creator, map=TUTORIAL, host_port=host.port)
+    proof.update(host_creator=creator, map=area, host_port=host.port)
     runtime.write_json(shared / "host-ready.json",
-                       {"pid": host_pid, "campaign": host.campaign.name, "port": host.port, "map": TUTORIAL})
-    print("Fresh host completed stock creation and entered Tutorial Dock", flush=True)
+                       {"pid": host_pid, "campaign": host.campaign.name, "port": host.port, "map": area})
+    print("Fresh host completed stock creation and entered", area, flush=True)
 
     proof["step"] = "guest_join"
-    review.mark("Host ready in Tutorial Dock / guest joining")
+    review.mark(f"Host ready in {area.rsplit(chr(47), 1)[-1]} / guest joining")
     guest_status = guest.client / "run/status.json"
     guest_input, joined, peer = await asyncio.gather(
         read_until(shared / "guest-title-input.json", guest, lambda row: row["verified"], timeout=135),
@@ -165,7 +171,7 @@ async def play_pair(seats, shared, proof, review):
     game = joined["game"]
     assert character == joined["character_id"] == peer["character_id"]
     assert game["save_scope"] == uuid.UUID(character).hex and peer["scope"] == scope
-    assert game["map"] == TUTORIAL and game["server_connection"] and native_pawn(game["pawns"]["local"]["name"])
+    assert game["map"] == area and game["server_connection"] and native_pawn(game["pawns"]["local"]["name"])
     assert peer["generation"] == hosted["generation"] and native_pawn(peer["pawn"])
     guest_port = joined["unreal_local_port"]
     assert guest_port != host.port
@@ -185,17 +191,17 @@ async def play_pair(seats, shared, proof, review):
     assert rendered["player_id"] == prepared["player_id"]
     for field in ("face", "plumage", "armor_mesh", "held_mesh", "armor_class", "held_class"):
         assert rendered[field] == prepared[field], (field, prepared[field], rendered[field])
-    received = await read_until(guest_status, guest, lambda row: avatar_wire_evidence(row, prepared) is not None,
+    received = await read_until(guest_status, guest, lambda row: avatar_wire_evidence(row, prepared, area) is not None,
                                timeout=8)
     assert all(seat.bridge.process.poll() is None for seat in seats.values())
-    proof.update(host_avatar=prepared, guest_avatar=rendered, guest_wire=avatar_wire_evidence(received, prepared),
+    proof.update(host_avatar=prepared, guest_avatar=rendered, guest_wire=avatar_wire_evidence(received, prepared, area),
                  step="visual_check")
     review.mark("Guest confirmed host rig / observer framing")
     if review.enabled:
         await asyncio.sleep(5)
         if any(seat.bridge.process.poll() is not None for seat in seats.values()):
             raise RuntimeError("A seat exited during the visual check")
-    print("Both peers are in Tutorial Dock and the guest's live avatar matches the host's face, eyes, armor and held rig",
+    print("Both peers joined and the guest's live avatar matches the host's face, eyes, armor and held rig",
           flush=True)
 
     if (shared / "dock-enabled.json").is_file():
@@ -204,16 +210,20 @@ async def play_pair(seats, shared, proof, review):
     if (shared / "encounter-enabled.json").is_file():
         proof["step"] = "encounter"
         await check_encounter(seats, shared, proof, review)
+    if area == CROSSROADS:
+        from native_crossroads_live import run_crossroads
+        proof["step"] = "crossroads"
+        await run_crossroads(seats, shared, proof, review)
     proof["step"] = "complete"
 
 
-def check_saved_pair(directory: Path, profile: Path) -> dict:
+def check_saved_pair(directory: Path, profile: Path, area=TUTORIAL) -> dict:
     """Read the primary checkpoint via the title picker after both processes exit."""
     from tools.silverfish import service
 
     checkpoint = service.menu_host_checkpoint(directory, profile=profile, require_scoped=True)
     assert checkpoint and checkpoint == json.loads((directory / "save/campaign.json").read_bytes())
-    assert service.menu_host_start(directory, profile=profile, require_scoped=True) == ("resume", TUTORIAL)
+    assert service.menu_host_start(directory, profile=profile, require_scoped=True) == ("resume", area)
     assert len(checkpoint["guests"]) == len(checkpoint["characters"]) == 1
     character, = checkpoint["characters"].values()
     assert character["guest_id"] in checkpoint["guests"]
@@ -349,6 +359,10 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     case = ISOLATED / "proof" / ("native-title-live-pair-" + token)
     shared = case / "pair"
     shared.mkdir(parents=True)
+    if (source_checkout / "native/native_crossroads.cpp.inc").is_file():
+        if dock or encounter:
+            raise ValueError("Use a Dock build for --dock or --encounter")
+        runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True})
     if encounter:
         runtime.write_json(shared / "encounter-enabled.json", {"enabled": True})
     if dock or encounter:
@@ -383,7 +397,7 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     for role, replica in replicas.items():
                         process = processes[role] = smoke.launch_portable(
                             replica, profiles[role], rendered=True, review_video=review.enabled,
-                            player_view=encounter and role == "guest")
+                            player_view=(encounter or (shared / "crossroads-enabled.json").is_file()) and role == "guest")
                         proof["launches"] += 1
                         proof["pids"][role] = process.pid
                     limit = ((deadline - datetime.now(timezone.utc)).total_seconds() - 20
@@ -408,8 +422,8 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     if not proof["processes_stopped"]:
                         raise RuntimeError(f"Could not stop both private processes: {results}")
         if not stage_only:
-            proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"])
-        proof["verified"] = stage_only or proof["step"] == "complete"
+            proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof["map"])
+        proof["verified"] = stage_only or (proof["step"] == "complete" and not proof.get("crossroads_findings"))
     except BaseException as error:
         proof["failure"] = f"{type(error).__name__}: {error}"
         raise

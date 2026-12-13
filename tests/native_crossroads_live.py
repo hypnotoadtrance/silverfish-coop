@@ -1,0 +1,246 @@
+"""Crossroads checks on the already-admitted, isolated Direct IP pair."""
+import asyncio
+from time import monotonic
+
+from live_native_title_pair import read_until, runtime
+
+
+async def run_crossroads(seats, shared, proof, review):
+    if not __debug__:
+        raise RuntimeError("Run paired checks with assertions enabled")
+    both = ("host", "guest")
+    pids = {role: seats[role].bridge.process.pid for role in both}
+    steps = proof["crossroads"] = []
+    issues = proof["crossroads_findings"] = []
+
+    async def command(action, roles=both):
+        start = monotonic()
+        number = len(steps)
+        step = {"action": action, "replies": {}}
+        steps.append(step)
+        runtime.write_json(shared / f"cr-{number}.json", dict(pids, action=action, roles=roles))
+        for role in roles:
+            row = await read_until(shared / f"cr-{number}-{role}.json", seats[role],
+                                   lambda value: "verified" in value, timeout=12)
+            step["replies"][role] = row
+            if (row["pid"], row["role"], row["scope"], row["action"]) != (
+                    pids[role], role, proof[role + "_avatar"]["scope"], action):
+                raise RuntimeError("Unexpected Crossroads visit")
+        step["seconds"] = round(monotonic() - start, 3)
+        for role, row in step["replies"].items():
+            if not row["verified"]:
+                raise RuntimeError(f"{role} {action}: {row['error']}")
+        values = [row["message"] for row in step["replies"].values()]
+        if action != "scan" and not action.startswith("page-"):
+            print(action, *values, flush=True)
+        return values
+
+    async def scan():
+        first = await command("scan")
+        for role, head in zip(both, first):
+            total, *rows = head.split("|")
+            while len(rows) < int(total):
+                page, = await command("page-" + str(len(rows)), (role,))
+                count, *more = page.split("|")
+                assert count == total and more
+                rows.extend(more)
+            proof.setdefault("actors", {})[role] = rows
+
+    async def read(action, expected):
+        results = [value.split("|") for value in await command(action)]
+        for role, row in zip(both, results):
+            if row[1:1+len(expected)] != expected:
+                raise AssertionError(f"{role} {action} got {row}, expected {expected}")
+        if int(results[1][-1]) > 230:
+            raise AssertionError(f"guest outside reach of {results[1]}")
+        if results[0][:3] != results[1][:3]:
+            raise AssertionError(f"{action} differs {results}")
+        return results[0]
+
+    async def jump():
+        ground = await command("jump")
+        await command("jump-input", ("guest",))
+        trajectory = []
+        for _ in range(7):
+            await asyncio.sleep(.1)
+            trajectory.append(await command("jump"))
+        for i, row in enumerate(ground):
+            stacks, velocity, base = row.split("|")
+            assert stacks == "3", f"{both[i]} has {stacks} stacks"
+            assert float(velocity) > 600, row
+            peak = max(float(pair[i].split("|")[2]) for pair in trajectory) - float(base)
+            proof.setdefault("jump_height", {})[both[i]] = round(peak, 1)
+        assert ground[0].split("|")[1] == ground[1].split("|")[1], ground
+        host, guest = proof["jump_height"].values()
+        assert min(host, guest) > 220 and abs(host - guest) < 35, (host, guest)
+
+    async def melee(target):
+        await command(target + "-approach")
+        await asyncio.sleep(1)
+        before = await command(target + "-read")
+        assert "absent" not in before, before
+        if target == "glass":
+            assert before[0].split("|")[:5] == before[1].split("|")[:5], before
+        # A swing can miss on both sides. Only retry if the same bottle is
+        # untouched on both seats. Preserve the first result in the step log.
+        for attempt in range(2):
+            await command(target + "-aim", ("guest",))
+            await asyncio.sleep(.3)
+            value, = await command(target + "-swing", ("guest",))
+            assert value == "swing", value
+            await asyncio.sleep(2)
+            after = await command(target + "-read")
+            if target != "glass" or after != before or attempt:
+                break
+            proof["glass_retry"] = True
+        if target == "player":
+            assert before[0].endswith("|1"), "friendly fire unavailable"
+            assert before[1] == after[1], "guest also took damage"
+            assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), after
+        else:
+            assert after == ["absent", "absent"], after
+
+    async def latch():
+        await command("approach")
+        await asyncio.sleep(1.5)
+        await read("read", ["1", "0"])
+        await command("unlock", ("guest",))
+        await asyncio.sleep(4.5)
+        await read("read", ["0", "0"])
+        await command("open", ("guest",))
+        await asyncio.sleep(4.5)
+        await read("read", ["0", "1"])
+        await command("close", ("guest",))
+        await asyncio.sleep(4.5)
+        await read("read", ["0", "0"])
+
+    async def television():
+        await command("tv-approach")
+        await asyncio.sleep(1.5)
+        await read("tv-read", ["0"])
+        await command("tv-on", ("guest",))
+        await asyncio.sleep(4.5)
+        state = await read("tv-read", ["1"])
+        assert state[2] not in ("", "?"), "No shared TV channel"
+        await command("tv-off", ("guest",))
+        await asyncio.sleep(4.5)
+        await read("tv-read", ["0"])
+
+    async def population():
+        # Defer spawning missing targets until both players can approach.
+        # The ambient population can otherwise kill them during the door test.
+        await command("populate", ("host",))
+        await asyncio.sleep(1)
+        await command("scan")
+
+    async def hostility():
+        initial, = await command("npc-read", ("host",))
+        assert initial.startswith("npc:"), initial
+        key = initial.split("|")[6]
+        assert len(key) == 32, initial
+        await command("npc-approach", ("host",))
+        for _ in range(10):
+            await asyncio.sleep(.4)
+            status, = await command("npc-bind-" + key, ("guest",))
+            if status.startswith("npc:"):
+                break
+        before = await command("npc-read")
+        assert all(row.startswith(initial.split("|")[0] + "|") for row in before), before
+        assert all(row.split("|")[6] == key and row.split("|")[9] == "-1" for row in before), before
+        await command("npc-hit", ("host",))
+        for _ in range(7):
+            await asyncio.sleep(.5)
+            after = await command("npc-read")
+            if all(row.startswith("npc:") and row.split("|")[9] == before[0].split("|")[10] for row in after):
+                break
+        assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), after
+        host, guest = (row.split("|") for row in after)
+        assert host[10] != "-1" and host[9] == guest[9] == host[10], after
+        assert abs(float(host[1]) - float(guest[1])) < 1., after
+
+    async def combat(target):
+        if target == "boar":
+            initial, = await command("boar-read", ("host",))
+            assert initial.startswith("npc:"), initial
+            number = initial.split("|")[6]
+            assert len(number) == 32, initial
+            await command("boar-approach", ("host",))
+            for _ in range(10):
+                await asyncio.sleep(.4)
+                status, = await command("boar-bind-" + number, ("guest",))
+                if status.startswith("npc:"):
+                    break
+        before = await command(target + "-read")
+        if "absent" in before:
+            raise AssertionError(f"missing target {before}")
+        if not before[0].split("|")[0] or before[0].split("|")[0] != before[1].split("|")[0]:
+            raise AssertionError(f"target mismatch {before}")
+        if target == "boar":
+            assert all(row.split("|")[2] == "1" and row.split("|")[6] == number for row in before), before
+        if target == "jammer":
+            assert all(row.split("|")[3:5] == ["0", "1"] for row in before), before
+            assert before[0].split("|")[5] == before[1].split("|")[5], before
+        if target != "boar":
+            await command(target + "-approach")
+        # The first ranged action follows an equipment change. Let the stock
+        # draw finish before asking the guest for a new input.
+        await asyncio.sleep(2.6 if target == "jammer" else 1.1)
+        def finished(row):
+            if target == "boar":
+                return (row != "absent" and row.split("|")[0] == before[0].split("|")[0]
+                        and row.split("|")[2] == "0")
+            return row == "absent" or row.split("|")[3:5] == ["1", "0"]
+
+        for _ in range(12 if target == "boar" else 2):
+            for attempt in range(8):
+                try:
+                    value, = await command(target + "-input", ("guest",))
+                    break
+                except RuntimeError as exc:
+                    if attempt == 7 or not str(exc).endswith("native_resident_shot_fixture_input_busy"):
+                        raise
+                    await asyncio.sleep(.45)
+            label, _, loaded, remaining, births = value.split("|")
+            assert label == "input" and int(loaded) == int(remaining) + 1 and int(births) == 1, value
+            await asyncio.sleep(.85)
+            after = await command(target + "-read")
+            if target == "boar":
+                for _ in range(4):
+                    if any(map(finished, after)):
+                        break
+                    assert all(row.startswith("npc:") and row.split("|")[6] == number for row in after), after
+                    hp = [float(row.split("|")[1]) for row in after]
+                    if abs(hp[0] - hp[1]) < 1.:
+                        break
+                    await asyncio.sleep(.3)
+                    after = await command("boar-read")
+                if not any(map(finished, after)):
+                    assert all(row.startswith("npc:") and row.split("|")[6] == number for row in after), after
+                    hp = [float(row.split("|")[1]) for row in after]
+                    assert abs(hp[0] - hp[1]) < 1., f"live health diverged {after}"
+                    proof.setdefault("boar_health", []).append(hp)
+            if any(map(finished, after)):
+                await asyncio.sleep(2)
+                final = await command(target + "-read")
+                assert all(map(finished, final)), f"diverged {final}"
+                return
+        raise AssertionError(f"target remains {after}")
+
+    for name, scenario in (("jump", jump), ("actors", scan),
+                           ("equip melee", lambda: command("pipe")),
+                           ("friendly fire", lambda: melee("player")),
+                           ("office", latch), ("TV", television),
+                           ("population", population), ("hostility", hostility),
+                           ("loadout", lambda: command("prepare")),
+                           *((target, lambda t=target: combat(t)) for target in ("jammer", "boar")),
+                           ("reequip melee", lambda: command("pipe")),
+                           ("prop impact", lambda: melee("glass"))):
+        review.mark("Crossroads / " + name)
+        started = monotonic()
+        try:
+            await scenario()
+        except (AssertionError, RuntimeError) as exc:
+            issues.append(f"{name}: {exc}")
+            print(issues[-1], flush=True)
+        finally:
+            proof.setdefault("crossroads_seconds", {})[name] = round(monotonic() - started, 3)

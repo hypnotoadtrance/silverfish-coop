@@ -16,7 +16,12 @@ from ._native_title_live_pair_actor_fixture import run_fixture
 
 _CASE = re.compile(r"native-title-live-pair-([a-f0-9]{8})")
 _EDITOR = "/Game/Classes/Maps/CharacterSelect_Map_P"
-_TUTORIAL = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+def _area(pair):
+    from tools.silverfish.travel import CROSSROADS
+    return CROSSROADS if (pair / "crossroads-enabled.json").is_file() else "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+
+
+
 _ARMOR = "/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C"
 _HELD = "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 _SCOPE = re.compile(r"[a-f0-9]{32}")
@@ -62,7 +67,7 @@ async def _record_host_peer(engine, pair, host):
                 frame = _session_frame(engine)
                 game = frame.get("game", {})
                 if ((frame.get("pid"), frame.get("generation"), frame.get("state"), game.get("save_scope"),
-                     game.get("map")) == (engine.pid, host["generation"], "hosting", host["scope"], _TUTORIAL)):
+                     game.get("map")) == (engine.pid, host["generation"], "hosting", host["scope"], _area(pair))):
                     gameplay = frame.get("gameplay", {})
                     evidence["player_count"] = len(gameplay.get("players", {}))
                     evidence["native_member_count"] = len(game.get("native_guest_save_members", {}))
@@ -89,7 +94,7 @@ async def _check_avatar(engine, pair, role, recipe):
         game = frame.get("game", {})
         scope = game.get("save_scope")
         return (frame.get("pid") == engine.pid and frame.get("state") == active
-                and game.get("map") == _TUTORIAL and isinstance(scope, str) and _SCOPE.fullmatch(scope)
+                and game.get("map") == _area(pair) and isinstance(scope, str) and _SCOPE.fullmatch(scope)
                 and scope == engine._save_scope and engine._scope_confirmed
                 and engine.bridge.local_bridge is not None
                 and (host or frame.get("gameplay_fresh") is True))
@@ -110,7 +115,7 @@ async def _check_avatar(engine, pair, role, recipe):
                     break
                 await asyncio.sleep(.1)
         scope = frame["game"]["save_scope"]
-        evidence.update(scope=scope, map=_TUTORIAL, generation=frame["generation"])
+        evidence.update(scope=scope, map=_area(pair), generation=frame["generation"])
         if host:
             action, expected, host_avatar = "fresh-avatar-prepare", "fresh-avatar-prepared", None
         else:
@@ -161,10 +166,38 @@ async def _check_avatar(engine, pair, role, recipe):
     if host and "generation" in evidence:
         await _record_host_peer(engine, pair, evidence)
 
+    if evidence.get("verified") and (pair / "crossroads-enabled.json").is_file():
+        await _crossroads(engine, pair, role, scope)
     if evidence.get("verified") and (pair / "dock-enabled.json").is_file():
         await _dock_checks(engine, pair, role, scope)
         if (pair / "encounter-enabled.json").is_file():
             await _encounter(engine, pair, role, scope)
+
+
+async def _crossroads(engine, pair, role, scope):
+    for index in range(160):
+        try:
+            request = await _read_until(pair / f"cr-{index}.json", lambda row: row.get(role) == engine.pid, 60)
+        except TimeoutError:
+            return
+        action = request["action"]
+        if role not in request["roles"]:
+            continue
+        evidence = dict(pid=engine.pid, scope=scope, role=role, action=action)
+        try:
+            flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",
+                     "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF")
+            with ExitStack() as stack:
+                if action.endswith(("-input", "-swing")) and role == "guest" and action != "jump-input":
+                    stack.enter_context(patch.dict(os.environ, {"SILVERFISH_COOP_" + key: "1" for key in flags}))
+                reply = await engine.bridge.command("native-resident-host-creator-fixture", scope,
+                                                    f"fresh-avatar-cr-{role}-{action}", timeout=8)
+            if reply["save_scope"] != scope or reply["ack"]["result"] != "accepted":
+                raise RuntimeError("Crossroads visit changed")
+            evidence.update(verified=True, sequence=reply["sequence"], message=reply["ack"]["message"])
+        except Exception as error:
+            evidence.update(verified=False, error=str(error)[:300] or type(error).__name__)
+        runtime.write_json(pair / f"cr-{index}-{role}.json", evidence)
 
 
 async def _encounter(engine, pair, role, scope):

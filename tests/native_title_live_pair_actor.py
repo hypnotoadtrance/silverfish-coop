@@ -114,6 +114,8 @@ class Actor:
     async def host(self, campaign, port):
         await self.click("host", "host-menu", keys=("new",))
         await self.click("new", "host-settings", keys=("submit", "password-mode"))
+        if (self.pair / "crossroads-enabled.json").is_file():
+            await self.click("friendly-fire", "host-settings", keys=("submit", "friendly-fire"))
         await self.input("set", "campaign", campaign)
         await self.input("set", "bind", "127.0.0.1")
         await self.input("set", "port", str(port))

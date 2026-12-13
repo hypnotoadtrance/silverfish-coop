@@ -1,0 +1,299 @@
+// Compiled only into the private Crossroads fixture, inside fresh_host_avatar.
+struct CrossroadsScene
+{
+    U::FWeakObjectPtr world, latch, tv, jammer, bottle, boar, partner, glass, stranger;
+    std::vector<std::string> rows;
+    unsigned sequence{820};
+
+    void refresh(U::UWorld* current, U::AActor* local)
+    {
+        world = current;
+        latch = U::FWeakObjectPtr{};
+        tv = U::FWeakObjectPtr{};
+        stranger = partner = glass = jammer = bottle = boar = U::FWeakObjectPtr{};
+        rows.clear();
+        auto* type = reflection::find<U::UClass>(STR("/Script/Engine.Actor"));
+        if (!type) return;
+        U::UObjectGlobals::ForEachUObject([&](U::UObject* value, int, int) {
+            if (!reflection::live(value) || !value->IsA(type)) return RC::LoopAction::Continue;
+            auto* actor = static_cast<U::AActor*>(value);
+            if (actor->GetWorld() != current || !reflection::live_actor(actor, current)) return RC::LoopAction::Continue;
+            const auto name = RC::to_utf8_string(actor->GetName());
+            const auto has = [&](std::string_view part) { return name.find(part) != name.npos; };
+            if (reflection::exact(actor, stock_pawn))
+            {
+                if (actor != local) partner = actor;
+            }
+            else if (has("NPC_") && !has("Controler") && !has("RallyPoint") &&
+                     reflection::flag(actor, STR("Alive")) == true &&
+                     reflection::member<U::FByteProperty>(actor, STR("Faction")) &&
+                     reflection::member<U::FByteProperty>(actor, STR("Faction"))->GetPropertyValueInContainer(actor) == 8 &&
+                     !has("Bandit") && !has("WildBoar"))
+                stranger = actor;
+            else if (name == "Prop_AcidBottle_C_11") glass = actor;
+            else if (name == "DoorLatch_BP_C_2") latch = actor;
+            else if (has("SignalJammer_BP")) jammer = actor;
+            else if (name == "Prop_AcidBottle_C_17") bottle = actor;
+            else if (has("NPC_WildBoar")) boar = actor;
+            else if (has("Prop_TV_"))
+            {
+                if (!tv.Get() || actor->GetName() < tv.Get()->GetName()) tv = actor;
+            }
+            else if (!has("DoorLatch") && !has("Boar") && !has("Pig") && !has("Jamm") &&
+                !has("NPC_") && !has("Signal") && !has("Bottle") && !has("Barrel") &&
+                !has("Spawn") && !has("Squad") && !has("Animal") && !has("Wildlife") && !has("Prop_Radio")) return RC::LoopAction::Continue;
+            if (has("Controler") || has("RallyPoint")) return RC::LoopAction::Continue;
+            const auto p = actor->K2_GetActorLocation();
+            const auto point = std::format("{}@{:.0f},{:.0f},{:.0f}", name, p.X(), p.Y(), p.Z());
+            if (point.size() < 125 && rows.size() < 1024) rows.push_back(point);
+            return RC::LoopAction::Continue;
+        });
+        std::ranges::sort(rows);
+    }
+};
+
+TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::string_view action)
+{
+    static CrossroadsScene scene;
+    static std::string result;
+    const bool host = action.starts_with("host-");
+    if (!host && !action.starts_with("guest-")) return reject("crossroads_bad_seat");
+    action.remove_prefix(host ? 5 : 6);
+    const auto stock = observation::observe(world, host ? observation::Seat::host : observation::Seat::guest, fixture_map, false);
+    if (!stock || stock->pawns.empty()) return reject("crossroads_observation_unavailable");
+    const auto visit = host ? std::nullopt : silverfish::native_guest_join::ordinary_visit(*stock);
+    if (!host && (!visit || visit->scope != scope)) return reject("crossroads_guest_unavailable");
+    auto& local = stock->pawns.front();
+    const door::Seat seat{world, stock->driver, stock->server_connection, stock->controller, local.actor,
+        host ? object_field(local.actor, STR("Save")) : visit->save};
+    if (!door::qualified_seat(seat)) return reject("crossroads_seat_unavailable");
+    if (scene.world.Get() != world || action == "scan") scene.refresh(world, local.actor);
+    if (host && action == "populate")
+    {
+        const auto spawn = [](bool present, bool created) { return present ? "existing" : created ? "spawned" : "missing"; };
+        const auto npc_status = spawn(scene.stranger.Get() != nullptr, !scene.stranger.Get() && crossroads_spawn(world, false));
+        const auto boar_status = spawn(scene.boar.Get() != nullptr, !scene.boar.Get() && crossroads_spawn(world, true));
+        result = std::format("{}|{}", npc_status, boar_status);
+        return {true, true, result};
+    }
+    if (action == "scan" || action.starts_with("page-"))
+    {
+        std::size_t index{};
+        if (action != "scan")
+        {
+            const auto end = action.data() + action.size();
+            const auto parsed = std::from_chars(action.data() + 5, end, index);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return reject("crossroads_bad_page");
+        }
+        result = std::to_string(scene.rows.size());
+        while (index < scene.rows.size() && result.size() + scene.rows[index].size() < 430)
+            result += "|" + scene.rows[index++];
+        return {true, false, result};
+    }
+    U::UObject* peer_save{};
+    auto guest = [&]() -> U::AActor* {
+        if (!host) return local.actor;
+        const auto session = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
+        if (!session || session->scope != scope || !session->roster) return nullptr;
+        const auto peers = silverfish::native_host_guest_save::live_guests(*session->roster, seat.save, scope);
+        if (peers.size() != 1) return nullptr;
+        peer_save = peers.front().save;
+        return peers.front().pawn;
+    };
+    if (action == "jump" || action == "jump-input")
+    {
+        auto* pawn = guest();
+        if (!reflection::live_actor(pawn, world)) return reject("crossroads_jump_pawn");
+        auto* save = host ? peer_save : visit->save;
+        auto* movement = object_field(pawn, STR("CharacterMovement"));
+        auto* velocity = reflection::member<U::FFloatProperty>(movement, STR("JumpZVelocity"));
+        std::int32_t count{};
+        if (!velocity || !silverfish::native_enemy_loot::count_save_passive(save, U::FName{STR("DoubleJump")}, count))
+            return reject("crossroads_jump_unavailable");
+        if (!host && action == "jump-input")
+        {
+            auto* jump = reflection::find<U::UFunction>(STR("/Script/Engine.Character:Jump"));
+            if (!jump || jump->GetNumParms() || jump->GetParmsSize()) return reject("crossroads_jump_schema");
+            pawn->ProcessEvent(jump, nullptr);
+        }
+        result = std::format("{}|{:.1f}|{:.1f}", count, velocity->GetPropertyValueInContainer(movement),
+            pawn->K2_GetActorLocation().Z());
+        return {true, false, result};
+    }
+    if (action == "prepare" || action == "pipe")
+    {
+        auto* pawn = guest();
+        if (!reflection::live_actor(pawn, world)) return reject("crossroads_peer_unavailable");
+        auto* save = host ? peer_save : visit->save;
+        if (!reflection::live(save) || (host && save == seat.save)) return reject("crossroads_peer_save");
+        return encounter_slot(pawn, save, true, host, nullptr, action == "pipe");
+    }
+    auto* latch = scene.latch.Get();
+    auto* linked = reflection::live_actor(latch, world) ? object_field(latch, STR("Door")) : nullptr;
+    auto* tv = scene.tv.Get();
+    const bool television = action.starts_with("tv-");
+    const bool jammer = action.starts_with("jammer-");
+    const bool boar = action.starts_with("boar-");
+    const bool bottle = action.starts_with("bottle-");
+    const bool player = action.starts_with("player-"), glass = action.starts_with("glass-");
+    const bool npc = action.starts_with("npc-");
+    if (action.starts_with("boar-bind-") || action.starts_with("npc-bind-"))
+    {
+        const auto key = action.substr(boar ? 10 : 9);
+        auto* candidate = silverfish::campaign_npc::resolve_resident_npc(world, key);
+        if (!reflection::live_actor(candidate, world) ||
+            (boar && !reflection::exact(candidate, STR("/Game/Classes/NPCs/NPC_WildBoar.NPC_WildBoar_C"))))
+            return {true, false, "pending"};
+        (boar ? scene.boar : scene.stranger) = candidate;
+    }
+    auto* target = npc ? scene.stranger.Get() :
+        player ? (host ? local.actor : scene.partner.Get()) : glass ? scene.glass.Get() : jammer ? scene.jammer.Get() : bottle ? scene.bottle.Get() :
+        boar ? scene.boar.Get() : television ? tv : linked;
+    if ((jammer || boar || npc || bottle || player || glass) && !reflection::live_actor(target, world))
+        return {true, false, "absent"};
+    if (!reflection::live_actor(target, world)) return reject(television ? "crossroads_no_tv" : "crossroads_no_door");
+    auto* actor = static_cast<U::AActor*>(target);
+    const auto bit = [&](const U::TCHAR* key) {
+        auto flag = reflection::flag(actor, key);
+        return flag ? (*flag ? 1 : 0) : -1;
+    };
+    if (action == "approach" || action.ends_with("-approach"))
+    {
+        const auto center = actor->K2_GetActorLocation();
+        review_video::framing_until = {};
+        auto* pawn = guest();
+        if (!reflection::live_actor(pawn, world)) return reject("crossroads_peer_unavailable");
+        const auto place = [&](U::AActor* player, double distance, int start) {
+            for (auto dz : {65., 5., 140.})
+                for (int i = 0; i < 8; ++i)
+                {
+                    const auto a = (i + start) * .7853981634;
+                    if (player->K2_TeleportTo({center.X()+distance*std::cos(a),center.Y()+distance*std::sin(a),center.Z()+dz},
+                        player->K2_GetActorRotation())) return true;
+                }
+            return false;
+        };
+        if (!player && host && !place(local.actor, boar || npc ? 510. : 220., television ? 3 : 4)) return reject("crossroads_host_position");
+        if (!place(pawn, boar || npc ? 405. : 110., television ? 4 : 0)) return reject("crossroads_guest_position");
+        return {true, true, "positioned"};
+    }
+    if (jammer || boar || npc || bottle || player || glass)
+    {
+        namespace items = silverfish::native_guest_item;
+        if (npc && action == "npc-hit" && host)
+        {
+            if (!crossroads_host_contact(local.actor, actor)) return reject("crossroads_stock_contact_unavailable");
+            return {true, true, "contact"};
+        }
+        if (!host && (action.ends_with("-swing") || action.ends_with("-aim")))
+        {
+            namespace attacks = silverfish::native_guest_melee;
+            auto* pawn = local.actor;
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            if (!attacks::ordinary_weapon(held)) return reject("crossroads_pipe_not_ready");
+            auto* camera = object_field(pawn, STR("Camera"));
+            reflection::Call eye_at{camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, 24};
+            auto* output = eye_at.param<U::FStructProperty>(STR("ReturnValue"), 0, 24, true);
+            if (!output || output->GetStruct().Get() != reflection::find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")))
+                return reject("crossroads_eye_schema");
+            eye_at.invoke(camera);
+            std::array<double, 3> eye{};
+            std::memcpy(eye.data(), eye_at.data.data(), sizeof(eye));
+            const auto p = actor->K2_GetActorLocation();
+            const double x = p.X()-eye[0], y = p.Y()-eye[1], z = p.Z()-eye[2];
+            const auto distance = std::hypot(x,y,z);
+            if (!std::isfinite(distance) || distance > 230.) return reject("crossroads_melee_out_of_reach");
+            constexpr auto deg = 57.29577951308232;
+            const std::array<double, 3> aim{deg*std::atan2(z,std::hypot(x,y)),deg*std::atan2(y,x),0.};
+            reflection::Call turn{stock->controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(aim)};
+            if (!turn.structure(STR("NewRotation"), 0, sizeof(aim), STR("/Script/CoreUObject.Rotator")))
+                return reject("crossroads_rotation_schema");
+            turn.copy_at(0, aim);
+            turn.invoke(stock->controller);
+            attacks::StockCameraPose previous{};
+            if (!attacks::apply_stock_camera_pose(camera, stock->controller, attacks::StockCameraPose{aim, {}}, previous))
+                return reject("crossroads_melee_camera");
+            if (action.ends_with("-aim")) return {true, true, "aim"};
+            auto* selected = attacks::fixture_first_combo_contact(pawn, held);
+            if (player && (!reflection::live(selected) || selected->GetOuterPrivate() != target))
+            {
+                result = std::format("blocked|{}|{:.1f}", selected ? RC::to_utf8_string(selected->GetName()) : "-", distance);
+                return {true, false, result};
+            }
+            const auto id = items::local_equipped_identity(pawn, held);
+            if (id.empty() || !attacks::present_local_input(pawn, held, true, id) ||
+                !attacks::present_local_input(pawn, held, false, id)) return reject("crossroads_melee_rejected");
+            return {true, true, "swing"};
+        }
+        if (player)
+        {
+            auto* hp = reflection::member<U::FDoubleProperty>(seat.save, STR("PlayerHealth"));
+            if (!hp) return reject("crossroads_hp_missing");
+            result = std::format("{}|{:.3f}|{}", RC::to_utf8_string(actor->GetName()), hp->GetPropertyValueInContainer(seat.save),
+                host && silverfish::native_death::friendly_fire_pair(guest(), local.actor) ? 1 : 0);
+            return {true, false, result};
+        }
+        if (!host && action.ends_with("-input"))
+        {
+            auto* pawn = local.actor;
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            if (!reflection::exact(held, encounter_path)) return reject("encounter_equip_pending");
+            const auto identity = items::local_equipped_identity(pawn, held);
+            if (identity.empty()) return reject("encounter_equipment_identity");
+            const auto input = weapon_input::press_ordinary_fixture(pawn, visit->save, identity, actor);
+            if (!input.accepted) return reject(input.message);
+            result = std::format("input|{}|{}|{}|{}", input.sequence, input.before, input.after, input.projectile_births);
+            return {true, true, result};
+        }
+        auto* health = reflection::member<U::FDoubleProperty>(actor, STR("Health"));
+        const auto p = actor->K2_GetActorLocation();
+        result = std::format("{}|{}|{}|{}|{}|{:.0f},{:.0f},{:.0f}", items::shared_contact_identity(actor),
+            health ? health->GetPropertyValueInContainer(actor) : -1., bit(STR("Alive")),
+            bit(STR("bHidden")), actor->GetActorEnableCollision() ? 1 : 0, p.X(),p.Y(),p.Z());
+        if (npc || boar)
+        {
+            const auto key = silverfish::campaign_npc::resident_npc_key(world, actor);
+            auto* enemy = object_field(actor, STR("CombatTarget"));
+            const auto id = [](U::UWorld* map, U::UObject* value) {
+                return silverfish::native_stock_footsteps::player_id(map, U::Cast<U::AActor>(value)).value_or(-1);
+            };
+            result += std::format("|{}|{}|{}|{}|{}", key, RC::to_utf8_string(actor->GetName()),
+                enemy ? RC::to_utf8_string(enemy->GetName()) : "-", id(world, enemy), id(world, local.actor));
+        }
+        if (host) review_video::face_peer(local, actor);
+        return {true, false, result};
+    }
+    const bool hinge = action == "open" || action == "close";
+    const bool device = action == "unlock" || action == "lock" || action == "tv-on" || action == "tv-off";
+    if (hinge || device)
+    {
+        if (host) return reject("crossroads_guest_input_required");
+        auto* component = object_field(hinge || television ? actor : latch, television ? STR("Box") : STR("Box_Knob"));
+        if (!reflection::live(component)) return reject("crossroads_component_missing");
+        if (hinge)
+        {
+            const auto intent = door::from_press(seat, component);
+            if (!intent) return reject("crossroads_door_unavailable");
+            if (intent->open != (action == "open")) return reject("crossroads_door_wrong_baseline");
+        }
+        door_input::ResidentPress press{};
+        press.sequence = ++scene.sequence;
+        press.pawn = seat.pawn;
+        press.component = component;
+        if (device) press.desired_power = action == "lock" || action == "tv-on";
+        std::string board, shop;
+        publish_resident_stock_presses(seat, *stock, *visit, board, shop, &press);
+    }
+    else if (action != "read" && action != "tv-read") return reject("crossroads_unknown_action");
+    const auto p = actor->K2_GetActorLocation(), q = local.actor->K2_GetActorLocation();
+    const auto name = RC::to_utf8_string(actor->GetName());
+    const auto distance = std::hypot(q.X()-p.X(), q.Y()-p.Y(), q.Z()-p.Z());
+    if (television)
+    {
+        const auto state = power::read(seat, RC::to_utf8_string(actor->GetFullName()));
+        result = std::format("{}|{}|{}|{:.0f}", name, bit(STR("Power")), state ? state->media : "?", distance);
+    }
+    else result = std::format("{}|{}|{}|{:.0f}", name, bit(STR("Locked")), bit(STR("Open")), distance);
+    if (host) review_video::face_peer(local, actor);
+    return {true, hinge || device, result};
+}
