@@ -2811,6 +2811,8 @@ namespace
     }
 
     constexpr std::size_t resident_power_limit = 240;
+    // Ticket, action, guest pawn, character, device, desired state, operation and map.
+    constexpr std::size_t resident_power_report_fields = 8;
     constexpr std::size_t resident_power_project_limit = 8;
 
     ResidentPower* track_resident_power(std::string_view name, RC::Unreal::UObject* streamed = nullptr)
@@ -8442,7 +8444,7 @@ namespace
     void dispatch_resident_power_report(std::int64_t ticket, std::span<const std::string_view> fields,
         std::string_view status, RC::Unreal::UEngine* engine)
     {
-        if (!claim_native_command(ticket, NativeCommand::resident_power_report, fields.size() == 8)) return;
+        if (!claim_native_command(ticket, NativeCommand::resident_power_report, fields.size() == resident_power_report_fields)) return;
         const auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = silverfish::session_observation::world_package(world);
@@ -11856,7 +11858,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (projectile_prop_ack && parsed->count != 6) ||
             ((resident_layout || resident_consumable) && parsed->count != 6) ||
             (resident_combat && parsed->count != (native_action == NativeCommand::resident_throwable ? 9 : 8)) ||
-            (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
+            (power_report && parsed->count != resident_power_report_fields) || (power_release && parsed->count != 5) ||
             (world_roster_project && parsed->count != 8) ||
             (native_action == NativeCommand::resident_breakables_project && ((parsed->values[7] == "@") != breakables_body)) ||
             (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
