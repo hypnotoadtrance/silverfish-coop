@@ -1519,7 +1519,11 @@ namespace
         const auto level = bounded_text(stored_level);
         const auto bed_id = bounded_text(stored_bed);
         if (!level || !bed_id) return {};
-        if (bed_id->empty() && (level->empty() || *level == observatory_level || *level == observatory_package))
+        // Before the first rest the creator can leave the tutorial dock in
+        // RespawnLevel even after travel. It has no selected bed. Use the
+        // same Observatory entrance as an empty fresh campaign checkpoint.
+        if (bed_id->empty() && (level->empty() || *level == observatory_level || *level == observatory_package ||
+            *level == STR("Tut_Dock_P") || *level == STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P")))
         {
             if (diagnostic) *diagnostic = {};
             return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(observatory_package), {}};

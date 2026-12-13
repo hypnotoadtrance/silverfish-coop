@@ -596,7 +596,7 @@ namespace
 
     struct StockMask
     {
-        U::FWeakObjectPtr component, owner;
+        U::FWeakObjectPtr component, owner, stock;
     };
 
     struct ScopeMount
@@ -665,19 +665,28 @@ namespace
         return call.boolean(STR("bNewOnlyOwnerSee"), value) && call.run();
     }
 
-    void restore_masks(View& view)
+    // The attachment and the held-item descriptor travel independently. Keep
+    // masking an old stock model until it actually leaves this remote pawn.
+    void release_masks(View& view, bool switching)
     {
         auto* world = U::Cast<U::UWorld>(view.world.Get());
-        if (world)
-            for (auto& mask : view.masks)
-                if (auto* component = mask.component.Get(); component &&
-                    reflect::live_actor(mask.owner.Get(), world) && reflect::owner(component) == mask.owner.Get())
-                    only_owner(component, false);
-        view.masks.clear();
-        view.stock_actor = U::FWeakObjectPtr{};
+        auto* pawn = view.pawn.Get();
+        std::erase_if(view.masks, [&](const StockMask& mask) {
+            auto* component = mask.component.Get();
+            auto* stock = mask.stock.Get();
+            if (!component || !world || !reflect::live_actor(mask.owner.Get(), world) ||
+                reflect::owner(component) != mask.owner.Get()) return true;
+            if (switching && pawn && reflect::live_actor(stock, world) &&
+                (object(stock, STR("User")) == pawn || object(stock, STR("Owner")) == pawn) &&
+                Call{stock, STR("/Script/Engine.Actor:GetAttachParentActor"), 1}.object_result() == pawn)
+                return false;
+            only_owner(component, false);
+            return true;
+        });
+        view.stock_actor.Reset();
     }
 
-    void retire(View& view)
+    void retire(View& view, bool switching = false)
     {
         auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
         auto* world = U::Cast<U::UWorld>(view.world.Get());
@@ -686,7 +695,7 @@ namespace
             auto* rig = view.weapon_rig.Get();
             if (reflect::live(rig) && rig->GetOuterPrivate() == pawn && reflect::owner(rig) == pawn)
                 stop_weapon_cycle(rig, view.cycle);
-            restore_masks(view);
+            release_masks(view, switching);
             extinguish(pawn, view.lighter);
             retire_flashlight(pawn, view.held_light);
             retire_flashlight(pawn, view.offhand_light);
@@ -699,7 +708,7 @@ namespace
         view.cycle = {};
         view.weapon_rig.Reset();
         view.recoil = {};
-        view.masks.clear();
+        if (!switching) view.masks.clear();
         view.stock_actor.Reset();
         view.components.clear();
         view.mesh_fields.clear();
@@ -738,16 +747,15 @@ namespace
     void mask_stock(View& view, U::UClass* type)
     {
         auto* stock = equipped(view, type);
-        if (stock != view.stock_actor.Get()) restore_masks(view);
+        if (stock != view.stock_actor.Get() || !view.masks.empty()) release_masks(view, true);
         if (!stock) return;
         view.stock_actor = stock;
-        std::erase_if(view.masks, [](const auto& mask) { return !mask.component.Get() || !mask.owner.Get(); });
         const auto mask = [&](U::UObject* component, U::UObject* owner)
         {
             if (reflect::owner(component) != owner || reflect::flag(component, STR("bOnlyOwnerSee")) != false) return;
             if (only_owner(component, true) && std::ranges::none_of(view.masks,
                 [&](const auto& row) { return row.component.Get() == component; }))
-                view.masks.push_back({component, owner});
+                view.masks.push_back({component, owner, stock});
         };
         for (const auto field : view.mesh_fields)
         {
@@ -975,22 +983,26 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     if (!reflect::live(world) || !reflect::live_actor(avatar.pawn, world) || !reflect::live(avatar.body) ||
         reflect::owner(avatar.body) != avatar.pawn || descriptor.player_id < 0 || descriptor.visit.empty()) return;
     project_visor(world, descriptor, avatar);
-    if (descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none)
+    const auto empty = descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none;
+    if (empty && !views.contains(descriptor.player_id)) return;
+    auto& view = views[descriptor.player_id];
+    const bool same_peer = view.world.Get() == world && view.pawn.Get() == avatar.pawn &&
+        view.body.Get() == avatar.body && view.session == descriptor.session && view.visit == descriptor.visit;
+    if (empty)
     {
-        if (auto old = views.find(descriptor.player_id); old != views.end())
-        {
-            retire(old->second);
-            views.erase(old);
-        }
+        if (!view.held.empty() || !same_peer) retire(view, same_peer);
+        else if (Clock::now() >= view.next_check) release_masks(view, true);
+        view.held.clear();
+        if (view.masks.empty()) views.erase(descriptor.player_id);
+        else if (Clock::now() >= view.next_check) view.next_check = Clock::now() + std::chrono::milliseconds(500);
         return;
     }
-    auto& view = views[descriptor.player_id];
-    if (view.world.Get() != world || view.pawn.Get() != avatar.pawn || view.body.Get() != avatar.body ||
-        view.session != descriptor.session || view.visit != descriptor.visit || view.held != descriptor.look.held_class ||
-        view.stance != descriptor.look.held_kind)
+    if (!same_peer || view.held != descriptor.look.held_class || view.stance != descriptor.look.held_kind)
     {
-        retire(view);
+        retire(view, same_peer);
+        auto masks = std::move(view.masks);
         view = {};
+        view.masks = std::move(masks);
         view.world = world;
         view.pawn = avatar.pawn;
         view.body = avatar.body;

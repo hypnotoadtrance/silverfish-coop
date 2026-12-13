@@ -355,7 +355,15 @@
             blast = *sampled;
         }
         if (source) source->blast = blast;
-        else capture_fuel_drum_blast(actor, world);
+        else if (!capture_fuel_drum_blast(actor, world))
+        {
+            // A moving prop may already be destroyed or its physics centre may
+            // differ from the effect location. The stock canister has a distinct
+            // particle/sound pair. Relay that exact host effect at its own point,
+            // without replaying damage or inferring a blast from a despawn.
+            if (auto cue = read_explosion(actor, blast_media::find("canister")))
+                queue_stock_explosion(world, *cue);
+        }
     }
 
     void remember_explosion_call(Iteration& call, U::AActor* source, U::UWorld* world,
