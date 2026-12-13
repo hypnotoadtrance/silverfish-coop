@@ -4,23 +4,18 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## rc-15f71b7 playtest
+## Retest on rc-4e53053
 
-A fresh two-player campaign confirmed that both players could see each other's appearance and gear. The guest could also unlatch and open the upstairs Crossroads warehouse office door. Host kills and host-broken acid bottles appeared on the guest's screen.
+The last separate-PC playtest confirmed that appearance, equipment and the Crossroads office latch worked. Use a disposable campaign for the wipe check.
 
-| Priority | Still open |
+| Area | What to check |
 | --- | --- |
-| Session blocker | **Lost to the Zone** can stall after both players select items and press Continue. The last session required a forced exit. |
-| Guest combat | With Friendly Fire enabled, the guest saw hit effects but the host took no damage from the guest's knife or gun. Guest-killed Crossroads robots and the guest-destroyed Signal Jammer remained active on the host. |
-| NPC hostility | Observatory residents became hostile after a host-thrown object hit an NPC. The guest did not see the same response. |
-| Physics and effects | The guest could hit office acid bottles without breaking them. A propane canister destroyed in midair by the host disappeared silently for the guest. |
-| Appearance | Scrolling from lockpick to gun could leave a floating lockpick. |
+| Guest combat | With Friendly Fire enabled, watch the host’s health after guest hits. On Crossroads, both players should see the same dead robot, broken office bottle and destroyed jammer. These actions disagreed in rc-15f71b7. |
+| Lost to the Zone | Select different items, then have the host confirm first. Both players should return to play after the guest confirms. Direct IP recovery passed. The exact separate-PC stall still needs confirmation. The guest may briefly see the title screen during travel. |
+| Observatory | Check that both players see the same NPCs become hostile after a thrown object hits one of them. The test covers one NPC’s response to damage. |
+| Presentation | Check that scrolling away from lockpicks leaves no floating model and an airborne propane explosion has sound and a visible blast for the guest. |
 
-## Next checks
-
-Use normal controls and keep track of which player performed each action. Check the guest's first jumps with three High Jump stacks, guest radio and TV activation, melee alignment, and a guest-killed boar. Test the wipe last on a disposable campaign. Note which Continue buttons stay disabled and how many items each player chose.
-
-A three-player trading crash, concurrent character creation, and rejoining after a guest restart still need coverage. [Regression record](MULTIPLAYER-REGRESSION.md) · [Timing capture](PLAYING-COOP.md#network-timing)
+An earlier three-player crash while trading remains unconfirmed. Please report another occurrence with the trader name and number of players nearby.
 
 ## Report a bug
 

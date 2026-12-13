@@ -185,6 +185,17 @@ async def _crossroads(engine, pair, role, scope):
         if role not in request["roles"]:
             continue
         evidence = dict(pid=engine.pid, scope=scope, role=role, action=action)
+        if action.startswith("wipe-"):
+            snapshot = _session_frame(engine)
+            game = snapshot.get("game", {})
+            party = snapshot.get("gameplay", {})
+            evidence.update(area=game.get("map"), state=game.get("state"),
+                            progress=snapshot.get("wipe_progress"), pending=snapshot.get("personal_reports"),
+                            wipe=bool(party.get("wipe")), notice=party.get("native_resident_wipe"))
+            if action == "wipe-status":
+                runtime.write_json(pair / f"cr-{index}-{role}.json",
+                                   dict(evidence, verified=True, message="status"))
+                continue
         try:
             flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",
                      "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF")

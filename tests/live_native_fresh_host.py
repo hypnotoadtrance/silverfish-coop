@@ -343,7 +343,7 @@ async def check_dock(seats, shared, proof, review):
         raise AssertionError(proof["dock_findings"])
 
 
-async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False, encounter=False):
+async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False, encounter=False, wipe=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -366,13 +366,15 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
         avatar = (source_checkout / "native/native_fresh_host_avatar.cpp.inc").read_bytes()
         area = OBSERVATORY if OBSERVATORY.encode() in avatar else CROSSROADS
         runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True, "area": area})
+    if wipe and not (shared / "crossroads-enabled.json").is_file():
+        raise ValueError("The wipe check requires --crossroads or --observatory at build time")
     if encounter:
         runtime.write_json(shared / "encounter-enabled.json", {"enabled": True})
     if dock or encounter:
         runtime.write_json(shared / "dock-enabled.json", {"enabled": True})
     port = runtime.spare_udp_port()
     runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
-    proof = {"verified": False, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
+    proof = {"verified": False, "wipe_check": wipe, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
              "archive": str(archive), "archive_sha256": digest, "launches": 0, "pids": {},
              "campaign": name, "archive_files_restored": {}, "replica_files_restored": {}}
     profiles, processes, seats = {}, {}, {}
@@ -425,7 +427,7 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     if not proof["processes_stopped"]:
                         raise RuntimeError(f"Could not stop both private processes: {results}")
         if not stage_only:
-            proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof["map"])
+            proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof.get("recovered_map", proof["map"]))
         proof["verified"] = stage_only or (proof["step"] == "complete" and not proof.get("crossroads_findings"))
     except BaseException as error:
         proof["failure"] = f"{type(error).__name__}: {error}"
@@ -464,13 +466,14 @@ if __name__ == "__main__":
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--review-video", action="store_true", help="Record both private rendered views for visual review")
     parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
+    parser.add_argument("--wipe", action="store_true", help="Finish the pair with a stock wipe and recovery")
     parser.add_argument("--encounter", action="store_true", help="Run Dock checks and a guest encounter")
     options = parser.parse_args()
-    if options.stage_only and (options.review_video or options.dock or options.encounter):
+    if options.stage_only and (options.review_video or options.dock or options.encounter or options.wipe):
         parser.error("Video review and Dock checks require live game processes")
     if options.deadline is not None and options.deadline.tzinfo is None:
         parser.error("--deadline must include a UTC offset")
     asyncio.run(verify(options.archive.resolve(strict=True), options.sha256,
                        source_checkout=options.source.resolve(strict=True),
                        stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock,
-                       encounter=options.encounter))
+                       encounter=options.encounter, wipe=options.wipe))

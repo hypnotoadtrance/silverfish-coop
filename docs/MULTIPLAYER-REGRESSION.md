@@ -1,8 +1,23 @@
 # Multiplayer regression record
 
+## December 13, 2026 · Recovery and guest actions
+
+**[rc-4e53053](https://github.com/hypnotoadtrance/silverfish-coop/commit/4e530539dbe844aa579af8ff68cb7535b04b3ebe)** on Windows. The packaged worker passed 326 focused tests. Clean and upgrade preflight passed. An isolated startup used the same two DLLs and worker as the public ZIP. Separate Direct IP pairs used the [private harness](VIDEO-REVIEW.md#crossroads), staged encounters and disposable saves.
+
+| Check | Observations across the paired runs |
+| --- | --- |
+| Lost to the Zone | A fresh save pointing to the tutorial dock without a bed stopped recovery before the chooser. After the fix both choosers opened. Host Continue waited for the guest. Both players resumed in the Observatory from there and from Crossroads. A title frame was briefly visible during guest travel. The original field stall happened later, after selection. |
+| Friendly Fire | The guest’s knife took the host from 250 to 196 health. After some regeneration the ranged hit took the host from 199 to 140. The impact log identified the host pawn. An earlier shot intercepted by a boar and another intercepted by a floor were excluded. |
+| Shared objects | Guest input destroyed the Crossroads jammer on both sides. Both games also removed the office acid bottle after the guest’s melee hit. A shorter swing from farther away missed the shelf bottle. |
+| Moving enemies | The host started one round behind the guest. In separate runs, both instances observed the same HandyMan lose health and die and the same worker robot go from 120 health to dead after guest input. Both still reported the robot dead at the same location two seconds later. The two negative health values differed. |
+
+Nine private pairs and one isolated package startup used 19 launches in this batch. Earlier runs uncovered the missing rest route, blocked test positions, an unloaded squad and a wipe during combat. The final Crossroads pair completed all checks in one visit. The guest selected two items and the host selected four. Both seats resumed and the campaign checkpoint included the guest. The private test populates preview slots and invokes the stock Continue delegate.
+
+Audio, the midair canister blast, the exact lockpick scroll sequence, full faction reactions and manual selection on separate PCs need human confirmation.
+
 ## December 13, 2026 · Observatory
 
-Private build `be3841f` extended health and combat target updates to replicated NPCs placed by the map. The final fresh Direct IP pair saw the same Wanderer go from 200 to 176 health and target the host on both PCs. The test called the game's damage handler directly. Reactions to a thrown prop and hostility across the whole faction still need a live check.
+Private build `be3841f` extended health and combat target updates to replicated NPCs placed by the map. The final fresh Direct IP pair saw the same Wanderer go from 200 to 176 health and target the host in both game instances. The test called the game's damage handler directly. Reactions to a thrown prop and hostility across the whole faction still need a live check.
 
 The guest's staged pipe swing reduced host health from 250 to about 226. Paired video showed the host damage flash at 48.5 seconds. This check supplies matching equipment and simulated input. Guest-selected gear, regular input, and the field reports of guest-only hits and kills remain open. The test did not trigger a party wipe.
 
@@ -27,7 +42,7 @@ Some camera views were obstructed after scripted repositioning. The readings est
 
 ## December 12, 2026 · Earlier Dock pass
 
-**[rc-a844d04](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261213.25653.0-rc.ga844d04)** on Windows. Both game instances use isolated user folders and disposable profiles. Tests use Direct IP on loopback. The Steam tests exercise an adapter and simulated sessions without a second Steam account.
+**[rc-a844d04](https://github.com/hypnotoadtrance/silverfish-coop/commit/a844d04a8f29ae63e985cda6b84708cb6e98707f)** on Windows. Both game instances use isolated user folders and disposable profiles. Tests use Direct IP on loopback. The Steam tests exercise an adapter and simulated sessions without a second Steam account.
 
 All 2,526 checks across 175 modules passed. The packaged worker ran 2,432 checks with the offline snapshot extension. The other 94 ran in the checkout because they use developer scripts, process and installation fixtures, or separate Steam and datagram test libraries. Counts group whole modules by their primary subject. They measure automated coverage. The last column records separate observations from running two game instances.
 

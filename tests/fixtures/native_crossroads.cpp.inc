@@ -61,6 +61,11 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
     const bool host = action.starts_with("host-");
     if (!host && !action.starts_with("guest-")) return reject("crossroads_bad_seat");
     action.remove_prefix(host ? 5 : 6);
+    if (action == "wipe-read" || action == "wipe-submit")
+    {
+        result = pair_wipe_chooser(world, action == "wipe-submit");
+        return {true, action == "wipe-submit", result};
+    }
     const auto stock = observation::observe(world, host ? observation::Seat::host : observation::Seat::guest, fixture_map, false);
     if (!stock || stock->pawns.empty()) return reject("crossroads_observation_unavailable");
     const auto visit = host ? std::nullopt : silverfish::native_guest_join::ordinary_visit(*stock);
@@ -102,6 +107,17 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         peer_save = peers.front().save;
         return peers.front().pawn;
     };
+    if (host && action == "wipe-down")
+    {
+        auto* peer = guest();
+        using silverfish::native_death::resident_passive_fatal;
+        if (!peer || !resident_passive_fatal(world, peer, peer_save, false) ||
+            !resident_passive_fatal(world, local.actor, seat.save, false))
+            return reject("wipe_pair_not_standing");
+        if (!resident_passive_fatal(world, peer, peer_save, true) ||
+            !resident_passive_fatal(world, local.actor, seat.save, true)) return reject("wipe_down_failed");
+        return {true, true, "down"};
+    }
     if (action == "jump" || action == "jump-input")
     {
         auto* pawn = guest();
@@ -176,7 +192,8 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
             return false;
         };
         if (!player && host && !place(local.actor, boar || npc ? 510. : 220., television ? 3 : 4)) return reject("crossroads_host_position");
-        if (!place(pawn, boar || npc ? 405. : 110., television ? 4 : 0)) return reject("crossroads_guest_position");
+        const double spacing = boar || npc || jammer ? 405. : action == "player-ranged-approach" ? 290. : glass ? 65. : 110.;
+        if (!place(pawn, spacing, television ? 4 : 0)) return reject("crossroads_guest_position");
         return {true, true, "positioned"};
     }
     if (jammer || boar || npc || bottle || player || glass)
@@ -227,7 +244,7 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
                 !attacks::present_local_input(pawn, held, false, id)) return reject("crossroads_melee_rejected");
             return {true, true, "swing"};
         }
-        if (player)
+        if (player && !action.ends_with("-input"))
         {
             auto* hp = reflection::member<U::FDoubleProperty>(seat.save, STR("PlayerHealth"));
             if (!hp) return reject("crossroads_hp_missing");

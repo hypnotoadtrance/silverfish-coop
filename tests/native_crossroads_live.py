@@ -2,6 +2,8 @@
 import asyncio
 from time import monotonic
 
+from tools.silverfish.control import current_status
+from tools.silverfish.__main__ import _events
 from tools.silverfish.travel import OBSERVATORY
 from live_native_title_pair import read_until, runtime
 
@@ -166,6 +168,8 @@ async def run_crossroads(seats, shared, proof, review):
             assert initial.startswith("npc:"), initial
             number = initial.split("|")[6]
             assert len(number) == 32, initial
+            worker = "|NPC_Survivor_Worker_C_" in initial
+            proof["moving_target"] = initial.split("|")[7]
             await command("boar-approach", ("host",))
             for _ in range(10):
                 await asyncio.sleep(.4)
@@ -186,7 +190,8 @@ async def run_crossroads(seats, shared, proof, review):
             await command(target + "-approach")
         # The first ranged action follows an equipment change. Let the stock
         # draw finish before asking the guest for a new input.
-        await asyncio.sleep(2.6 if target == "jammer" else 1.1)
+        if target == "jammer" or not worker:
+            await asyncio.sleep(2.6 if target == "jammer" else 1.1)
         def finished(row):
             if target == "boar":
                 return (row != "absent" and row.split("|")[0] == before[0].split("|")[0]
@@ -228,23 +233,83 @@ async def run_crossroads(seats, shared, proof, review):
                 return
         raise AssertionError(f"target remains {after}")
 
+    async def ranged_friendly_fire():
+        await command("player-ranged-approach")
+        await asyncio.sleep(2.6)
+        before = await command("player-read")
+        assert before[0].endswith("|1"), before
+        shot, = await command("player-input", ("guest",))
+        label, _, loaded, remaining, births = shot.split("|")
+        assert label == "input" and int(loaded) == int(remaining) + 1 and int(births) == 1, shot
+        await asyncio.sleep(2)
+        after = await command("player-read")
+        assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), (before, after)
+        assert float(after[1].split("|")[1]) >= float(before[1].split("|")[1]), "guest also took damage"
+
+    async def wipe():
+        # A hostile squad can have already downed both players.
+        if await command("wipe-read") != ["open", "open"]:
+            assert await command("wipe-down", ("host",)) == ["down"]
+        for _ in range(24):
+            await asyncio.sleep(.5)
+            screens = await command("wipe-read")
+            if screens == ["open", "open"]:
+                break
+        assert screens == ["open", "open"], steps[-1]
+        for role in both:
+            sent, = await command("wipe-submit", (role,))
+            assert sent.startswith("sent-"), steps[-1]
+            if role == "host":
+                await asyncio.sleep(1)
+                assert await command("wipe-read") == ["confirmed", "open"], steps[-1]
+        for _ in range(40):
+            await asyncio.sleep(.75)
+            await command("wipe-status")
+            h, g = (steps[-1]["replies"][role] for role in both)
+            if (not h["progress"] and not h["wipe"] and not g["notice"] and not g["wipe"]
+                    and h["area"] == g["area"] and (h["state"], g["state"]) == ("hosting", "connected")):
+                proof["recovered_map"] = h["area"]
+                if h["area"] == proof["map"]:
+                    assert await command("wipe-read") == ["absent", "absent"], steps[-1]
+                return
+        raise AssertionError(steps[-1])
+
     for name, scenario in (("jump", jump), ("actors", scan),
                            ("equip melee", lambda: command("pipe")),
                            ("friendly fire", lambda: melee("player")),
-                           ("office", latch), ("TV", television),
-                           ("population", population), ("hostility", hostility),
                            ("loadout", lambda: command("prepare")),
-                           *((target, lambda t=target: combat(t)) for target in ("jammer", "boar")),
+                           ("ranged friendly fire", ranged_friendly_fire),
+                           ("population", population), ("moving NPC", lambda: combat("boar")),
+                           ("jammer", lambda: combat("jammer")),
+                           ("office", latch), ("TV", television),
+                           ("hostility", hostility),
                            ("reequip melee", lambda: command("pipe")),
-                           ("prop impact", lambda: melee("glass"))):
+                           ("prop impact", lambda: melee("glass")), ("wipe", wipe)):
+        if name == "wipe" and not proof.get("wipe_check"):
+            continue
         observatory = proof.get("map") == OBSERVATORY
-        if observatory and name not in ("jump", "actors", "equip melee", "friendly fire", "hostility"):
+        if observatory and name not in ("jump", "actors", "equip melee", "friendly fire", "hostility", "wipe"):
             continue
         review.mark(("Observatory / " if observatory else "Crossroads / ") + name)
         started = monotonic()
         try:
             await scenario()
         except (AssertionError, RuntimeError) as exc:
+            if name == "wipe":
+                for role in both:
+                    files = list((shared.parent / role).glob("*/**/run/status.json"))
+                    if len(files) != 1:
+                        continue
+                    try:
+                        frame = await current_status(files[0].parent)
+                        proof[role + "_wipe_faults"] = frame.get("recent_faults", [])
+                        proof[role + "_wipe_party"] = {key: value for key, value in frame.get("gameplay", {}).items()
+                                                      if "party" in key or "wipe" in key}
+                        tail = await _events(files[0].parent, 64)
+                        proof[role + "_events"] = [(row.get("event"), row.get("reason"))
+                                                   for row in tail.get("events", [])]
+                    except (OSError, RuntimeError, ValueError) as error:
+                        proof[role + "_status_error"] = str(error)
             issues.append(f"{name}: {exc}")
             print(issues[-1], flush=True)
         finally:

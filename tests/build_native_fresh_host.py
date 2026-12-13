@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "87f7523e3e3da6dd70aa804343baeea013910687"
+RELEASE = "4e530539dbe844aa579af8ff68cb7535b04b3ebe"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -73,7 +73,7 @@ def crossroads_creator(observatory=False) -> bytes:
                    'leaf(std::string_view{*destination}) != "' + arrival + '"').encode()
 
 
-def fixture_inputs(crossroads=False, observatory=False) -> dict[str, bytes]:
+def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str, bytes]:
     files = {f"tools/silverfish/{target}": (REPO / "tests" / source).read_bytes()
              for source, target in ACTORS.items()}
     files["native/native_fresh_host_avatar.cpp.inc"] = (
@@ -85,6 +85,8 @@ def fixture_inputs(crossroads=False, observatory=False) -> dict[str, bytes]:
         files[avatar] = files[avatar].replace(b"CrossRoads_P", b"Observitory_P")
     if crossroads or observatory:
         files["native/stock_creator.cpp"] = crossroads_creator(observatory)
+        wipe = subprocess.check_output(["git", "show", f"{RELEASE}:native/inventory_wipe.cpp"], cwd=REPO)
+        files["native/inventory_wipe.cpp"] = wipe + b"\n" + (REPO / "tests/fixtures/native_pair_wipe.cpp.inc").read_bytes()
         items = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_item.cpp"], cwd=REPO)
         contact = (REPO / "tests/fixtures/native_crossroads_host_hit.cpp.inc").read_text(encoding="utf-8-sig")
         files["native/guest_item.cpp"] = items + b"\n" + contact.encode()
@@ -109,9 +111,33 @@ def fixture_inputs(crossroads=False, observatory=False) -> dict[str, bytes]:
         files["native/campaign_npc.cpp"] = npc + b"\n" + population.encode()
         # Use the same one-projectile fixture with enough rounds for the entire visit.
         primary = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_primary_input.cpp"], cwd=REPO).decode()
+        # Only place the private camera and muzzle. Let the stock projectile
+        # collision (not a scripted hit report) identify the remote player.
+        primary = replace(primary, "const auto actor = native_guest_item::shared_contact_identity(target);",
+                          """const auto player = native_guest_melee::player_contact_identity(target);
+            const auto actor = player.empty() ? native_guest_item::shared_contact_identity(target) : player;""")
+        primary = replace(primary, "(!environment && !active_npc)", "(player.empty() && !environment && !active_npc)")
+        primary = replace(primary, "if (aimed.muzzle && aimed.contact && aimed.contact_actor == actor)",
+                          """if (!player.empty() && aimed.muzzle)
+                    {
+                        lane = FixtureLane{*aimed.muzzle, {center.X(), center.Y(), center.Z() + height}};
+                        return true;
+                    }
+                    if (aimed.muzzle && aimed.contact && aimed.contact_actor == actor)""")
         files["native/guest_primary_input.cpp"] = replace(primary, "Wep_RustyPistol.Wep_RustyPistol_C",
                                                          "Wep_BattleRifle_01.Wep_BattleRifle_01_C").encode()
         files["native/native_crossroads.cpp.inc"] = (REPO / "tests/fixtures/native_crossroads.cpp.inc").read_bytes()
+    if robot:
+        # Reuse the moving NPC probe and existing command names. Only change
+        # the private target recipe and equipment. Start the host one round
+        # behind so a stale count cannot silently drop every subsequent hit.
+        avatar = "native/native_fresh_host_avatar.cpp.inc"
+        files[avatar] = files[avatar].replace(b"MeleeWep_OldPipe", b"MeleeWep_CombatKnife").replace(
+            b"melee_slot ? 0 : encounter_rounds", b"melee_slot ? 0 : encounter_rounds - int(host)")
+        scene = "native/native_crossroads.cpp.inc"
+        files[scene] = files[scene].replace(b"WildBoar", b"Survivor_Worker")
+        recipe = 'STR("/Game/Classes/Libraries/DataAssets/Squads/Monsters/Surv_Workers.Surv_Workers")'
+        files["native/campaign_npc.cpp"] = npc + b"\n" + replace(population, "boar_squads[0]", recipe).encode()
     return files
 
 
@@ -156,7 +182,7 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
         text = replace(text, "auto intent = door_input::captured_resident_door(press->sequence)",
                        "auto intent = scripted ? door::from_press(seat, press->component) : door_input::captured_resident_door(press->sequence)")
     if "native/native_crossroads.cpp.inc" in inputs:
-        text = "#include <Unreal/AActor.hpp>\nbool crossroads_spawn(RC::Unreal::UWorld*, bool);\nbool crossroads_host_contact(RC::Unreal::AActor*, RC::Unreal::AActor*);\n" + text
+        text = "#include <Unreal/AActor.hpp>\nstd::string pair_wipe_chooser(RC::Unreal::UWorld*, bool);\nbool crossroads_spawn(RC::Unreal::UWorld*, bool);\nbool crossroads_host_contact(RC::Unreal::AActor*, RC::Unreal::AActor*);\n" + text
     text = replace(text, signature, '    #include "native_review_capture.cpp.inc"\n'
                    '    #include "native_fresh_host_avatar.cpp.inc"\n\n' + signature)
     dispatch = "                dispatch_native_command(engine);"
@@ -230,10 +256,18 @@ def compile_unit(entry: dict, source: Path, output: Path, cache: Path, dev_shell
 def native_build(cache: Path, source: Path, output: Path, manifest: str, revision: str) -> dict[str, Path]:
     # Relink every changed translation unit and both revision stamps.
     changed = set(git(source, "diff", "--name-only", CACHE_REVISION, revision, "--", "native").splitlines())
-    if changed - {"native/local_bridge.cpp", "native/title_surface.cpp", "native/stock_creator.cpp",
+    if "native/anomaly_stock_explosion.inc" in changed:
+        changed.add("native/anomaly_fields.cpp")
+    extra_units = (
+        "native/title_surface.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
+        "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
+        "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
+        "native/guest_item.cpp", "native/guest_primary_input.cpp",
+    )
+    if changed - {*extra_units, "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
-                  "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp", "native/guest_item.cpp", "native/guest_primary_input.cpp", "native/guest_item.hpp",
-                  "native/native_review_capture.cpp.inc", "native/embedded_runtime/embedded_runtime.cpp"}:
+                  "native/guest_item.hpp", "native/native_review_capture.cpp.inc",
+                  "native/embedded_runtime/embedded_runtime.cpp"}:
         raise ValueError("Native sources diverged from the pinned object cache")
     cmake = cache / "CMakeCache.txt"
     if cache_setting(cmake, "SILVERFISH_RELEASE_REVISION") != CACHE_REVISION:
@@ -259,8 +293,7 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
 
         rebuilt = [(match, compiled)]
         if component == "gameplay":
-            for relative_extra in ("native/title_surface.cpp", "native/stock_creator.cpp",
-                                   "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp", "native/guest_item.cpp", "native/guest_primary_input.cpp"):
+            for relative_extra in extra_units:
                 if relative_extra in changed:
                     extra = source / relative_extra
                     entry, = (row for row in entries if Path(row["file"]).name == extra.name)
@@ -336,14 +369,17 @@ def main() -> None:
     maps = parser.add_mutually_exclusive_group()
     maps.add_argument("--observatory", action="store_true", help="Check an authored Observatory NPC")
     maps.add_argument("--crossroads", action="store_true", help="Use the private Crossroads arrival")
+    parser.add_argument("--robot", action="store_true", help="Use worker robots, a knife and stale guest ammo on Crossroads")
     parser.add_argument("--output", required=True, type=Path, help="new private build directory in project Tools")
     parser.add_argument("--cache", default=TOOLS / "NativeRC-e577883", type=Path, help="existing exact rc-99aabfe CMake cache")
     args = parser.parse_args()
+    if args.robot and not args.crossroads:
+        parser.error("--robot requires --crossroads")
     output = args.output.resolve()
     if output.parent != TOOLS or not re.fullmatch(r"[A-Za-z0-9_-]+", output.name):
         parser.error("use a new child directory of the project Tools folder")
     output.mkdir()
-    source, revision = source_overlay(output, fixture_inputs(args.crossroads, args.observatory))
+    source, revision = source_overlay(output, fixture_inputs(args.crossroads, args.observatory, args.robot))
     runtime = output / "runtime"
     manifest = embedded_runtime_build.build(TOOLS / "EmbeddedRuntimePackageProbe/upstream", source, revision, runtime)
     print(f"Built private Python worker {revision}", flush=True)
@@ -351,6 +387,7 @@ def main() -> None:
     print("Linked private native gameplay and embedded DLLs", flush=True)
     record = package(output, source, revision, runtime, libraries)
     record["crossroads"] = args.crossroads
+    record["robot"] = args.robot
     record["observatory"] = args.observatory
     record["source_checkout"] = str(source)
     report = json.dumps(record, sort_keys=True, indent=2) + "\n"

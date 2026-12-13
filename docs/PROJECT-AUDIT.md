@@ -1,17 +1,16 @@
 # Co-op stabilization audit
 
-Use **rc-15f71b7** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/15f71b749cd9c680075abac0be097cbd7b0f7984)
+Use **rc-4e53053** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/4e530539dbe844aa579af8ff68cb7535b04b3ebe)
 
 ## Current verification
 
 | Check | Result |
 | --- | --- |
-| Packaged worker | 295 targeted tests passed from the ZIP, including combat, host saves, party state, switches and jammer contracts. [Previous full pass and current scope](MULTIPLAYER-REGRESSION.md) |
-| Installation | The ZIP passed clean-install preflight. Preflight also verified rejection of an obsolete activation descriptor and acceptance after moving it aside. |
-| Native Windows startup | One isolated launch reached the co-op title with the same gameplay DLL, embedded DLL, and worker as the public ZIP. The launch used the private activation profile and preserved the copied singleplayer saves. |
-| Native Direct IP pair | The guest saw the fresh host’s custom face, armor and held equipment. The guest unlocked, opened and closed the warehouse office door. The TV power and selected clip agreed after the guest switched it on. Both seats observed the jammer disappear after guest input. |
-| Enemy state | A Crossroads freelancer went from 230 to 209 health and targeted the host on both seats. Both seats saw the same boar die. Two earlier Dock runs matched guest damage, death and inventory changes. |
-| Separate-PC Steam | The latest field evidence is from the earlier rc-faa3d8d build. Fresh-host appearance, guest combat and world changes still need a Steam retest on rc-15f71b7. The earlier three-player trade crash also remains open. |
+| Packaged worker | 326 focused tests passed against the ZIP, covering combat, wipe recovery, inventory, effects and startup. |
+| Installation | Clean and upgrade preflight passed. An obsolete activation descriptor was rejected until moved aside. |
+| Windows startup | The isolated title opened in 3.96 seconds with matching gameplay and embedded DLLs, worker and loader. Copied singleplayer saves were unchanged. |
+| Direct IP | The guest saw the host's custom appearance. Guest melee damaged the host. Both games recorded the same moving NPC death despite an initial ammo mismatch. Both players returned to the Observatory after confirming the stock wipe chooser on Crossroads. [Test scope and limitations](MULTIPLAYER-REGRESSION.md) |
+| Separate PCs | The rc-15f71b7 field session confirmed appearance and the office latch. Retest the remaining [known issues](KNOWN-ISSUES.md#current-playtest-checks) on the current build. The earlier three-player trade crash has no confirmed reproduction. |
 
 ### Crossroads regression
 
@@ -25,7 +24,7 @@ The earlier power fix remains in this build. The Dock encounter runs with the gu
 
 ZIP SHA-256
 
-91d8b1d988887887b3647271b623b05dbb9115e4e063f4bb4f611fb6b0c4c1cc
+f2333233ab36fbe2477fcb2735fdd986699766c91c571387121e86b819c17f39
 
 ## Completion criteria for this cycle
 
