@@ -983,8 +983,7 @@ namespace
         const bool authority = byte_field(actor, STR("Role")) == 3;
         if ((marker && authority) || (!marker && !authority)) return;
         if (!marker && !silverfish::campaign_npc::is_spawned_stock_npc(actor) &&
-            (identities.seat != Seat::Host || !actor->HasAnyFlags(U::RF_WasLoaded) ||
-             !bool_field(actor, STR("Alive"), false) || !silverfish::campaign_npc::is_authored_stock_character_npc(actor)))
+            (identities.seat != Seat::Host || !silverfish::campaign_npc::is_authored_stock_character_npc(actor)))
             return;
         auto* world = U::Cast<U::UWorld>(identities.world.Get());
         if (!in_level(actor, world, !marker)) return;
@@ -1189,7 +1188,9 @@ namespace
             forget_identity(previous->second, true);
         }
         if (identities.actors.size() >= identity_capacity) return false;
-        if (corpse_pitch_index(marker->K2_GetActorRotation()) < 0 &&
+        // Map actors already have a stable path for contact and trade. Only
+        // runtime actors need the marker to serve as their contact address.
+        if (!npc->HasAnyFlags(U::RF_WasLoaded) && corpse_pitch_index(marker->K2_GetActorRotation()) < 0 &&
             !silverfish::native_guest_item::bind_stock_npc_contact_reference(marker)) return false;
         identities.actors.emplace(npc, IdentityBinding{npc, marker, number});
         identities.numbers.emplace(number, npc);
@@ -1272,20 +1273,24 @@ namespace
         const bool authored = npc->HasAnyFlags(U::RF_WasLoaded);
         const bool alive = bool_field(npc, STR("Alive"), true);
         auto* mesh = alive ? nullptr : corpses::corpse_mesh(npc, world);
-        if ((authored && alive) || (!authored && !alive && !mesh)) return true;
+        if (!authored && !alive && !mesh) return true;
         if (const auto found = identities.actors.find(npc); found != identities.actors.end())
         {
             if (binding_live(found->second, world)) return true;
             forget_identity(npc, true);
         }
         if (identity_serial == identity_id_limit || identities.actors.size() >= identity_capacity) return true;
-        // Authored corpses keep their stock replica and existing contact path.
+        // Share focus and health on the existing stock replica before death.
+        // Never opt an authored actor into replication just to show a marker.
         std::optional<corpses::CorpseAnchor> corpse;
         if (authored)
         {
             if (!bool_field(npc, STR("bReplicates"), true) || byte_field(npc, STR("RemoteRole")) != 1) return false;
-            if (mesh) corpse = corpses::corpse_anchor(mesh, -1, candidate.corpse_bone_scan);
-            if (!corpse) return false;
+            if (!alive)
+            {
+                if (mesh) corpse = corpses::corpse_anchor(mesh, -1, candidate.corpse_bone_scan);
+                if (!corpse) return false;
+            }
         }
         else if ((!bool_field(npc, STR("bReplicates"), true) || !bool_field(npc, STR("bReplicateMovement"), true) ||
              byte_field(npc, STR("RemoteRole")) != 1) && !Replication{}.apply(std::array<U::UObject*, 1>{npc}))
@@ -1310,10 +1315,7 @@ namespace
         const bool authored = silverfish::campaign_npc::is_authored_stock_character_npc(npc);
         if (!number && !authored && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
         if (byte_field(marker, STR("Role")) != 1 || !number || !exact_identity_npc(npc, world, Seat::Client)) return false;
-        // Authored characters only use corpse markers. A regular runtime NPC
-        // marker can arrive after the guest has locally defeated its owner.
         const bool corpse = corpse_pitch_index(marker->K2_GetActorRotation()) >= 0;
-        if (authored && !corpse) return false;
 
         auto* health = !authored && !corpse && bool_field(npc, STR("Alive"), true)
             ? field<U::FDoubleProperty>(npc, STR("Health")) : nullptr;

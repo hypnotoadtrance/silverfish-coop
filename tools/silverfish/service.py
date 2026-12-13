@@ -3406,7 +3406,7 @@ class Host:
                     self, character, action, request["operation_id"], request["target"])}
             except party.RuleError as error:
                 reason = str(error)
-                self.control.event("native_resident_wipe_refused", action=action, character_id=character, reason=reason)
+                self.control.event("native_resident_wipe_refused", retain_fault=True, action=action, character_id=character, reason=reason)
                 return {"ok": False, "error": reason}
         # Admit shared actions against the visit where the guest sent them.
         # Keep the operation payload unchanged for existing receipts and handlers.

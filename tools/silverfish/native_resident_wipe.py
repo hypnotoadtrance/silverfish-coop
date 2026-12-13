@@ -564,7 +564,7 @@ class HostWipe:
         except (OSError, RuntimeError, ValueError) as error:
             if str(error) != self.last_error:
                 self.last_error = str(error)
-                host.control.event("native_resident_wipe_deferred", wipe_id=game_wipe["id"], reason=self.last_error)
+                host.control.event("native_resident_wipe_deferred", retain_fault=True, wipe_id=game_wipe["id"], reason=self.last_error)
         else:
             self.last_error = None
 
@@ -947,7 +947,7 @@ class GuestWipe:
         except (OSError, RuntimeError, ValueError) as error:
             if str(error) != self.last_error:
                 self.last_error = str(error)
-                client.control.event("native_resident_wipe_deferred", wipe_id=key[-1], reason=self.last_error)
+                client.control.event("native_resident_wipe_deferred", retain_fault=True, wipe_id=key[-1], reason=self.last_error)
         else:
             self.last_error = None
 
@@ -997,7 +997,7 @@ class GuestWipe:
         except (OSError, RuntimeError, ValueError) as error:
             if str(error) != self.last_error:
                 self.last_error = str(error)
-                client.control.event("native_resident_wipe_deferred", wipe_id=key[-1], reason=self.last_error)
+                client.control.event("native_resident_wipe_deferred", retain_fault=True, wipe_id=key[-1], reason=self.last_error)
         else:
             self.last_error = None
         return True
@@ -1057,7 +1057,7 @@ class GuestWipe:
         except (OSError, RuntimeError, ValueError) as error:
             if str(error) != self.last_error:
                 self.last_error = str(error)
-                client.control.event("native_resident_wipe_deferred", wipe_id=identifier, reason=self.last_error)
+                client.control.event("native_resident_wipe_deferred", retain_fault=True, wipe_id=identifier, reason=self.last_error)
         return True
 
     async def _recover(self, client, key, recovery):

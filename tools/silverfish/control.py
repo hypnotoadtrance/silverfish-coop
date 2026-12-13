@@ -176,7 +176,12 @@ class Control:
                 self.respond(path, False, error="session_changed")
                 continue
             if data.get("action") == "status-current" and self._resident:
-                self.respond(path, True, status=status(self.run))
+                # Include faults on explicit live requests, even if the game
+                # never reaches normal shutdown. Leave the periodic frame alone.
+                snapshot = dict(status(self.run))
+                if self._recent_faults:
+                    snapshot["recent_faults"] = [json.loads(line) for line in self._recent_faults]
+                self.respond(path, True, status=snapshot)
                 continue
             if data.get("action") == "events-recent" and self._recent_events is not None:
                 limit = data.get("tail")
