@@ -6480,28 +6480,33 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
     if (!round || !magazine || (receiver && (!rounds || !mounted || mounted->ammo != round->ammo ||
         mounted->projectile != round->projectile || !mounted_payload_matches(receiver, inventory))))
         return {false, "native_weapon_shot_round_unavailable"};
-    if (before > magazine->GetPropertyValueInContainer(defaults) ||
-        (rounds && rounds->GetPropertyValueInContainer(receiver) != before) ||
-        inventory.ammo->GetPropertyValueInContainer(inventory.item) != before)
+    const int capacity = magazine->GetPropertyValueInContainer(defaults);
+    const int stored = inventory.ammo->GetPropertyValueInContainer(inventory.item);
+    const int mounted_count = rounds ? rounds->GetPropertyValueInContainer(receiver) : stored;
+    if (before > capacity || stored < 0 || stored > capacity || mounted_count < 0 || mounted_count > capacity)
         return {false, "native_weapon_shot_magazine_changed"};
 
+    // The scoped, ordered shot receipt already protects against duplicate input.
+    // A missed prior action must not invalidate every subsequent impact until
+    // the next reload. Reconcile this same item's two mirrors to the owner's
+    // absolute count. Reserve stacks are independent of a shot.
     MagazineMass mass;
     AmmoStackSchema ammunition;
     if (ammunition.read(round->ammo, inventory))
-        mass.bind(inventory, receiver, -ammunition.unit_weight);
+        mass.bind(inventory, receiver, (after - stored) * ammunition.unit_weight);
 
-    // The guest already fired. Keep the detached inventory's loaded weight
-    // and round count together without running a second firing graph.
-    const auto commit = [&](int value) {
-        if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
-        inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
-        return mass.apply(inventory, receiver, value == before) &&
-            (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
-            inventory.ammo->GetPropertyValueInContainer(inventory.item) == value;
+    const auto commit = [&](bool rollback) {
+        const int held_value = rollback ? mounted_count : after;
+        const int saved_value = rollback ? stored : after;
+        if (rounds) rounds->SetPropertyValueInContainer(receiver, held_value);
+        inventory.ammo->SetPropertyValueInContainer(inventory.item, saved_value);
+        return mass.apply(inventory, receiver, rollback) &&
+            (!rounds || rounds->GetPropertyValueInContainer(receiver) == held_value) &&
+            inventory.ammo->GetPropertyValueInContainer(inventory.item) == saved_value;
     };
-    if (commit(after))
+    if (commit(false))
         return {true, "fired", before, after, round->projectile, round->projectile_count};
-    return {false, commit(before) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
+    return {false, commit(true) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
 }
 
 namespace
