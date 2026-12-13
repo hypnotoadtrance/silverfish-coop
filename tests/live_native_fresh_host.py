@@ -19,9 +19,10 @@ from zipfile import ZipFile
 from live_native_title_pair import ISOLATED, TUTORIAL, Seat, apply_archive, read_until
 from live_native_title_pair import embedded_startup, resident_avatar, runtime, smoke, stock_save_hashes
 from bootstrap import resident_boot_config, resident_drop
-from tools.silverfish.travel import CROSSROADS
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from tools.silverfish.udp_ownership import verify_loopback_socket
 from tests.review_video import Review
+from native_crossroads_live import run_crossroads
 
 
 TITLE = Path("titles/local")
@@ -127,7 +128,8 @@ def avatar_wire_evidence(frame, prepared, area=TUTORIAL):
 
 
 async def play_pair(seats, shared, proof, review):
-    area = CROSSROADS if (shared / "crossroads-enabled.json").is_file() else TUTORIAL
+    flag = shared / "crossroads-enabled.json"
+    area = runtime.read_json(flag).get("area", CROSSROADS) if flag.is_file() else TUTORIAL
 
     def native_pawn(name):
         return isinstance(name, str) and name.startswith(f"Player_FP_C {area}.{area.split('/')[-1]}:PersistentLevel.")
@@ -210,8 +212,7 @@ async def play_pair(seats, shared, proof, review):
     if (shared / "encounter-enabled.json").is_file():
         proof["step"] = "encounter"
         await check_encounter(seats, shared, proof, review)
-    if area == CROSSROADS:
-        from native_crossroads_live import run_crossroads
+    if area in (CROSSROADS, OBSERVATORY):
         proof["step"] = "crossroads"
         await run_crossroads(seats, shared, proof, review)
     proof["step"] = "complete"
@@ -362,7 +363,9 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     if (source_checkout / "native/native_crossroads.cpp.inc").is_file():
         if dock or encounter:
             raise ValueError("Use a Dock build for --dock or --encounter")
-        runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True})
+        avatar = (source_checkout / "native/native_fresh_host_avatar.cpp.inc").read_bytes()
+        area = OBSERVATORY if OBSERVATORY.encode() in avatar else CROSSROADS
+        runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True, "area": area})
     if encounter:
         runtime.write_json(shared / "encounter-enabled.json", {"enabled": True})
     if dock or encounter:

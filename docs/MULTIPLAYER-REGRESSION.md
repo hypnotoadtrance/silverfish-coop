@@ -1,5 +1,13 @@
 # Multiplayer regression record
 
+## December 13, 2026 · Observatory
+
+Private build `be3841f` extended health and combat target updates to replicated NPCs placed by the map. The final fresh Direct IP pair saw the same Wanderer go from 200 to 176 health and target the host on both PCs. The test called the game's damage handler directly. Reactions to a thrown prop and hostility across the whole faction still need a live check.
+
+The guest's staged pipe swing reduced host health from 250 to about 226. Paired video showed the host damage flash at 48.5 seconds. This check supplies matching equipment and simulated input. Guest-selected gear, regular input, and the field reports of guest-only hits and kills remain open. The test did not trigger a party wipe.
+
+Three pairs ran, for six game launches. The first two stopped at test harness errors involving map actor names and a script import. The third completed the route after both corrections. [Observed issues](KNOWN-ISSUES.md#current-playtest-checks)
+
 ## December 12, 2026 · Crossroads
 
 **[rc-15f71b7](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261213.52601.0-rc.g15f71b7)** on Windows. We expanded the private [paired Direct IP route](VIDEO-REVIEW.md#crossroads) to start a disposable campaign directly on Crossroads. We used the same two processes for all checks in each run. The test supplies inputs and positions, can ask unused stock spawners for missing actors and checks both sides against live game state. The public ZIP omits the Crossroads test controls and recordings.

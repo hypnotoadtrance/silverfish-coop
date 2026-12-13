@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "15f71b749cd9c680075abac0be097cbd7b0f7984"
+RELEASE = "87f7523e3e3da6dd70aa804343baeea013910687"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -51,11 +51,12 @@ def git(cwd: Path, *args: str, env=None) -> str:
     return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=cwd, env=env, text=True).strip()
 
 
-def crossroads_creator() -> bytes:
+def crossroads_creator(observatory=False) -> bytes:
     # After the stock creator has written the disposable save and the guest
-    # branch has returned, select the Crossroads arrival from Observatory.
+    # branch has returned, select the requested side of the Observatory exit.
     src = subprocess.check_output(["git", "show", f"{RELEASE}:native/stock_creator.cpp"], cwd=REPO).decode()
     anchor = "        const auto destination = attempt.resolve(target);"
+    arrival = "Observitory_P" if observatory else "CrossRoads_P"
     src = replace(src, anchor, """
         const auto prepared = save::observe_creator_save(world, attempt.scope);
         auto* level = prepared ? field<U::FStrProperty>(prepared->save, STR("Level")) : nullptr;
@@ -67,20 +68,23 @@ def crossroads_creator() -> bytes:
         }
         level->SetPropertyValueInContainer(prepared->save, U::FString{STR("CrossRoads_P")});
         entrance->SetPropertyValueInContainer(prepared->save, U::FString{STR("Obsv_Etr")});
-        const auto destination = attempt.resolve("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P");""")
+        const auto destination = attempt.resolve("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P");""".replace("CrossRoads_P", arrival))
     return replace(src, "leaf(std::string_view{*destination}) != target_leaf",
-                   'leaf(std::string_view{*destination}) != "CrossRoads_P"').encode()
+                   'leaf(std::string_view{*destination}) != "' + arrival + '"').encode()
 
 
-def fixture_inputs(crossroads=False) -> dict[str, bytes]:
+def fixture_inputs(crossroads=False, observatory=False) -> dict[str, bytes]:
     files = {f"tools/silverfish/{target}": (REPO / "tests" / source).read_bytes()
              for source, target in ACTORS.items()}
     files["native/native_fresh_host_avatar.cpp.inc"] = (
         REPO / "tests/fixtures/native_fresh_host_avatar.cpp.inc").read_bytes()
     files["native/native_review_capture.cpp.inc"] = (
         REPO / "tests/fixtures/native_review_capture.cpp.inc").read_bytes()
-    if crossroads:
-        files["native/stock_creator.cpp"] = crossroads_creator()
+    if observatory:
+        avatar = "native/native_fresh_host_avatar.cpp.inc"
+        files[avatar] = files[avatar].replace(b"CrossRoads_P", b"Observitory_P")
+    if crossroads or observatory:
+        files["native/stock_creator.cpp"] = crossroads_creator(observatory)
         items = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_item.cpp"], cwd=REPO)
         contact = (REPO / "tests/fixtures/native_crossroads_host_hit.cpp.inc").read_text(encoding="utf-8-sig")
         files["native/guest_item.cpp"] = items + b"\n" + contact.encode()
@@ -329,7 +333,9 @@ def package(output: Path, source: Path, revision: str, runtime: Path, libraries:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--crossroads", action="store_true", help="Use the private Crossroads arrival")
+    maps = parser.add_mutually_exclusive_group()
+    maps.add_argument("--observatory", action="store_true", help="Check an authored Observatory NPC")
+    maps.add_argument("--crossroads", action="store_true", help="Use the private Crossroads arrival")
     parser.add_argument("--output", required=True, type=Path, help="new private build directory in project Tools")
     parser.add_argument("--cache", default=TOOLS / "NativeRC-e577883", type=Path, help="existing exact rc-99aabfe CMake cache")
     args = parser.parse_args()
@@ -337,7 +343,7 @@ def main() -> None:
     if output.parent != TOOLS or not re.fullmatch(r"[A-Za-z0-9_-]+", output.name):
         parser.error("use a new child directory of the project Tools folder")
     output.mkdir()
-    source, revision = source_overlay(output, fixture_inputs(args.crossroads))
+    source, revision = source_overlay(output, fixture_inputs(args.crossroads, args.observatory))
     runtime = output / "runtime"
     manifest = embedded_runtime_build.build(TOOLS / "EmbeddedRuntimePackageProbe/upstream", source, revision, runtime)
     print(f"Built private Python worker {revision}", flush=True)
@@ -345,6 +351,7 @@ def main() -> None:
     print("Linked private native gameplay and embedded DLLs", flush=True)
     record = package(output, source, revision, runtime, libraries)
     record["crossroads"] = args.crossroads
+    record["observatory"] = args.observatory
     record["source_checkout"] = str(source)
     report = json.dumps(record, sort_keys=True, indent=2) + "\n"
     (output / "package.json").write_text(report, encoding="utf-8")

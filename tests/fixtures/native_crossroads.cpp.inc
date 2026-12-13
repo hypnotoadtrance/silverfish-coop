@@ -26,9 +26,11 @@ struct CrossroadsScene
             }
             else if (has("NPC_") && !has("Controler") && !has("RallyPoint") &&
                      reflection::flag(actor, STR("Alive")) == true &&
-                     reflection::member<U::FByteProperty>(actor, STR("Faction")) &&
+                     (fixture_map.ends_with("Observitory_P") ?
+                         silverfish::campaign_npc::is_authored_stock_character_npc(actor) :
+                         reflection::member<U::FByteProperty>(actor, STR("Faction")) &&
                      reflection::member<U::FByteProperty>(actor, STR("Faction"))->GetPropertyValueInContainer(actor) == 8 &&
-                     !has("Bandit") && !has("WildBoar"))
+                     !has("Bandit") && !has("WildBoar")))
                 stranger = actor;
             else if (name == "Prop_AcidBottle_C_11") glass = actor;
             else if (name == "DoorLatch_BP_C_2") latch = actor;

@@ -18,7 +18,8 @@ _CASE = re.compile(r"native-title-live-pair-([a-f0-9]{8})")
 _EDITOR = "/Game/Classes/Maps/CharacterSelect_Map_P"
 def _area(pair):
     from tools.silverfish.travel import CROSSROADS
-    return CROSSROADS if (pair / "crossroads-enabled.json").is_file() else "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+    flag = pair / "crossroads-enabled.json"
+    return runtime.read_json(flag).get("area", CROSSROADS) if flag.is_file() else "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 
 
 

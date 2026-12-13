@@ -2,6 +2,7 @@
 import asyncio
 from time import monotonic
 
+from tools.silverfish.travel import OBSERVATORY
 from live_native_title_pair import read_until, runtime
 
 
@@ -135,14 +136,15 @@ async def run_crossroads(seats, shared, proof, review):
 
     async def hostility():
         initial, = await command("npc-read", ("host",))
-        assert initial.startswith("npc:"), initial
+        prefix = OBSERVATORY + ".Observitory_P:PersistentLevel." if proof.get("map") == OBSERVATORY else "npc:"
+        assert initial.startswith(prefix) and len(initial.split("|")) == 11, initial
         key = initial.split("|")[6]
         assert len(key) == 32, initial
         await command("npc-approach", ("host",))
         for _ in range(10):
             await asyncio.sleep(.4)
             status, = await command("npc-bind-" + key, ("guest",))
-            if status.startswith("npc:"):
+            if status.startswith(prefix):
                 break
         before = await command("npc-read")
         assert all(row.startswith(initial.split("|")[0] + "|") for row in before), before
@@ -151,7 +153,7 @@ async def run_crossroads(seats, shared, proof, review):
         for _ in range(7):
             await asyncio.sleep(.5)
             after = await command("npc-read")
-            if all(row.startswith("npc:") and row.split("|")[9] == before[0].split("|")[10] for row in after):
+            if all(row.startswith(prefix) and row.split("|")[9] == before[0].split("|")[10] for row in after):
                 break
         assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), after
         host, guest = (row.split("|") for row in after)
@@ -235,7 +237,10 @@ async def run_crossroads(seats, shared, proof, review):
                            *((target, lambda t=target: combat(t)) for target in ("jammer", "boar")),
                            ("reequip melee", lambda: command("pipe")),
                            ("prop impact", lambda: melee("glass"))):
-        review.mark("Crossroads / " + name)
+        observatory = proof.get("map") == OBSERVATORY
+        if observatory and name not in ("jump", "actors", "equip melee", "friendly fire", "hostility"):
+            continue
+        review.mark(("Observatory / " if observatory else "Crossroads / ") + name)
         started = monotonic()
         try:
             await scenario()

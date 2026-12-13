@@ -40,6 +40,10 @@ The isolated stock creator starts a disposable campaign in Crossroads, skipping 
 
 Read `crossroads` in `native-fresh-host-result.json` in order. Each step includes the seat, process, action, scope, reply and elapsed time. `jump_height` records peak displacement in centimeters. The test compares living boar health within one point to allow for whole-number replication. Look for at least one reduced, positive sample in `boar_health` to establish a nonfatal hit. A one-hit death only verifies the terminal state. If the first swing leaves the bottle unchanged on both sides, the guest can try once more and the report records `glass_retry`. Check `crossroads_findings` even when later checks pass. A missing actor, an occupied NPC or a blocked swing can make an encounter inconclusive. Compare the baseline, network identity and settled observations before diagnosing a regression. The fixture never sets a target's health, kill state or combat target. Wild NPCs can interfere. The video shows staged views and cannot prove damage attribution, actual keyboard input, audio or exact playback timing.
 
+### Observatory
+
+Use `--observatory` instead of `--crossroads` when building the private package. Run the paired command without Dock options. The test checks fresh admission, equipment, stacked jump, a staged guest melee hit and the combat target of a map-placed Wanderer. The initial contact is scripted. Use the paired recording to distinguish the hit flash from the brief camera movement when the test positions both players.
+
 ## Review and replay
 
 If the game exits during its final PNG write, the encoder records the incomplete filename under `interrupted`, keeps the file and checks coverage using the last complete frame.
