@@ -10,6 +10,8 @@
 #include "host_resume.hpp"
 #include "session_observation.hpp"
 #include "stock_prop_motion.hpp"
+#include "stock_footsteps.hpp"
+#include "resident_avatar_view.hpp"
 #include "world_path.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
@@ -924,6 +926,7 @@ namespace
         U::FWeakObjectPtr npc, marker;
         unsigned number{};
         int corpse_bone{-1}, corpse_bone_scan{};
+        U::FWeakObjectPtr shown_target{};
     };
 
     struct IdentityScope
@@ -1047,10 +1050,27 @@ namespace
             ? static_cast<unsigned>(rounded) : 0;
     }
 
+    // Pitch 0 is a living NPC without a player target. Reserve the next
+    // positive pitch outside the corpse range for a player target. The two
+    // unused horizontal coordinates carry exact halves of the UE player ID.
+    constexpr unsigned player_focus = 61;
+    static_assert(player_focus > corpse_anchor_limit / 2 && player_focus < 64);
+
+    std::optional<int> marker_focus(U::AActor* marker)
+    {
+        if (angle_byte(marker->K2_GetActorRotation().GetPitch()) != player_focus) return {};
+        const auto point = marker->K2_GetActorLocation();
+        const auto low = point.X(), high = point.Y();
+        if (!(low >= 0 && low <= 65535 && high >= 0 && high <= 32767) ||
+            low != std::floor(low) || high != std::floor(high)) return {};
+        return static_cast<int>(low) | (static_cast<int>(high) << 16);
+    }
+
     unsigned live_marker_health(U::AActor* marker)
     {
         const auto facing = marker->K2_GetActorRotation();
-        if (angle_byte(facing.GetPitch()) != 0) return 0;
+        const auto pitch = angle_byte(facing.GetPitch());
+        if (pitch != 0 && pitch != player_focus) return 0;
         return angle_byte(facing.GetYaw()) | (angle_byte(facing.GetRoll()) << 8);
     }
 
@@ -1068,12 +1088,51 @@ namespace
         const double value = health->GetPropertyValueInContainer(npc);
         if (!std::isfinite(value) || value <= 0. || value > 65535.) return false;
         const auto encoded = static_cast<unsigned>(std::ceil(value));
-        if (live_marker_health(marker) == encoded) return false;
-        // Living markers encode their ID in Z. The unused rotation bytes carry
-        // whole health points until the stock ragdoll uses the corpse transform.
+        auto* target = U::Cast<U::AActor>(object(npc, STR("CombatTarget")));
+        const auto focus = target ? silverfish::native_stock_footsteps::player_id(marker->GetWorld(), target)
+                                  : std::optional<int>{};
+        if (live_marker_health(marker) == encoded && marker_focus(marker) == focus) return false;
         const auto point = marker->K2_GetActorLocation();
-        return silverfish::native_actor_pose::set_location_rotation(marker, {point.X(), point.Y(), point.Z()},
-            {0., (encoded & 255u) * corpse_byte_angle, (encoded >> 8) * corpse_byte_angle});
+        const double x = focus ? (*focus & 65535) : point.X();
+        const double y = focus ? (*focus >> 16) : point.Y();
+        return silverfish::native_actor_pose::set_location_rotation(marker, {x, y, point.Z()},
+            {focus ? player_focus * corpse_byte_angle : 0., (encoded & 255u) * corpse_byte_angle,
+             (encoded >> 8) * corpse_byte_angle});
+    }
+
+    void present_live_marker(IdentityBinding& binding, U::AActor* marker, U::UObject* actor, U::UWorld* world)
+    {
+        // A client can already have predicted further hits. A delayed update
+        // must never heal that damage, kill an NPC or wake a dead replica.
+        if (!bool_field(actor, STR("Alive"), true)) return;
+        const auto ceiling = live_marker_health(marker);
+        if (!ceiling) return;
+        auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+        const double current = health ? health->GetPropertyValueInContainer(actor) : 0.;
+        if (std::isfinite(current) && current > ceiling) health->SetPropertyValueInContainer(actor, double(ceiling));
+
+        const auto focus = marker_focus(marker);
+        if (!focus && !binding.shown_target.Get()) return;
+        auto* property = field<U::FObjectProperty>(actor, STR("CombatTarget"));
+        if (!property || property->GetArrayDim() != 1) return;
+        auto* slot = property->ContainerPtrToValuePtr<void>(actor);
+        auto* previous = property->GetObjectPropertyValue(slot);
+        U::AActor* target{};
+        if (focus)
+        {
+            auto* viewer = U::Cast<U::AActor>(identities.viewer.Get());
+            if (silverfish::native_stock_footsteps::player_id(world, viewer) == focus) target = viewer;
+            else if (const auto rig = silverfish::resident_avatar_view::components(world, *focus))
+                target = rig->pawn;
+            auto* type = property->GetPropertyClass().Get();
+            if (!target || !type || !target->IsA(type) ||
+                silverfish::native_stock_footsteps::player_id(world, target) != focus) return;
+        }
+        // Only clear a target previously projected by this binding. Leave
+        // the replica AI disabled and never start an attack on the client.
+        if (previous != target && (target || previous == binding.shown_target.Get()))
+            property->SetObjectPropertyValue(slot, target);
+        binding.shown_target = U::FWeakObjectPtr{target};
     }
 
     bool binding_live(const IdentityBinding& binding, U::UWorld* world)
@@ -1262,7 +1321,7 @@ namespace
         const auto baseline = needs_baseline ? live_marker_health(marker) : 0;
         // The identity location can replicate before the health rotation. Keep
         // the marker in the retry queue until a living zero-health replica can
-        // be seeded. Positive health and stock corpses keep their own state.
+        // be seeded. Later snapshots only lower positive health on live replicas.
         if (needs_baseline && !baseline) return false;
         if (!bind_identity(npc, marker, number, world)) return false;
         if (needs_baseline) health->SetPropertyValueInContainer(npc, static_cast<double>(baseline));
@@ -1334,7 +1393,12 @@ namespace
             {
                 const auto facing = marker->K2_GetActorRotation();
                 const auto bone = corpse_pitch_index(facing);
-                if (bone < 0 || marker_number(marker) != binding.number) continue;
+                if (marker_number(marker) != binding.number) continue;
+                if (bone < 0)
+                {
+                    present_live_marker(binding, marker, actor, active.world);
+                    continue;
+                }
                 auto point = marker->K2_GetActorLocation();
                 (void)corpses::present_corpse_anchor(actor, active.world, identities.viewer.Get(),
                     {bone, {point.X(), point.Y(), point.Z()}});
