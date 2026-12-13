@@ -1,5 +1,6 @@
 #include "host_guest_save.hpp"
 #include "guest_consumable.hpp"
+#include "guest_regen.hpp"
 #include "stock_guest_profile.hpp"
 #include "host_resume.hpp"
 #include "stock_board_contract.hpp"
@@ -28,6 +29,19 @@ namespace
     namespace save = silverfish::native_save_scope;
     namespace session = silverfish::session_observation;
     namespace title = silverfish::native_title_entry;
+
+    // The server creates the remote pawn on the host save, before it knows
+    // which character joined. Re-evaluate movement once its own passives are
+    // visible to the stock calculation, or prediction uses a different jump.
+    void refresh_bound_jump(U::UObject* pawn, U::UObject* detached, U::UObject* stock)
+    {
+        if (!silverfish::native_guest_regen::qualifies_detached_guest(pawn, detached, stock)) return;
+        auto* calculate = pawn->GetFunctionByNameInChain(U::FName{STR("Calc_JumpVelocity"), U::FNAME_Find});
+        if (!calculate || calculate->GetOuterPrivate() != pawn->GetClassPrivate() ||
+            calculate->GetNumParms() || calculate->GetParmsSize() || calculate->GetReturnProperty() ||
+            calculate->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
+        pawn->ProcessEvent(calculate, nullptr);
+    }
 
     struct Frame
     {
@@ -390,6 +404,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     prior->downed = downed;
     if (!request.generation.empty()) campaign->generation_owners.try_emplace(std::string{request.generation}, character);
     silverfish::native_guest_consumable::expire_detached_timed_effects(detached, stock);
+    if (!downed) refresh_bound_jump(pawn, detached, stock);
     prior->disguise_pending = !silverfish::stock_reputation::refresh_disguise(roster.world, pawn, detached, stock);
     return {detached, {}, rebound, !prior->loaded_slot.empty(), summary->backpack, summary->equipment, true};
 }
