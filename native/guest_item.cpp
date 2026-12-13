@@ -2185,7 +2185,7 @@ namespace
     }
 
     std::string_view apply_resident_contact(const Context& context, Unreal::UClass* projectile, std::string_view identity,
-        const AimVector& impact, const AimVector& velocity, std::string_view bone, bool guest_defeat)
+        const AimVector& impact, const AimVector& velocity, std::string_view bone, bool guest_defeat, double guest_loss)
     {
         const auto bounded = [](const AimVector& values) {
             return std::ranges::all_of(values, [](double value) {
@@ -2261,7 +2261,7 @@ namespace
         auto* health = field<Unreal::FDoubleProperty>(owner, player ? STR("PlayerHealth") : STR("Health"));
         const double before = health ? health->GetPropertyValueInContainer(owner) : 0.0;
         if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
-        if ((player || environment_damage) && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
+        if ((player || environment_damage) && (!bone.empty() || guest_defeat || guest_loss > 0.)) return "native_weapon_contact_bone_unavailable";
         const auto* stock_damage = player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
             : environment_damage;
         ResidentDamageCall call;
@@ -2311,6 +2311,18 @@ namespace
         if (!player && !environment_damage)
         {
             if (boolean(remaining, STR("Alive"), false)) return "defeated";
+            // The same contact can roll different damage on the two machines.
+            // Keep stock reactions and credit. Apply only any missing loss to
+            // the pre-contact baseline, preserving intervening players' hits.
+            if (guest_loss > 0. && after > before - guest_loss)
+            {
+                if (guest_loss >= before) guest_defeat = true;
+                else
+                {
+                    after = before - guest_loss;
+                    health->SetPropertyValueInContainer(remaining, after);
+                }
+            }
             if (guest_defeat || after <= 0.0)
             {
                 // DealDamage can report lethal Health before the stock death
@@ -6895,12 +6907,12 @@ bool silverfish::native_guest_item::valid_resident_projectile_bone(std::string_v
 
 std::string_view silverfish::native_guest_item::apply_detached_shot_contact(Unreal::UObject* pawn, Unreal::UObject* save,
     Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity,
-    std::string_view bone, bool guest_defeat)
+    std::string_view bone, bool guest_defeat, double guest_loss)
 {
     Context context;
     if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !bind_detached_owner(context, pawn, save).empty())
         return "native_weapon_contact_owner_unavailable";
-    return apply_resident_contact(context, projectile, actor, impact, velocity, bone, guest_defeat);
+    return apply_resident_contact(context, projectile, actor, impact, velocity, bone, guest_defeat, guest_loss);
 }
 
 silverfish::native_guest_item::LockpickAccounting silverfish::native_guest_item::settle_detached_lockpick(

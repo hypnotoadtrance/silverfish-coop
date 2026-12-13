@@ -478,10 +478,10 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spawned_hit.target, f"{SESSION}@{EPOCH}@2@{SPAWNED_CONTACT}")
         for invalid_id in ("npc:0", "npc:0001", "npc:65536", "npc:2.5", "npc:-3", "npc:forty"):
             self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, invalid_id))))
-        for details in ("|Spine1", "|-|12,-5", "|Spine1|12,-5"):
+        for details in ("|Spine1", "|-|12,5", "|-|12,-5", "|Spine1|12,-5"):
             body = SPAWNED_CONTACT + details
             self.assertEqual(combat.parse_input(wire(combat.CONTACT, 2, body)).target, f"{SESSION}@{EPOCH}@2@{body}")
-        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|12,5")))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|5,12")))
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
         streamed = "/Coop-Pack/Maps/Coop-Dock-Wing_Instance3.Dock-Wing:PersistentLevel.Worker-"
@@ -759,6 +759,17 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         for bone in ("", "-", "nOnE", "A" * 128, "spine\n1", "spine\t1", "spine;1", "spine|1", "spine@1", "é"):
             self.assertIsNone(combat.parse_input(wire(f"{CONTACT}|{bone}")))
         self.assertIsNone(combat.parse_input(wire(PLAYER_CONTACT + "|Spine1")))
+
+    def test_spawned_npc_contact_preserves_live_damage_without_allowing_healing(self):
+        for bone in ("-", "Spine1"):
+            payload = f"{SPAWNED_CONTACT}|{bone}|350,230.45180723"
+            self.assertEqual(combat.parse_body(combat.CONTACT, payload, 2)[-2:], (bone, "350,230.45180723"))
+        for target in (CONTACT, PLAYER_CONTACT, SPAWNED_CONTACT.replace("npc:", "runtime:")):
+            with self.assertRaises(ValueError):
+                combat.parse_body(combat.CONTACT, target + "|-|350,230", 2)
+        for values in ("1,1", "1,2", "0,2", "10000001,1", "1,nan"):
+            with self.assertRaises(ValueError):
+                combat.parse_body(combat.CONTACT, SPAWNED_CONTACT + "|-|" + values, 2)
 
     def test_projectile_defeat_requires_a_bounded_npc_health_crossing(self):
         original = combat.parse_body(combat.CONTACT, CONTACT, 2)

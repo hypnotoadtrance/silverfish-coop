@@ -389,8 +389,9 @@ def _parse_contact_geometry(body: str) -> tuple:
     if len(details) == 2:
         health = details[1].split(",")
         if (len(health) != 2 or not all(_POINT.fullmatch(value) for value in health)
-                or not (0 < float(health[0]) <= 1e7 and -1e7 <= float(health[1]) <= 0)):
-            raise ValueError("Invalid native projectile defeat")
+                or not (0 < float(health[0]) <= 1e7 and -1e7 <= float(health[1]) < float(health[0]))
+                or (float(health[1]) > 0 and not actor.startswith("npc:"))):
+            raise ValueError("Invalid native NPC health change")
     point, motion = location.split(","), velocity.split(",")
     if ((actor_package(actor) is None and not (player or dynamic)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7

@@ -7903,6 +7903,7 @@ namespace
         std::string_view actor, bone;
         silverfish::native_guest_item::ShotVector impact, velocity;
         bool guest_defeat{};
+        double guest_loss{};
     };
 
     std::optional<ResidentContactGeometry> parse_resident_contact_geometry(std::string_view body)
@@ -7910,28 +7911,34 @@ namespace
         namespace items = silverfish::native_guest_item;
         std::string_view bone;
         bool guest_defeat = false;
+        double guest_loss{};
         if (const auto result = split_fixed_fields<5>(body, '|'))
         {
             const auto health = split_fixed_fields<2>(result->back(), ',');
             const auto before = health ? title_number<double>((*health)[0]) : std::nullopt;
             const auto after = health ? title_number<double>((*health)[1]) : std::nullopt;
-            if (!before || !after || !(*before > 0 && *before <= 1.0e7 && *after >= -1.0e7 && *after <= 0) ||
+            if (!before || !after || !(*before > 0 && *before <= 1.0e7 && *after >= -1.0e7 && *after < *before) ||
                 (*result)[0].starts_with("player:")) return std::nullopt;
-            guest_defeat = true;
+            guest_defeat = *after <= 0.;
+            if (!guest_defeat)
+            {
+                if (!(*result)[0].starts_with("npc:")) return std::nullopt;
+                guest_loss = *before - *after;
+            }
             body.remove_suffix(result->back().size() + 1);
         }
         if (const auto skeletal = split_fixed_fields<4>(body, '|'))
         {
             bone = skeletal->back();
             body.remove_suffix(bone.size() + 1);
-            if (guest_defeat && bone == "-") bone = {};
+            if ((guest_defeat || guest_loss > 0.) && bone == "-") bone = {};
             else if (!items::valid_resident_projectile_bone(bone)) return std::nullopt;
         }
         const auto fields = split_fixed_fields<3>(body, '|');
         if (!fields || (*fields)[0].empty()) return std::nullopt;
         const auto impact = parse_shot_vector((*fields)[1]), velocity = parse_shot_vector((*fields)[2]);
         if (!impact || !velocity) return std::nullopt;
-        return ResidentContactGeometry{(*fields)[0], bone, *impact, *velocity, guest_defeat};
+        return ResidentContactGeometry{(*fields)[0], bone, *impact, *velocity, guest_defeat, guest_loss};
     }
 
     template <typename Apply>
@@ -8096,7 +8103,7 @@ namespace
         return settle_resident_contact_batch(*unfinished, count, pellets, [&](std::size_t index) {
             const auto& contact = contacts[index];
             return items::apply_detached_shot_contact(guest.pawn, guest.save, projectile,
-                contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat);
+                contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat, contact.guest_loss);
         });
     }
 

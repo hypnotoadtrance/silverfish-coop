@@ -1501,7 +1501,7 @@ namespace
     constexpr double maximum_contact_health = 10'000'000.0;
     using ShotVector = silverfish::native_guest_item::ShotVector;
 
-    struct FatalNpcOutcome
+    struct NpcHealthOutcome
     {
         double before, after;
     };
@@ -1518,7 +1518,7 @@ namespace
         std::optional<UnresolvedImpactTarget> unresolved;
         ShotVector point, velocity;
         std::string bone;
-        std::optional<FatalNpcOutcome> fatal;
+        std::optional<NpcHealthOutcome> outcome;
     };
 
     struct DeferredImpact
@@ -1685,10 +1685,14 @@ namespace
         return std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]);
     }
 
-    void append_fatal_npc_outcome(std::string& body, bool has_bone, const FatalNpcOutcome& outcome)
+    void append_npc_outcome(std::string& body, bool has_bone, const NpcHealthOutcome& outcome)
     {
         const auto before = std::format("{:.8f}", outcome.before);
         if (before == "0.00000000") return;
+        // Only replicated NPCs have a stable shared identity for live health
+        // deltas. Keep the existing terminal receipt on placed targets.
+        if (outcome.after > 0. && (body.find("|npc:") == body.npos || outcome.after < 1.e-8 ||
+                                  outcome.before - outcome.after < 1.e-8)) return;
         if (!has_bone) body.append("|-");
         body.append(std::format("|{},{:.8f}", before, outcome.after));
     }
@@ -1715,7 +1719,7 @@ namespace
         auto body = std::format("{}|{}|{}{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
             shot, shot_guid(guid), prefix, impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
         if (!impact.bone.empty()) body.append("|").append(impact.bone);
-        if (impact.fatal) append_fatal_npc_outcome(body, !impact.bone.empty(), *impact.fatal);
+        if (impact.outcome) append_npc_outcome(body, !impact.bone.empty(), *impact.outcome);
         if (body.size() > silverfish::native_guest_item::resident_contact_body_limit) return 0;
         const auto pellet_offset = pellet ? body.find('#') : 0;
         resident_shots.records.push_back({++resident_shot_sequence, std::move(body), WeaponRecordKind::contact, 0,
@@ -2382,20 +2386,21 @@ namespace
         // The character damage graph writes Health and signals the death graph
         // separately. Exact last-attacker credit and a depleted Health prove
         // this hit even before the death graph clears Alive.
-        if (sample.npc.checks_kill_credit ? after > 0. : alive->GetPropertyValueInContainer(target)) return;
+        const bool dead = sample.npc.checks_kill_credit ? after <= 0. : !alive->GetPropertyValueInContainer(target);
+        if (!dead && (after <= 0. || after >= sample.npc.before)) return;
 
-        // Some stock machines flip Alive inside Die without subtracting the lethal hit from Health.
-        const FatalNpcOutcome outcome{sample.npc.before, after > 0. ? 0. : after};
+        // Stock machines can flip Alive without subtracting the lethal hit.
+        const NpcHealthOutcome outcome{sample.npc.before, dead && after > 0. ? 0. : after};
         if (sample.report)
         {
             auto& records = resident_shots.records;
             const auto record = std::ranges::find(records, sample.report, &ShotRecord::sequence);
             if (record != records.end() && record->kind == WeaponRecordKind::contact && !record->frozen)
-                append_fatal_npc_outcome(record->body, sample.has_bone, outcome);
+                append_npc_outcome(record->body, sample.has_bone, outcome);
             else
             {
                 const auto deferred = std::ranges::find(resident_shots.awaiting_target, sample.report, &DeferredImpact::capture);
-                if (deferred != resident_shots.awaiting_target.end()) deferred->impact.fatal = outcome;
+                if (deferred != resident_shots.awaiting_target.end()) deferred->impact.outcome = outcome;
             }
         }
         else if (auto& active = resident_shots.active; active)
@@ -2403,7 +2408,7 @@ namespace
             const auto birth = std::ranges::find_if(active->projectiles, [projectile](const auto& entry) {
                 return entry.actor.GetEvenIfUnreachable() == projectile;
             });
-            if (birth != active->projectiles.end() && birth->impact) birth->impact->fatal = outcome;
+            if (birth != active->projectiles.end() && birth->impact) birth->impact->outcome = outcome;
         }
     }
 
