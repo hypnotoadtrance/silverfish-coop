@@ -441,6 +441,20 @@ class HostWipe:
         return await bridge.command(HOST, *visit, owner, pawn, identifier, verb, argument,
                                     timeout=1.5, update_status=False)
 
+    def progress(self):
+        # Local diagnostic only. Do not send inventory contents or owner IDs.
+        draft = self.draft
+        if not draft:
+            return None
+        travel = self.travel
+        return dict(seats=len(draft.members), captured=len(draft.manifests),
+                    chooser_shown=self.shown, confirmed=len(draft.choices),
+                    host_confirmed="host" in draft.choices, plans=len(draft.plans),
+                    prepared=len(draft.prepared), committing=draft.committing,
+                    cross_map=travel is not None, departures=len(travel.confirmed) if travel else 0,
+                    arrivals=len(self.arrived), recovered=self.recovery is not None,
+                    last_error=self.last_error)
+
     def signature(self):
         if not self.draft:
             return None
@@ -722,6 +736,7 @@ class HostWipe:
             game_wipe.get(field, {}).pop(owner, None)
 
     def reset(self):
+        self.last_error = None
         self.draft = self.recovery = self.travel = None
         self.shown = self.ack_pending = False
         self.arrived.clear()

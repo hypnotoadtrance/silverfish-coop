@@ -461,6 +461,23 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 combat.parse_body(combat.MELEE, body.replace("runtime:65535", invalid), 1)
 
+    def test_live_report_status_shows_first_blocked_action_without_payload(self):
+        queue = layout.GuestPersonalActions()
+        self.assertIsNone(queue.progress())
+        scope = SESSION, EPOCH, OWNER, AREA, PAWN
+        contact = combat.MeleeContactInput(scope, 1, MELEE_CONTACT)
+        queue.pending.append(contact)
+        self.assertIsNone(queue.progress()["wait_seconds"])
+        self.assertFalse(queue._attempts)
+        attempt = queue._attempt(contact)
+        attempt.reason = "native_melee_contact_owner_unavailable"
+        attempt.deferred = True
+        state = queue.progress()
+        self.assertEqual((state["first"], state["sequence"], state["reason"]),
+                         (contact.action, 1, attempt.reason))
+        self.assertTrue(state["deferred"])
+        self.assertNotIn(MELEE_CONTACT, str(state))
+
     def test_two_stock_events_use_the_same_scoped_fifo(self):
         def wire(action, sequence, payload):
             fields = action, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, str(sequence), payload

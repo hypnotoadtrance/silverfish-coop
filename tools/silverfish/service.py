@@ -6845,6 +6845,7 @@ class Host:
         self.control.status(active=not self.stopping, role="host", state="hosting", game=self.last_game,
                             endpoint={"address": self.bind, "port": self.port},
                             campaign=self.store.status(), gameplay=self.public_gameplay(),
+                            wipe_progress=self.resident_wipe.progress(),
                             zone_epoch=self.zone_epoch, awaiting_zone_guest=self.awaiting_zone_guest,
                             link_connected=linked,
                             native_inventory_checkpoint_pending=(self.pending_host_save is not None
@@ -11624,6 +11625,7 @@ class Client:
                             local_bridge="memory" if self.bridge.local_bridge is not None else "file",
                             character_id=self.invite["character_id"], host_session=self.host_session,
                             game=self.last_game, gameplay=self.gameplay, gameplay_fresh=fresh,
+                            personal_reports=self.guest_personal_actions.progress(),
                             zone_epoch=self.zone_epoch)
 
 

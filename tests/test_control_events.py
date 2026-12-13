@@ -47,6 +47,23 @@ class ControlEventTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private session arguments", (run / "status.json").read_text())
             self.assertFalse((run / "events.jsonl").exists())
 
+    async def test_explicit_status_reports_retained_fault_before_forced_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            with Control(run, resident=True) as control:
+                control.status(active=True, role="host", state="hosting")
+                before = (run / "status.json").read_bytes()
+                control.event("native_resident_wipe_deferred", retain_fault=True, reason="partition")
+                for _ in range(100):
+                    control.event("gameplay")
+                requested = asyncio.create_task(submit(run, "status-current"))
+                await asyncio.sleep(0)
+                self.assertEqual(list(control.requests()), [])
+                snapshot = (await requested)["status"]
+                self.assertEqual(snapshot["recent_faults"][0]["reason"], "partition")
+                self.assertNotIn("recent_faults", status(run))
+                self.assertEqual((run / "status.json").read_bytes(), before)
+
     async def test_resident_gameplay_events_wait_in_memory_until_requested(self):
         with tempfile.TemporaryDirectory() as folder:
             run = Path(folder)

@@ -53,6 +53,24 @@ class WipeDraftTests(unittest.TestCase):
         self.draft.prepare(NEAR, (GUEST_ITEM,))
         self.assertTrue(self.draft.can_commit)
 
+    def test_live_progress_tracks_actual_confirmations_without_item_details(self):
+        host = wipe.HostWipe()
+        self.assertIsNone(host.progress())
+        host.draft = self.draft
+        self.draft.confirm("host", OPERATION, (HOST_ITEM,))
+        progress = host.progress()
+        self.assertTrue(progress["host_confirmed"])
+        self.assertEqual((progress["confirmed"], progress["seats"]), (1, 2))
+        self.draft.confirm(NEAR, SESSION, (GUEST_ITEM,))
+        host.last_error = "native_wipe_partition_mismatch"
+        self.assertEqual(host.progress()["confirmed"], 2)
+        self.assertEqual(host.progress()["last_error"], host.last_error)
+        for sensitive in (HOST_ITEM, GUEST_ITEM, NEAR):
+            self.assertNotIn(sensitive, str(host.progress()))
+        host.reset()
+        self.assertIsNone(host.progress())
+        self.assertIsNone(host.last_error)
+
     def test_final_guest_preparation_changes_the_departure_notice(self):
         host = wipe.HostWipe()
         host.draft = self.draft

@@ -380,6 +380,16 @@ class GuestPersonalActions:
         self.health_after = 0
         self.last_vitals_use = 0
 
+    def progress(self):
+        if not self.pending:
+            return None
+        first = self.pending[0]
+        attempt = self._attempts.get(first)
+        return dict(count=len(self.pending), first=first.action, sequence=first.sequence,
+                    running=self._running.action if self._running else None,
+                    wait_seconds=round(time.monotonic() - attempt.queued_at, 1) if attempt else None,
+                    deferred=bool(attempt and attempt.deferred), reason=attempt.reason if attempt else None)
+
     @staticmethod
     def current_scope(client):
         game = client.last_game
