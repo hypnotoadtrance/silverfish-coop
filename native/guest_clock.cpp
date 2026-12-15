@@ -55,6 +55,8 @@ namespace
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C:ExecuteUbergraph_Time_Location_Header_Widget");
     constexpr auto tick_path =
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C:Tick");
+    constexpr auto title_date_path =
+        STR("/Game/Classes/GUI/LevelTitle_Widget.LevelTitle_Widget_C:Get_TextBlock_Date_Text");
     constexpr auto time_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GetCanonicalTime");
     constexpr auto owner_path = STR("/Script/UMG.Widget:GetOwningPlayer");
     constexpr auto timespan_path = STR("/Script/CoreUObject.Timespan");
@@ -364,15 +366,37 @@ namespace
         auto* parent = frame.PreviousFrame();
         auto* tick = parent ? parent->PreviousFrame() : nullptr;
         auto* widget = parent ? parent->Object() : nullptr;
-        if (!parent || parent->Node() != scope.schema.graph || !tick || tick->Node() != scope.schema.tick ||
-            tick->Object() != widget || !parent->Locals() ||
-            scope.schema.entry->GetPropertyValueInContainer(parent->Locals()) != 10 ||
-            !active() || !scope.schema.widget_matches(scope.seat, widget)) return;
+        if (!parent || !parent->Locals()) return;
+        auto* display = scope.schema.display;
+        const bool header = parent->Node() == scope.schema.graph;
+        if (header)
+        {
+            if (!tick || tick->Node() != scope.schema.tick || tick->Object() != widget ||
+                scope.schema.entry->GetPropertyValueInContainer(parent->Locals()) != 10 ||
+                !active() || !scope.schema.widget_matches(scope.seat, widget)) return;
+        }
+        else
+        {
+            // The arrival banner reads canonical time in a separate text binding.
+            // Project only that invocation's local Timespan, never the guest save.
+            auto* binding = parent->Node();
+            if (!scope.ordinary || !binding || !live(widget) ||
+                binding->GetOuterPrivate() != widget->GetClassPrivate() ||
+                binding != find<U::UFunction>(title_date_path) ||
+                widget->GetWorld() != scope.seat.world.Get() || !active()) return;
+            U::UObject* owner{};
+            widget->ProcessEvent(scope.schema.owning_player, &owner);
+            if (!owner || owner != scope.seat.controller.Get()) return;
+            display = field<U::FStructProperty>(binding, STR("CallFunc_GetCanonicalTime_TimeSpan"));
+            if (!display || display->HasAnyPropertyFlags(U::CPF_Parm) ||
+                display->GetStruct().Get() != scope.schema.output->GetStruct().Get() ||
+                display->GetSize() != sizeof(std::int64_t)) return;
+        }
 
         auto* parameter = frame.OutParms();
         if (!parameter || parameter->Property != scope.schema.output || !parameter->PropAddr || parameter->NextOutParm)
             return;
-        auto* destination = scope.schema.display->ContainerPtrToValuePtr<void>(parent->Locals());
+        auto* destination = display->ContainerPtrToValuePtr<void>(parent->Locals());
         auto* saved = scope.schema.saved_time->ContainerPtrToValuePtr<void>(scope.seat.save.Get());
         if (parameter->PropAddr != destination || destination == saved) return;
         const auto original = ticks(saved);
@@ -381,7 +405,7 @@ namespace
         std::memcpy(destination, &replacement, sizeof(replacement));
         if (ticks(saved) != original || ticks(destination) != replacement) return;
         scope.original = original / ticks_per_ms;
-        scope.last_widget = widget;
+        if (header) scope.last_widget = widget;
         if (scope.hits < max_samples) ++scope.hits;
     }
 
