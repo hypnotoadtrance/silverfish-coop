@@ -1,7 +1,5 @@
 #include "session_exit_input.hpp"
 #include "campaign_escape.hpp"
-#include <Unreal/Property/FSoftObjectProperty.hpp>
-#include <Unreal/SoftObjectPtr.hpp>
 #include "interaction_input.hpp"
 #include "title_surface.hpp"
 #include "world_path.hpp"
@@ -774,7 +772,7 @@ namespace
         return pause;
     }
 
-    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function, bool party_press, void* args)
+    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function, bool party_press, U::FFrame* frame)
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw() ||
             !function) return;
@@ -793,19 +791,17 @@ namespace
             return;
         }
         const auto name = function->GetFName();
-        // The last page of the stock escape screen requests a solo title
-        // load. Route only that request through the current co-op exit lease.
-        // Earlier pages and ordinary zone travel must never count as consent.
-        if (name == travel_event && args && native_scene && widget == native_scene->seat.instance.Get() &&
-            function == script(instance_path, STR("Prep_OpenNextLevel")) &&
-            silverfish::campaign_escape::state(native_scene->seat.controller.Get()) ==
-                silverfish::campaign_escape::Menu::escaped)
+        // Only a title transition requested by the stock ending graph belongs
+        // to the escape flow. Its stack may already have been cleared when
+        // the fade finishes. Use the actual calling widget and the bound seat.
+        if (name == travel_event)
         {
-            auto* level = silverfish::weather_reflection::field<U::FSoftObjectProperty>(function, STR("Level"));
-            if (!level || !level->HasAnyPropertyFlags(U::CPF_Parm) || level->GetOffset_Internal() != 0 ||
-                level->GetSize() != sizeof(U::FSoftObjectPtr)) return;
-            const auto asset = level->ContainerPtrToValuePtr<U::FSoftObjectPtr>(args)->ToSoftObjectPath().GetAssetPathString();
-            if (RC::StringViewType{*asset} != STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P")) return;
+            if (!frame || !native_scene || widget != native_scene->seat.instance.Get() ||
+                function != script(instance_path, STR("Prep_OpenNextLevel"))) return;
+            auto* caller = frame->PreviousFrame();
+            auto* ending = caller ? caller->Object() : nullptr;
+            if (!exact(ending, silverfish::campaign_escape::screen) ||
+                ending->GetWorld() != native_scene->seat.world.Get()) return;
             const auto lease = read_lease();
             if (!lease || lease->native_scene != native_scene->identity.native_scene ||
                 !native_scene->seat.current(*lease) || serial >= max_serial) return;
@@ -1007,12 +1003,12 @@ namespace silverfish::native_session_exit_input
         quit_event = U::FName{quit_name, U::FNAME_Add};
         save_event = U::FName{save_name, U::FNAME_Add};
         hooks[0] = Hooks::RegisterProcessEventPreCallback(
-            [](Iteration& call, U::UObject* widget, U::UFunction* function, void* args) {
-                intercept(call, widget, function, true, args);
+            [](Iteration& call, U::UObject* widget, U::UFunction* function, void*) {
+                intercept(call, widget, function, true, nullptr);
             }, {false, false, owner, STR("Route exact stock Pause exit input")});
         hooks[1] = Hooks::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* widget, U::FFrame& frame, void*) {
-                if (widget == frame.Object()) intercept(call, widget, frame.Node(), false, frame.Locals());
+                if (widget == frame.Object()) intercept(call, widget, frame.Node(), false, &frame);
             }, {false, false, owner, STR("Route exact Blueprint Pause exit input")});
         hooks[2] = Hooks::RegisterEngineTickPreCallback(
             [](Iteration&, U::UEngine*, float, bool) { tick(); },
