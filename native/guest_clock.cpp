@@ -55,8 +55,6 @@ namespace
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C:ExecuteUbergraph_Time_Location_Header_Widget");
     constexpr auto tick_path =
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C:Tick");
-    constexpr auto title_date_path =
-        STR("/Game/Classes/GUI/LevelTitle_Widget.LevelTitle_Widget_C:Get_TextBlock_Date_Text");
     constexpr auto time_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GetCanonicalTime");
     constexpr auto owner_path = STR("/Script/UMG.Widget:GetOwningPlayer");
     constexpr auto timespan_path = STR("/Script/CoreUObject.Timespan");
@@ -277,6 +275,8 @@ namespace
         U::FWeakObjectPtr last_widget{};
         std::string epoch, map, pawn;
         bool ordinary{};
+        Clock::time_point banner_until{}, next_banner{};
+        std::int64_t banner_minute{-1};
     } scope;
 
     std::atomic<std::uint64_t> generation{1};
@@ -366,37 +366,15 @@ namespace
         auto* parent = frame.PreviousFrame();
         auto* tick = parent ? parent->PreviousFrame() : nullptr;
         auto* widget = parent ? parent->Object() : nullptr;
-        if (!parent || !parent->Locals()) return;
-        auto* display = scope.schema.display;
-        const bool header = parent->Node() == scope.schema.graph;
-        if (header)
-        {
-            if (!tick || tick->Node() != scope.schema.tick || tick->Object() != widget ||
-                scope.schema.entry->GetPropertyValueInContainer(parent->Locals()) != 10 ||
-                !active() || !scope.schema.widget_matches(scope.seat, widget)) return;
-        }
-        else
-        {
-            // The arrival banner reads canonical time in a separate text binding.
-            // Project only that invocation's local Timespan, never the guest save.
-            auto* binding = parent->Node();
-            if (!scope.ordinary || !binding || !live(widget) ||
-                binding->GetOuterPrivate() != widget->GetClassPrivate() ||
-                binding != find<U::UFunction>(title_date_path) ||
-                widget->GetWorld() != scope.seat.world.Get() || !active()) return;
-            U::UObject* owner{};
-            widget->ProcessEvent(scope.schema.owning_player, &owner);
-            if (!owner || owner != scope.seat.controller.Get()) return;
-            display = field<U::FStructProperty>(binding, STR("CallFunc_GetCanonicalTime_TimeSpan"));
-            if (!display || display->HasAnyPropertyFlags(U::CPF_Parm) ||
-                display->GetStruct().Get() != scope.schema.output->GetStruct().Get() ||
-                display->GetSize() != sizeof(std::int64_t)) return;
-        }
+        if (!parent || parent->Node() != scope.schema.graph || !tick || tick->Node() != scope.schema.tick ||
+            tick->Object() != widget || !parent->Locals() ||
+            scope.schema.entry->GetPropertyValueInContainer(parent->Locals()) != 10 ||
+            !active() || !scope.schema.widget_matches(scope.seat, widget)) return;
 
         auto* parameter = frame.OutParms();
         if (!parameter || parameter->Property != scope.schema.output || !parameter->PropAddr || parameter->NextOutParm)
             return;
-        auto* destination = display->ContainerPtrToValuePtr<void>(parent->Locals());
+        auto* destination = scope.schema.display->ContainerPtrToValuePtr<void>(parent->Locals());
         auto* saved = scope.schema.saved_time->ContainerPtrToValuePtr<void>(scope.seat.save.Get());
         if (parameter->PropAddr != destination || destination == saved) return;
         const auto original = ticks(saved);
@@ -405,7 +383,7 @@ namespace
         std::memcpy(destination, &replacement, sizeof(replacement));
         if (ticks(saved) != original || ticks(destination) != replacement) return;
         scope.original = original / ticks_per_ms;
-        if (header) scope.last_widget = widget;
+        scope.last_widget = widget;
         if (scope.hits < max_samples) ++scope.hits;
     }
 
@@ -574,7 +552,7 @@ namespace
         return result(lua, refusal.empty(), refusal.empty() ? "stock_widget_tick_verified" : refusal);
     }
 
-    bool native_fixture_call(U::UFunction* function, std::size_t parameters, std::size_t size)
+    bool native_call(U::UFunction* function, std::size_t parameters, std::size_t size)
     {
         return live(function) && function->GetNumParms() == parameters && function->GetParmsSize() == size &&
             function->HasAnyFunctionFlags(U::FUNC_Native) && !function->HasAnyFunctionFlags(U::FUNC_Net);
@@ -602,7 +580,7 @@ namespace
         auto* kind = field<U::FClassProperty>(create, STR("WidgetType"));
         auto* output = field<U::FObjectProperty>(create, STR("ReturnValue"));
         if (!library || !library->HasAnyFlags(U::RF_ClassDefaultObject) || !base || !scope.schema.widget->IsChildOf(base) ||
-            !native_fixture_call(create, 4, sizeof(CreateArgs)) || create->GetOuterPrivate() != library->GetClassPrivate() ||
+            !native_call(create, 4, sizeof(CreateArgs)) || create->GetOuterPrivate() != library->GetClassPrivate() ||
             !create->HasAnyFunctionFlags(U::FUNC_Static) ||
             !object_parameter(field<U::FObjectProperty>(create, STR("WorldContextObject")),
                 find<U::UClass>(STR("/Script/CoreUObject.Object")), offsetof(CreateArgs, context)) ||
@@ -621,7 +599,7 @@ namespace
         auto* function = find<U::UFunction>(STR("/Script/UMG.Widget:IsInViewport"));
         auto* output = function ? U::CastField<U::FBoolProperty>(function->GetReturnProperty()) : nullptr;
         const auto* type = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
-        if (!live(widget) || !type || !widget->IsA(type) || !native_fixture_call(function, 1, 1) ||
+        if (!live(widget) || !type || !widget->IsA(type) || !native_call(function, 1, 1) ||
             !output || output->GetArrayDim() != 1 || output->GetOffset_Internal() != 0 ||
             !output->IsNativeBool() || output->GetByteOffset() != 0) return false;
         std::uint8_t result{};
@@ -635,7 +613,7 @@ namespace
         auto* output = function ? U::CastField<U::FTextProperty>(function->GetReturnProperty()) : nullptr;
         const auto size = U::FText::StaticSize();
         if (!exact(label, STR("/Script/UMG.TextBlock")) || !function || function->GetOuterPrivate() != label->GetClassPrivate() ||
-            size <= 0 || size > U::FText::MaxStorageSize || !native_fixture_call(function, 1, size) || !output ||
+            size <= 0 || size > U::FText::MaxStorageSize || !native_call(function, 1, size) || !output ||
             output->GetArrayDim() != 1 || output->GetOffset_Internal() != 0 || output->GetSize() != size ||
             !output->HasAllPropertyFlags(U::CPF_Parm | U::CPF_ReturnParm)) return {};
         alignas(8) std::array<std::byte, U::FText::MaxStorageSize> data{};
@@ -648,6 +626,46 @@ namespace
             if (std::iscntrl(static_cast<unsigned char>(byte))) byte = ' ';
         return text;
     }
+
+    // Unlike the journal, the stock arrival banner formats its date before
+    // the first host clock arrives. Refresh only that transient guest label.
+    void show_arrival_time()
+    {
+        const auto now = Clock::now();
+        if (!scope.ordinary || now >= scope.banner_until || now < scope.next_banner ||
+            scope.banner_minute == scope.milliseconds / 60000) return;
+        scope.next_banner = now + std::chrono::milliseconds(350);
+        auto* type = find<U::UClass>(STR("/Game/Classes/GUI/LevelTitle_Widget.LevelTitle_Widget_C"));
+        if (!type) return;
+        U::UObject* banner{};
+        U::FUObjectHashTables::Get().ForEachObjectOfClass(type, [&](U::UObjectBase* base) {
+            auto* candidate = static_cast<U::UObject*>(base);
+            if (live(candidate) && candidate->GetWorld() == scope.seat.world.Get()) banner = candidate;
+        });
+        if (!banner || !active()) return;
+        U::UObject* owner{};
+        banner->ProcessEvent(scope.schema.owning_player, &owner);
+        if (!owner || owner != scope.seat.controller.Get()) return;
+        auto* label = object_field(banner, STR("TextBlock_Date"));
+        if (!exact(label, STR("/Script/UMG.TextBlock")) || label->GetWorld() != scope.seat.world.Get()) return;
+        auto original = stock_clock_text(label);
+        if (!original.starts_with("DAY ") || original.find(':') == std::string::npos) return;
+        const auto minutes = scope.milliseconds / 60000;
+        const auto text = std::format(L"DAY {}  {}:{:02}", minutes / 1440, minutes / 60 % 24, minutes % 60);
+        auto* fn = find<U::UFunction>(STR("/Script/UMG.TextBlock:SetText"));
+        auto* input = field<U::FTextProperty>(fn, STR("InText"));
+        const auto size = U::FText::StaticSize();
+        if (!input || size <= 0 || size > U::FText::MaxStorageSize || !native_call(fn,1,size) ||
+            fn->GetOuterPrivate() != label->GetClassPrivate() || fn->GetReturnProperty() ||
+            input->GetOffset_Internal() != 0 || input->GetSize() != size ||
+            !input->HasAnyPropertyFlags(U::CPF_Parm) || input->HasAnyPropertyFlags(U::CPF_OutParm)) return;
+        const U::FText value{text.c_str()};
+        alignas(8) std::array<std::byte,U::FText::MaxStorageSize> args{};
+        value.CopyBorrowedTo(args.data());
+        label->ProcessEvent(fn,args.data());
+        scope.banner_minute = minutes;
+    }
+
 }
 
 std::optional<silverfish::native_guest_clock::PreparedRefresh> silverfish::native_guest_clock::prepare_refresh(
@@ -691,6 +709,7 @@ std::string_view silverfish::native_guest_clock::apply_ordinary(U::UWorld* world
     {
         silverfish::native_guest_consumable::project_timed_effect_clock(scope.seat.save.Get(), epoch, milliseconds * ticks_per_ms);
         arm(sequence, milliseconds);
+        show_arrival_time();
         return {};
     }
 
@@ -708,9 +727,11 @@ std::string_view silverfish::native_guest_clock::apply_ordinary(U::UWorld* world
     next.epoch = epoch;
     next.map = map;
     next.ordinary = true;
+    next.banner_until = Clock::now() + std::chrono::seconds(12);
     scope = std::move(next);
     silverfish::native_guest_consumable::project_timed_effect_clock(scope.seat.save.Get(), epoch, milliseconds * ticks_per_ms);
     arm(sequence, milliseconds);
+    show_arrival_time();
     return {};
 }
 
