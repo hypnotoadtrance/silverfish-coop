@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "934cacf8b7c1c036ce46654a46499b29f09ec346"
+RELEASE = "51585980647f54a0f1f9dbf830b2e1a1b1153810"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -87,6 +87,7 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
         actions = board[board.index("    namespace board_calls"):board.index("    constexpr auto stock_simmi_path")]
         actions += board[board.index("    std::optional<std::array<std::string_view, 8>> stock_board_state"):
                          board.index("    std::string stock_board_mark_photo")]
+        actions += board[board.index("    constexpr auto stock_dialogue_menu"):board.index("    bool stock_board_fixture_enabled")]
         files["native/native_campaign_board.cpp.inc"] = actions.encode()
         files["native/native_campaign_route.cpp.inc"] = (
             REPO / "tests/fixtures/native_campaign_route.cpp.inc").read_bytes()
@@ -199,6 +200,9 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
                    '    #include "native_fresh_host_avatar.cpp.inc"\n\n' + signature)
     dispatch = "                dispatch_native_command(engine);"
     text = replace(text, dispatch, dispatch + "\n                review_video::tick(engine);")
+    if "native/native_campaign_route.cpp.inc" in inputs:
+        text = replace(text, "                review_video::tick(engine);",
+                       "                fresh_host_avatar::campaign_route::step(engine);\n                review_video::tick(engine);")
     run_creator = "            return silverfish::native_stock_creator_fixture::run(startup::command_world(engine), scope, value[3]);"
     text = replace(text, run_creator,
                    "            auto* world = startup::command_world(engine);\n"
@@ -274,7 +278,7 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
         "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
-        "native/guest_item.cpp", "native/guest_primary_input.cpp",
+        "native/guest_item.cpp", "native/guest_primary_input.cpp", "native/guest_clock.cpp",
     )
     if changed - {*extra_units, "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",

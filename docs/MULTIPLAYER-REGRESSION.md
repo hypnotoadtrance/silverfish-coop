@@ -1,5 +1,22 @@
 # Multiplayer regression record
 
+## December 15, 2026 · Boatman dialogue and rejoin
+
+**rc-5158598** on Windows. [Repeat the one-host, one-guest route](VIDEO-REVIEW.md#campaign-route). Both processes ran on the same PC over Direct IP.
+
+| Check | What both players saw |
+| --- | --- |
+| Fresh campaign | Both completed character creation. The pair crossed River Dock → Observatory → Crossroads → Observatory → River Dock. Revisions advanced from 3 to 5, 7, 9 and 11. |
+| Jammer | The guest took the contract, destroyed the target and redeemed it. Both journals advanced together. The shared wallet increased by $200 once. |
+| Departure | The host dropped three items and the guest dropped one through the inventory menu. The host spoke to the Boatman, selected the exit option, advanced the warning and confirmed. Both saw $200 cash, $3,448,575 debt, a final balance of −$3,448,375 and the in-debt ending. Both returned to the multiplayer menu. |
+| Cold restart | A copy of the earlier Dock checkpoint restored the same guest and $200. The host chose departure while the guest was in the Boatman’s greeting. The guest previously stayed in that conversation. Both players now reach the results and return to the multiplayer menu. |
+| Remaining gear | The Boatman checks the host’s inventory. On restart the guest retained an item worth $8. The stock results credited it only to the guest. The shared cash and debt matched. |
+| Arrival time | The guest’s English arrival banner previously showed 1:01 on each map. It now advances with the shared clock. At Crossroads the host’s arrival read 5:59 and the guest’s later sample read 6:01. |
+
+The earlier refusal check showed the Boatman declining a host carrying gear. The new route uses the inventory and dialogue widgets instead of clearing inventory arrays or sending the final dialogue signal. The driver positions both players near encounters and exits, supplies encounter equipment and targets the jammer. The host crosses each boundary with movement input. The game chooses the destination and settles the quest and ending. Video confirms the menus. This covers one assisted in-debt route. Long walks between landmarks, free aiming, debt-free escape, audio and separate PCs remain unverified.
+
+This follow-up used eight isolated pairs, including six development runs, plus one startup check of the packaged binaries. The final two pairs returned to title and all isolated game processes stopped. The copied singleplayer saves were unchanged.
+
 ## December 15, 2026 · Campaign and escape
 
 **rc-934cacf** on Windows. [Repeat the private route](VIDEO-REVIEW.md#campaign-route). One host and one guest ran on the same PC over Direct IP.

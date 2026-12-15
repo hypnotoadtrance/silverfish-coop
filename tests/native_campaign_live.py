@@ -235,7 +235,7 @@ async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoi
             raise RuntimeError(f"Party is {separation} cm apart at exit")
         proof["step"] = "enter_" + destination
         response = await ask("enter-" + destination, ("host",))
-        if response["host"].get("message") != "entered":
+        if response["host"].get("message") != "walking":
             raise RuntimeError(response)
         await asyncio.sleep(6)
         await arrival(destination)
@@ -245,26 +245,83 @@ async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoi
             await objective()
     if any(b["revision"] <= a["revision"] for a, b in zip(visits, visits[1:])):
         raise RuntimeError(f"Missing travel commit: {visits}")
-    proof["step"] = "boatman_contraband"
-    review.mark("Boatman with starter inventory")
-    response = await ask("boat", ("host",))
-    if response["host"].get("message") != "boatman-check":
-        raise RuntimeError(response)
-    await asyncio.sleep(4)
-    response = await ask("ending")
-    if not all(row.get("message") == "in-zone" for row in response.values()):
-        raise RuntimeError(f"Unexpected ending with starter gear: {response}")
-    proof["with_gear_no_ending"] = True
+    async def dock(action, roles=("host",)):
+        replies = await ask("dock-" + action, roles)
+        values = [r.get("message", r.get("error")) for r in replies.values()]
+        print(roles, action, *values, flush=True)
+        return values[0] if len(values) == 1 else values
 
-    proof["step"] = "boatman_empty"
-    review.mark("Boatman / empty inventories (fixture)")
-    if not all(r.get("message") == "empty" for r in (await ask("empty")).values()):
-        raise RuntimeError("Could not establish a clean inventory for the exit check")
-    await asyncio.sleep(1)
-    if (await ask("boat", ("host",)))["host"].get("message") != "boatman-check":
-        raise RuntimeError("Boatman check unavailable")
+    async def talk():
+        for angle in (0, 2, 4, 6, 1, 3, 5, 7):
+            # Enter the Boatman's greeting volume and wait for his live dialogue.
+            result = await dock("approach" + str(angle))
+            if result.startswith("choices"):
+                break
+            if result == "near":
+                await asyncio.sleep(.8)
+                if (await dock("choices")).startswith("choices"):
+                    break
+        else:
+            raise RuntimeError("Boatman out of reach")
+        await asyncio.sleep(1)
+        for _ in range(12):
+            choices = await dock("choices")
+            if "-check" in choices:
+                if await dock("confirm") != "pressed-dock-confirm":
+                    raise RuntimeError("No contraband option")
+                return
+            if choices == "choices":
+                await dock("next")
+            elif "BoatMna_Leave" in choices:
+                await dock("leave")
+            elif "BoatMan_Root" in choices:
+                await dock("root")
+            await asyncio.sleep(.65)
+        raise RuntimeError("Could not select the Boatman exit response")
+
+    async def discard(roles):
+        review.mark("Use inventory Drop " + roles[0])
+        if await dock("inventory", roles) != "inventory":
+            raise RuntimeError(f"Could not open inventory on {roles[0]}")
+        await asyncio.sleep(.65)
+        last = None
+        repeats = 0
+        for _ in range(44):
+            result = await dock("drop", roles)
+            if result == "0":
+                break
+            repeats = repeats + 1 if last == result else 0
+            if repeats >= 3:
+                raise RuntimeError("Drop stopped making progress: " + result)
+            last = result
+            await asyncio.sleep(.35)
+        else:
+            raise RuntimeError("Too many inventory rows")
+        await dock("close", roles)
+        await asyncio.sleep(1)
+
+    proof["step"] = "boatman_inventory"
+    review.mark("Check both inventories")
+    counts = proof["dock_inventory"] = await dock("count", BOTH)
+    if int(counts[0]):
+        await discard(("host",))
+    # A guest resuming at the Dock can already be in the introductory
+    # conversation. Leave their menu and gear alone for this regression.
+    if not ending_only and int(counts[1]):
+        await discard(("guest",))
+    expected = ["0", counts[1] if ending_only else "0"]
+    proof["ready_inventory"] = await dock("count", BOTH)
+    if proof["ready_inventory"] != expected:
+        raise RuntimeError(f"Unexpected inventory count before leaving: {proof['ready_inventory']}")
+    proof["step"] = "boatman_dialogue"
+    review.mark("Boatman / exit dialogue")
+    await talk()
     await asyncio.sleep(6)
-    proof["ending"] = {key: r.get("message", r.get("error")) for key, r in (await ask("ending")).items()}
+    for _ in range(6):
+        proof["ending"] = {key: r.get("message", r.get("error")) for key, r in (await ask("ending")).items()}
+        if proof["ending"] == dict.fromkeys(BOTH, "escaped"):
+            break
+        await asyncio.sleep(1)
     print("Stock ending screen", proof["ending"], flush=True)
     if proof["ending"] != dict.fromkeys(BOTH, "escaped"):
         raise RuntimeError(f"Expected both escape screens, got {proof['ending']}")

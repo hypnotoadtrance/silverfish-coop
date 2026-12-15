@@ -67,6 +67,58 @@ namespace campaign_route
         return false;
     }
 
+    struct Crossing
+    {
+        U::FWeakObjectPtr owner, pawn, movement;
+        Vec direction, start;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::optional<Crossing> crossing;
+
+    // Feed normal movement toward the entrance. No forced movement or direct travel calls.
+    void step(U::UEngine* engine)
+    {
+        if (!crossing) return;
+        const auto target = *crossing;
+        auto* actor = static_cast<U::AActor*>(target.pawn.Get());
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        auto* move = static_cast<U::UFunction*>(target.movement.Get());
+        if (!world || world != target.owner.Get() || !reflection::live_actor(actor,world) ||
+            !reflection::live(move) || std::chrono::steady_clock::now() >= target.deadline)
+        {
+            crossing.reset();
+            return;
+        }
+        const auto pos = actor->K2_GetActorLocation();
+        if (std::hypot(pos.X()-target.start[0],pos.Y()-target.start[1]) >= 385.)
+        {
+            crossing.reset();
+            return;
+        }
+        struct Movement { Vec direction; float scale; std::uint32_t force; };
+        Movement params{target.direction,1.f,0};
+        actor->ProcessEvent(move,&params);
+    }
+
+    bool walk(U::UWorld* world,U::AActor* pawn,const Vec& normal,double side)
+    {
+        auto* base = reflection::find<U::UClass>(STR("/Script/Engine.Pawn"));
+        auto* fn = reflection::find<U::UFunction>(STR("/Script/Engine.Pawn:AddMovementInput"));
+        auto* vector = fn ? reflection::field<U::FStructProperty>(fn,STR("WorldDirection")) : nullptr;
+        auto* scale = fn ? reflection::field<U::FFloatProperty>(fn,STR("ScaleValue")) : nullptr;
+        auto* force = fn ? reflection::field<U::FBoolProperty>(fn,STR("bForce")) : nullptr;
+        if (!vector || !scale || !force || fn->GetNumParms()!=3 || fn->GetReturnProperty() ||
+            fn->GetParmsSize()<29 || fn->GetParmsSize()>32 || !fn->HasAnyFunctionFlags(U::FUNC_Native) ||
+            !base || !pawn->IsA(base) ||
+            vector->GetOffset_Internal()!=0 || vector->GetSize()!=sizeof(Vec) ||
+            vector->GetStruct().Get()!=reflection::find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+            scale->GetOffset_Internal()!=24 || force->GetOffset_Internal()!=28) return false;
+        const auto pos = pawn->K2_GetActorLocation();
+        crossing = Crossing{world,pawn,fn,{normal[0]*side,normal[1]*side,0.},{pos.X(),pos.Y(),pos.Z()},
+                            std::chrono::steady_clock::now()+std::chrono::seconds(4)};
+        return true;
+    }
+
     TitleResult run(U::UWorld* world, std::string_view scope, std::string_view action)
     {
         const bool host = action.starts_with("host-");
@@ -98,6 +150,177 @@ namespace campaign_route
             if (!visit || visit->scope != scope || visit->save != save) return reject("route_guest_not_bound");
         }
         static std::string message;
+        if (map == dock && action.starts_with("dock-"))
+        {
+            const board::Seat seat{world,stock->controller,pawn};
+            auto* controller = stock->controller;
+            board::ObjectArray stack(controller, STR("MenuStack"));
+            if (stack.size()<0 || stack.size()>16) return reject("dock_stack");
+            auto* menu = stack.at(stack.size()-1);
+            constexpr auto inventory = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C");
+            if (action == "dock-close")
+            {
+                if (!stack.size()) return {true,false,"closed"};
+                if ((!reflection::exact(menu,inventory) && !reflection::exact(menu,board::stock_dialogue_menu)) ||
+                    !board::stock_board_widget_owner(seat,menu)) return reject("dock_unrelated_menu");
+                auto* close = stock_action(controller, STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:CloseMenu"),1,1);
+                auto* result = close ? reflection::field<U::FBoolProperty>(close,STR("Success")) : nullptr;
+                if (!result || result->GetOffset_Internal() || !result->HasAllPropertyFlags(U::CPF_Parm|U::CPF_OutParm))
+                    return reject("dock_close_schema");
+                bool ok{};
+                controller->ProcessEvent(close,&ok);
+                return {true,true,ok ? "closed" : "busy"};
+            }
+            if (action == "dock-inventory" && stack.size()==0)
+            {
+                constexpr auto screen = inventory;
+                auto* widget = reflection::find<U::UClass>(STR("/Script/UMG.UserWidget"));
+                auto* type = reflection::find<U::UClass>(screen);
+                auto* fn = reflection::find<U::UFunction>(STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:OpenMenu"));
+                auto* input = fn ? reflection::field<U::FClassProperty>(fn, STR("MenuClass")) : nullptr;
+                auto* output = fn ? reflection::field<U::FObjectProperty>(fn, STR("CreatedMenu")) : nullptr;
+                if (!widget || !type || !type->IsChildOf(widget) || !fn || fn->GetOuterPrivate() != controller->GetClassPrivate() ||
+                    fn->GetNumParms() != 2 || fn->GetParmsSize() != 2 * sizeof(void*) || fn->GetReturnProperty() ||
+                    !input || input->GetMetaClass().Get() != widget || input->GetOffset_Internal() ||
+                    !input->HasAnyPropertyFlags(U::CPF_Parm) || input->HasAnyPropertyFlags(U::CPF_OutParm) ||
+                    !output || output->GetPropertyClass().Get() != widget || output->GetOffset_Internal() != sizeof(void*) ||
+                    !output->HasAnyPropertyFlags(U::CPF_OutParm)) return reject("inventory_schema");
+                std::array<U::UObject*, 2> args{type, nullptr};
+                controller->ProcessEvent(fn, args.data());
+
+                return {true,true,"inventory"};
+            }
+            if (action == "dock-drop" || action == "dock-count")
+            {
+                auto* schema = reflection::find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct"));
+                auto* klass = schema ? reflection::field<U::FClassProperty>(schema,STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81")) : nullptr;
+                if (!klass) return reject("dock_item_schema");
+                const auto type = [&](void* row){return klass->GetObjectPropertyValue(klass->ContainerPtrToValuePtr<void>(row));};
+                int count = 0;
+                for (auto key : {STR("PlayerEquipment"), STR("PlayerBackpack")})
+                {
+                    auto* array = reflection::member<U::FArrayProperty>(save,key);
+                    auto* row = array ? U::CastField<U::FStructProperty>(array->GetInner()) : nullptr;
+                    if (!row || row->GetStruct().Get()!=schema) return reject("dock_inventory_schema");
+                    U::FScriptArrayHelper entries(array,array->ContainerPtrToValuePtr<void>(save));
+                    if (entries.Num()<0 || entries.Num()>500) return reject("dock_inventory_size");
+                    for (int i=0;i<entries.Num();++i) if (type(entries.GetRawPtr(i))) ++count;
+                }
+                message = std::to_string(count);
+                if (!count || action == "dock-count") return {true,false,message};
+                if (!reflection::exact(menu,inventory) || !board::stock_board_widget_owner(seat,menu))
+                    return reject("dock_inventory_missing");
+                auto* manager = object_field(menu,STR("ItemManager"));
+                auto* pack = object_field(menu,STR("BackpackPanel"));
+                if (!reflection::exact(manager,STR("/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C")) ||
+                    !reflection::live(pack) || object_field(manager,STR("ParentScreen"))!=menu) return reject("dock_manager");
+                board::ObjectArray cards(pack,STR("Cards")), slots(manager,STR("EquipSlots"));
+                if (cards.size()<0 || cards.size()>500 || slots.size()<0 || slots.size()>16) return reject("dock_card_count");
+                constexpr auto card_type = STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C");
+                for (int i=0;i<cards.size()+slots.size();++i)
+                {
+                    auto* panel = i<cards.size() ? pack : slots.at(i-cards.size());
+                    if (!reflection::live(panel)) continue;
+                    auto* card = panel==pack ? cards.at(i) : object_field(panel, STR("ItemCard"));
+                    if (!reflection::exact(card,card_type) || object_field(card,STR("ItemManager"))!=manager ||
+                        object_field(card,STR("InventoryWidget"))!=panel) continue;
+                    auto* item = reflection::member<U::FStructProperty>(card,STR("Item"));
+                    if (!item || item->GetStruct().Get()!=schema) continue;
+                    auto* current = type(item->ContainerPtrToValuePtr<void>(card));
+                    if (!reflection::live(current)) continue;
+                    auto* open = stock_action(manager,STR("/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C:OpenContextMenu"),1,sizeof(void*));
+                    auto* input = open ? reflection::field<U::FObjectProperty>(open,STR("ItemCard")) : nullptr;
+                    auto* drop = stock_action(manager,STR("/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C:ActionDrop"),0,0);
+                    if (!input || input->GetOffset_Internal() || input->GetPropertyClass().Get()!=card->GetClassPrivate() ||
+                        !input->HasAnyPropertyFlags(U::CPF_Parm) || !drop) return reject("dock_drop_schema");
+                    message += "-" + RC::to_utf8_string(current->GetName());
+                    manager->ProcessEvent(open,&card);
+                    auto* context = object_field(manager,STR("ItemContextMenu"));
+                    if (!reflection::exact(context,STR("/Game/Classes/GUI/New/Components/ItemContextMenu.ItemContextMenu_C")) ||
+                        object_field(context,STR("Item Card"))!=card || object_field(context,STR("ItemManager"))!=manager ||
+                        reflection::read_bool(context,STR("/Script/UMG.Widget:IsVisible"))!=true) return reject("dock_context");
+                    manager->ProcessEvent(drop,nullptr);
+                    return {true,true,message};
+                }
+                return reject("dock_no_cards");
+            }
+            if (!host) return reject("dock_host_required");
+            auto* boat = reflection::find<U::AActor>(STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.NPC_BoatMan_C_1"));
+            if (!reflection::live_actor(boat,world) || !reflection::exact(boat,STR("/Game/Classes/NPCs/NPC_Characters/NPC_BoatMan.NPC_BoatMan_C")))
+                return reject("dock_no_boatman");
+            const auto origin = boat->K2_GetActorLocation();
+            Vec point{origin.X(),origin.Y(),origin.Z()};
+            if (action.starts_with("dock-approach") && !stack.size())
+            {
+                int angle = action.back()-'0';
+                if (angle < 0 || angle > 7 || !approach(pawn,point,122,angle)) return reject("dock_position");
+                return {true,true,"near"};
+            }
+            if (!reflection::exact(menu,board::stock_dialogue_menu) || object_field(menu, STR("Speaking_NPC"))!=boat ||
+                !board::stock_board_widget_owner(seat,menu)) return reject("dock_no_dialogue");
+            auto* responses = object_field(menu, STR("VerticalBox_PlayerResponces"));
+            if (!reflection::exact(responses, STR("/Script/UMG.VerticalBox"))) return reject("dock_responses_unavailable");
+            reflection::Call count{responses, STR("/Script/UMG.PanelWidget:GetChildrenCount"), 1, 4};
+            reflection::Call child{responses, STR("/Script/UMG.PanelWidget:GetChildAt"), 2, 16};
+            auto* length = count.param<U::FIntProperty>(STR("ReturnValue"), 0, 4, true);
+            if (!length || !child.param<U::FIntProperty>(STR("Index"), 0, 4) ||
+                !child.object(STR("ReturnValue"), 8, STR("/Script/UMG.Widget"), true))
+                return reject("dock_response_panel_schema");
+            count.invoke(responses);
+            const int size = length->GetPropertyValueInContainer(count.data.data());
+            if (size < 0 || size>16) return reject("dock_choice_count");
+            if (!size && action=="dock-next")
+            {
+                auto* button = object_field(menu,STR("ContinueButton"));
+                auto* next = stock_action(menu,STR("/Game/Classes/GUI/Dialogue_Widget.Dialogue_Widget_C:"
+                    "BndEvt__Dialogue_Widget_ContinueButton_K2Node_ComponentBoundEvent_0_OnButtonReleasedEvent__DelegateSignature"),0,0);
+                if (!next || !reflection::live(button) ||
+                    reflection::read_bool(button,STR("/Script/UMG.Widget:IsVisible"))!=true) return reject("dock_no_continue");
+                menu->ProcessEvent(next,nullptr);
+                return {true,true,"advanced"};
+            }
+            auto* schema = reflection::find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct"));
+            auto* handle = reflection::find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+            auto* pings = reflection::field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+            auto* signal = pings ? U::CastField<U::FStrProperty>(pings->GetInner()) : nullptr;
+            auto* next = reflection::field<U::FStructProperty>(schema, STR("NextConvo_8_59FA977C44DA6739371CD9992F385F4F"));
+            auto* row = reflection::field<U::FNameProperty>(handle, STR("RowName"));
+            if (!schema || !handle || !signal || !next || next->GetStruct().Get() != handle || !row)
+                return reject("dock_response_schema");
+            U::UObject* selected{};
+            message = "choices";
+            for (int i=0;i<size;++i)
+            {
+                child.copy_at(0,i);
+                child.invoke(responses);
+                auto* option = child.output(8);
+                if (!reflection::exact(option,board::stock_dialogue_response) || object_field(option,STR("ParentWidget_Ref"))!=menu)
+                    return reject("dock_response_owner");
+                auto* entry = reflection::member<U::FStructProperty>(option,STR("Entry"));
+                if (!entry || entry->GetStruct().Get()!=schema) return reject("dock_response_entry");
+                const auto* data = entry->ContainerPtrToValuePtr<void>(option);
+                auto key = RC::to_utf8_string(row->GetPropertyValueInContainer(next->ContainerPtrToValuePtr<void>(data)).ToString());
+                U::FScriptArrayHelper signals(pings,pings->ContainerPtrToValuePtr<void>(data));
+                if (signals.Num()<0 || signals.Num()>12) return reject("dock_response_signals");
+                for (int j=0;j<signals.Num();++j)
+                    if (std::wstring_view{*signal->GetPropertyValue(signals.GetRawPtr(j))} == STR("Ping_CheckContraband"))
+                        key = "check";
+                message += "-" + key;
+                if ((action=="dock-confirm" && key=="check") ||
+                    (action=="dock-leave" && key=="BoatMna_Leave") ||
+                    (action=="dock-root" && key=="BoatMan_Root"))
+                {
+                    if (selected) return reject("dock_ambiguous");
+                    selected=option;
+                }
+            }
+            if (!selected) return {true,false,message};
+            auto* click = board::stock_board_button(selected,board::stock_dialogue_click);
+            if (!click) return reject("dock_no_button");
+            message = "pressed-" + std::string(action);
+            selected->ProcessEvent(click,nullptr);
+            return {true,true,message};
+        }
         if (action == "journal")
         {
             auto* schema = reflection::find<U::UScriptStruct>(board::stock_board_quest_schema);
@@ -208,28 +431,6 @@ namespace campaign_route
             result = std::to_string(int(std::hypot(p.X()-q.X(), p.Y()-q.Y(), p.Z()-q.Z())));
             return {true, false, result};
         }
-        // Synthetic empty-inventory branch on a disposable copy only. Do not
-        // change debt, check results, scripting actors or either ending widget.
-        if (action == "empty" && map == dock)
-        {
-            auto* equip = reflection::member<U::FArrayProperty>(save, STR("PlayerEquipment"));
-            auto* pack = reflection::member<U::FArrayProperty>(save, STR("PlayerBackpack"));
-            auto* row = equip ? U::CastField<U::FStructProperty>(equip->GetInner()) : nullptr;
-            auto* item = pack ? U::CastField<U::FStructProperty>(pack->GetInner()) : nullptr;
-            if (!row || !item || row->GetStruct().Get() != item->GetStruct().Get() ||
-                row->GetStruct().Get() != reflection::find<U::UScriptStruct>(
-                    STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct")))
-                return reject("route_inventory_schema");
-            U::FScriptArrayHelper slots(equip, equip->ContainerPtrToValuePtr<void>(save));
-            U::FScriptArrayHelper bag(pack, pack->ContainerPtrToValuePtr<void>(save));
-            if (slots.Num()>16 || bag.Num()>500) return reject("route_wrong_inventory");
-            auto* blank = row->AllocateAndInitializeValue();
-            if (!blank) return reject("route_blank_row_unavailable");
-            for (int i=0; i<slots.Num(); ++i) row->CopyCompleteValue(slots.GetRawPtr(i), blank);
-            row->DestroyAndFreeValue(blank);
-            if (bag.Num()) bag.RemoveValues(0, bag.Num());
-            return {true, true, "empty"};
-        }
         if ((action == "ending" || action == "continue") && map == dock)
         {
             auto* type = reflection::find<U::UClass>(STR("/Game/Classes/GUI/Ending_EscapeZone_Screen_Widget.Ending_EscapeZone_Screen_Widget_C"));
@@ -250,27 +451,6 @@ namespace campaign_route
                 return {true, true, "pressed"};
             }
             return {true, false, visible ? "escaped" : "in-zone"};
-        }
-        // Exercise the Boatman's final dialogue output, including the game's
-        // contraband gate. Never call the ending controller or create a widget.
-        if (action == "boat" && host && map == dock)
-        {
-            auto* lib = reflection::find<U::UObject>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.Default__FL_CodeLib01_C"));
-            auto* fn = reflection::find<U::UFunction>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:GlobalPing"));
-            auto* ping = fn ? reflection::field<U::FStrProperty>(fn, STR("Ping_ID")) : nullptr;
-            auto* sender = fn ? reflection::field<U::FObjectProperty>(fn, STR("Sending_Actor")) : nullptr;
-            auto* context = fn ? reflection::field<U::FObjectProperty>(fn, STR("__WorldContext")) : nullptr;
-            if (!lib || !ping || !sender || !context || fn->GetNumParms()!=3 || fn->GetParmsSize()!=32 ||
-                ping->GetOffset_Internal()!=0 || sender->GetOffset_Internal()!=16 || context->GetOffset_Internal()!=24)
-                return reject("route_dialogue_unavailable");
-            alignas(8) std::array<std::byte, 32> args{};
-            ping->InitializeValue_InContainer(args.data());
-            ping->SetPropertyValueInContainer(args.data(), U::FString{STR("Ping_CheckContraband")});
-            sender->SetObjectPropertyValue(sender->ContainerPtrToValuePtr<void>(args.data()), pawn);
-            context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(args.data()), pawn);
-            lib->ProcessEvent(fn, args.data());
-            ping->DestroyValue_InContainer(args.data());
-            return {true, true, "boatman-check"};
         }
         const bool cross = action.starts_with("enter-");
         if ((!cross && !action.starts_with("stage-") && !action.starts_with("guest-")) || !host) return reject("invalid_route_action");
@@ -302,8 +482,10 @@ namespace campaign_route
         };
         const auto depth = (*extent)[along ? 0 : 1], width = (*extent)[along ? 1 : 0];
         if (depth < 1 || width < 50 || (*extent)[2] < 30) return reject("route_bad_extent");
-        const double offset = (side(normal) < 0 ? -1 : 1) * (cross ? std::max(0., depth - 135.) : depth + 210.);
-        const auto z = cross ? pawn->K2_GetActorLocation().Z() :
+        if (cross) return walk(world,pawn,normal,side(normal)<0 ? 1. : -1.)
+            ? TitleResult{true,true,"walking"} : reject("route_walk_schema");
+        const double offset = (side(normal) < 0 ? -1 : 1) * (depth + 210.);
+        const auto z =
             std::clamp((*anchor)[2], (*center)[2]-(*extent)[2]+30, (*center)[2]+(*extent)[2]-30);
         for (double lane : {0., 125., -125.})
         {
@@ -315,7 +497,7 @@ namespace campaign_route
                 auto* force = reflection::find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
                 if (force && force->GetNumParms()==0 && force->GetParmsSize()==0 && force->HasAnyFunctionFlags(U::FUNC_Native))
                     pawn->ProcessEvent(force, nullptr);
-                return {true, true, cross ? "entered" : "positioned"};
+                return {true, true, "positioned"};
             }
         }
         return reject("route_no_position");

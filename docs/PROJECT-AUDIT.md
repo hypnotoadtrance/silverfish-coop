@@ -1,15 +1,15 @@
 # Co-op stabilization audit
 
-Use **rc-934cacf** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/934cacf8b7c1c036ce46654a46499b29f09ec346)
+Use **rc-5158598** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/51585980647f54a0f1f9dbf830b2e1a1b1153810)
 
 ## Current verification
 
 | Check | Result |
 | --- | --- |
-| Packaged worker | 272 focused tests passed against the ZIP, covering session exit, travel, shared money, scheduling, inventory and startup. |
+| Packaged worker | 156 focused tests passed against the packaged worker, covering campaigns, travel, session exit, clock, wallet and title flows. |
 | Installation | Clean and upgrade preflight passed. An obsolete activation descriptor was rejected until moved aside. |
-| Windows startup | The isolated title opened in 3.75 seconds with matching gameplay and embedded DLLs, worker and loader. Copied singleplayer saves were unchanged. |
-| Direct IP | A fresh pair accepted, completed and redeemed the Crossroads jammer bounty, reached the in-debt ending and returned to title. A cold restart restored the guest, quest and wallet. [Test scope and limitations](MULTIPLAYER-REGRESSION.md) |
+| Windows startup | The isolated title opened in 3.85 seconds with matching gameplay and embedded DLLs, worker and loader. Copied singleplayer saves were unchanged. |
+| Direct IP | A fresh pair accepted, completed and redeemed the Crossroads jammer bounty, reached the in-debt ending and returned to title. A cold restart restored the guest and wallet. Both reached the ending even with the guest in the Boatman’s greeting. [Test scope and limitations](MULTIPLAYER-REGRESSION.md) |
 | Separate PCs | The rc-15f71b7 field session confirmed appearance and the office latch. Retest the remaining [known issues](KNOWN-ISSUES.md#current-playtest-checks) on the current build. The earlier three-player trade crash has no confirmed reproduction. |
 
 ### Crossroads regression
