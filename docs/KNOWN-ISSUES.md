@@ -4,12 +4,13 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-4e53053
+## Retest on rc-934cacf
 
 The last separate-PC playtest confirmed that appearance, equipment and the Crossroads office latch worked. Use a disposable campaign for the wipe check.
 
 | Area | What to check |
 | --- | --- |
+| Escape | Use a disposable campaign and talk to the Boatman normally. Check both results pages and both title menus, including when you press Continue together. The staged Direct IP route passed. |
 | Guest combat | With Friendly Fire enabled, watch the host’s health after guest hits. On Crossroads, both players should see the same dead robot, broken office bottle and destroyed jammer. These actions disagreed in rc-15f71b7. |
 | Lost to the Zone | Select different items, then have the host confirm first. Both players should return to play after the guest confirms. Direct IP recovery passed. The exact separate-PC stall still needs confirmation. The guest may briefly see the title screen during travel. |
 | Observatory | Check that both players see the same NPCs become hostile after a thrown object hits one of them. The test covers one NPC’s response to damage. |

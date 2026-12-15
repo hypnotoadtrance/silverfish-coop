@@ -385,6 +385,10 @@ namespace fresh_host_avatar
 
     // The stock targets are fixed to this disposable map. Never accept an
     // arbitrary actor, command, encounter outcome or Unreal function name.
+#ifdef SILVERFISH_TEST_CAMPAIGN
+    #include "native_campaign_route.cpp.inc"
+#endif
+
     TitleResult dock_check(U::UWorld* world, std::string_view scope, std::string_view action)
     {
         namespace items = silverfish::native_guest_item;
@@ -448,8 +452,13 @@ silverfish::native_save_scope::TitleResult stock_fresh_host_avatar_fixture(
     RC::Unreal::UWorld* world, std::string_view scope, std::string_view action)
 {
     using namespace fresh_host_avatar;
-    if (!RC::Unreal::IsInGameThreadRaw() || !world || observation::world_package(world) != fixture_map ||
-        silverfish::native_save_scope::selected_id() != scope) return reject("fresh_avatar_fixture_scope_unavailable");
+    if (!RC::Unreal::IsInGameThreadRaw() || !world || silverfish::native_save_scope::selected_id() != scope)
+        return reject("fresh_avatar_fixture_scope_unavailable");
+#ifdef SILVERFISH_TEST_CAMPAIGN
+    constexpr std::string_view route = "fresh-avatar-cr-";
+    if (action.starts_with(route)) return campaign_route::run(world, scope, action.substr(route.size()));
+#endif
+    if (observation::world_package(world) != fixture_map) return reject("fresh_avatar_fixture_scope_unavailable");
 #ifdef SILVERFISH_TEST_CROSSROADS
     constexpr std::string_view prefix = "fresh-avatar-cr-";
     if (action.starts_with(prefix)) return crossroads_check(world, scope, action.substr(prefix.size()));

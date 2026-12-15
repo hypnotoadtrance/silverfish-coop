@@ -20,6 +20,16 @@ python -B tests/live_native_fresh_host.py --archive $package.file --sha256 $pack
 
 Omit `--review-video` for the normal test. With it, only the private fixture issues the fixed Unreal viewport screenshot command. The isolated launcher uses copied profiles, no Steam, no sound and no desktop or microphone capture. The test camera frames the host after the guest has checked its components. Treat this view as staged. Stock arrival and the framing step have separate markers.
 
+## Campaign route
+
+Use the default Dock build above. Append one of these options to the live command. Each run uses two isolated game processes.
+
+- `--campaign` creates both characters and crosses the Dock, Observatory, Crossroads, Observatory and Dock exits in order. At each arrival the runner checks both players, their map, cash and debt and the saved revision.
+- `--bounty` runs the same route with the guest accepting and redeeming the Crossroads signal jammer contract. The test reads the real board rows and both journals. The contract must be offered. A missing offer blocks this check.
+- `--resume 1234abcd` uses the eight hex digits at the end of a stopped private case name. It copies the scoped checkpoint and Direct IP identities into a new case, selects Load and reconnects with the original guest character. Add `--ending-only` to repeat the ending from a Dock checkpoint with starter gear. Use `--rejoin-only` to check the saved balance and any redeemed jammer bounty without replaying the route.
+
+The Dock fixture records up to 180 seconds at 300 ms intervals. The five-frame-per-second review stream repeats samples between captures. The fixture stages positions near the existing triggers and supplies encounter equipment. It does not set the destination, mark the quest complete or grant payment. At the Dock it sends the Boatman dialogue’s contraband signal with gear, then with both disposable inventories cleared in memory. It checks the stock escape screens and presses Continue through the actual widget callbacks. Review both views for the finance and political status pages and return to the title. This checks one in-debt escape route. It skips walking, natural inventory disposal and dialogue selection. It does not test a debt-free ending.
+
 ## Shared world check
 
 Append `--dock` to the live command to check the fresh campaign after joining. This works with or without recording. Use the same fixture revision on both seats. The scenario starts with the radio off and the warehouse circuit on. It injects guest presses at the captured component boundary. Both devices must change, stay changed beyond the four-second preview and return to baseline. The test checks local device state in both processes and both sides of the guest report.

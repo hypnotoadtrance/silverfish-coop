@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "4e530539dbe844aa579af8ff68cb7535b04b3ebe"
+RELEASE = "934cacf8b7c1c036ce46654a46499b29f09ec346"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -80,6 +80,16 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
         REPO / "tests/fixtures/native_fresh_host_avatar.cpp.inc").read_bytes()
     files["native/native_review_capture.cpp.inc"] = (
         REPO / "tests/fixtures/native_review_capture.cpp.inc").read_bytes()
+    if not (crossroads or observatory):
+        # Reuse the private stock board's actual row selection and delegates.
+        # Stop before its synthetic photo-objective completion helper.
+        board = (REPO / "tests/fixtures/native_stock_board.cpp.inc").read_text(encoding="utf-8-sig")
+        actions = board[board.index("    namespace board_calls"):board.index("    constexpr auto stock_simmi_path")]
+        actions += board[board.index("    std::optional<std::array<std::string_view, 8>> stock_board_state"):
+                         board.index("    std::string stock_board_mark_photo")]
+        files["native/native_campaign_board.cpp.inc"] = actions.encode()
+        files["native/native_campaign_route.cpp.inc"] = (
+            REPO / "tests/fixtures/native_campaign_route.cpp.inc").read_bytes()
     if observatory:
         avatar = "native/native_fresh_host_avatar.cpp.inc"
         files[avatar] = files[avatar].replace(b"CrossRoads_P", b"Observitory_P")
@@ -177,6 +187,8 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
                    "if (scripted || !door_input::consume_resident_interaction(press->sequence)) return;\n        }")
     text = text[:begin] + body + text[end:]
     signature = "    silverfish::native_save_scope::TitleResult run_resident_host(NativeCommand action,"
+    if "native/native_campaign_route.cpp.inc" in inputs:
+        text = "#define SILVERFISH_TEST_CAMPAIGN 1\n#include <Unreal/UObjectGlobals.hpp>\n" + text
     if "native/stock_creator.cpp" in inputs:
         text = "#define SILVERFISH_TEST_CROSSROADS 1\n#include \"enemy_loot.hpp\"\n#include <Unreal/UObjectGlobals.hpp>\n" + text
         text = replace(text, "auto intent = door_input::captured_resident_door(press->sequence)",
@@ -259,13 +271,14 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
     if "native/anomaly_stock_explosion.inc" in changed:
         changed.add("native/anomaly_fields.cpp")
     extra_units = (
-        "native/title_surface.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
+        "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
         "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
         "native/guest_item.cpp", "native/guest_primary_input.cpp",
     )
     if changed - {*extra_units, "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
+                  "native/native_campaign_route.cpp.inc", "native/native_campaign_board.cpp.inc", "native/campaign_escape.hpp",
                   "native/guest_item.hpp", "native/native_review_capture.cpp.inc",
                   "native/embedded_runtime/embedded_runtime.cpp"}:
         raise ValueError("Native sources diverged from the pinned object cache")

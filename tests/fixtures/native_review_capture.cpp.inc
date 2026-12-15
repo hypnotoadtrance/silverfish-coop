@@ -50,10 +50,16 @@ namespace review_video
         using Clock = std::chrono::steady_clock;
         using namespace std::chrono_literals;
         const auto now = Clock::now();
-        static const auto end = now + 120s;
+        // Cover the full multi-map campaign within the same 600-frame budget.
+#ifdef SILVERFISH_TEST_CAMPAIGN
+        constexpr auto interval = 300ms;
+#else
+        constexpr auto interval = 200ms;
+#endif
+        static const auto end = now + 600 * interval;
         static auto next = now;
         if (now < next || now >= end) return;
-        next = now + 200ms;
+        next = now + interval;
         auto* world = silverfish::native_title_startup::command_world(engine);
         if (!reflected::live(world)) return;
         frame_camera(world);

@@ -18,6 +18,8 @@ _CASE = re.compile(r"native-title-live-pair-([a-f0-9]{8})")
 _EDITOR = "/Game/Classes/Maps/CharacterSelect_Map_P"
 def _area(pair):
     from tools.silverfish.travel import CROSSROADS
+    if (pair / "resume.json").is_file():
+        return runtime.read_json(pair / "resume.json")["area"]
     flag = pair / "crossroads-enabled.json"
     return runtime.read_json(flag).get("area", CROSSROADS) if flag.is_file() else "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 
@@ -117,6 +119,12 @@ async def _check_avatar(engine, pair, role, recipe):
                 await asyncio.sleep(.1)
         scope = frame["game"]["save_scope"]
         evidence.update(scope=scope, map=_area(pair), generation=frame["generation"])
+        if (pair / "resume.json").is_file():
+            runtime.write_json(target, dict(evidence, verified=True, resumed=True))
+            if host:
+                await _record_host_peer(engine, pair, evidence)
+            await _crossroads(engine, pair, role, scope)
+            return
         if host:
             action, expected, host_avatar = "fresh-avatar-prepare", "fresh-avatar-prepared", None
         else:
@@ -167,7 +175,7 @@ async def _check_avatar(engine, pair, role, recipe):
     if host and "generation" in evidence:
         await _record_host_peer(engine, pair, evidence)
 
-    if evidence.get("verified") and (pair / "crossroads-enabled.json").is_file():
+    if evidence.get("verified") and any((pair / flag).is_file() for flag in ("crossroads-enabled.json", "campaign-enabled.json")):
         await _crossroads(engine, pair, role, scope)
     if evidence.get("verified") and (pair / "dock-enabled.json").is_file():
         await _dock_checks(engine, pair, role, scope)
@@ -185,6 +193,13 @@ async def _crossroads(engine, pair, role, scope):
         if role not in request["roles"]:
             continue
         evidence = dict(pid=engine.pid, scope=scope, role=role, action=action)
+        if action in ("ending", "continue", "status"):
+            frame = _session_frame(engine)
+            game = frame.get("game", {})
+            party = frame.get("gameplay", {})
+            evidence.update(state=frame.get("state"), area=game.get("map"),
+                            escape=game.get("native_campaign_escaped"), shared_escape=party.get("campaign_escape_visit"),
+                            checkpoint=frame.get("revision"))
         if action.startswith("wipe-"):
             snapshot = _session_frame(engine)
             game = snapshot.get("game", {})

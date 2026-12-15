@@ -1,5 +1,23 @@
 # Multiplayer regression record
 
+## December 15, 2026 · Campaign and escape
+
+**rc-934cacf** on Windows. [Repeat the private route](VIDEO-REVIEW.md#campaign-route). One host and one guest ran on the same PC over Direct IP.
+
+| Check | Observed result |
+| --- | --- |
+| Fresh start | Both stock creators completed. The guest saw the host’s customized avatar and held equipment. |
+| Travel | River Dock → Observatory → Crossroads → Observatory → River Dock. Both players arrived together. Checkpoint revisions advanced from 3 through 5, 7, 9 and 11. |
+| Bounty | The guest selected the Crossroads jammer at the Observatory board. Both journals read 1/2, then 2/2 after the guest destroyed the jammer. Guest turn-in paid $200 once to the shared wallet. |
+| Ending | Starter equipment prevented escape. With both disposable inventories emptied, both screens showed $200 cash and $3,448,575 debt, then the in-debt outcome. Both returned to the co-op menu. |
+| Cold restart | The host loaded revision 12. The guest selected the same character. Both retained the redeemed bounty and $200. |
+
+The first run that reached the ending left the guest in the world. After mirroring the results page, Continue could reconnect the guest while the host remained on the ending screen. The stock ending now requests an orderly co-op exit. A simultaneous guest leave could also wait on a stopped host queue. A focused test reproduced that wait and verified pending requests resolve only after a successful checkpoint.
+
+The final two pairs used four game launches. Six earlier pairs used twelve launches to reproduce failures and verify intermediate changes. One additional isolated startup checked the release DLLs and packaged worker. The copied singleplayer save baselines were unchanged.
+
+The paired runs used private instrumentation and muted video. They staged positions, supplied equipment, invoked the final Boatman dialogue signal and cleared test inventories in memory. This covers the shared progression gates on one route. Natural traversal, dialogue choices, sale or disposal of gear, debt-free escape, audio and separate-PC timing still need playtesting.
+
 ## December 13, 2026 · Recovery and guest actions
 
 **[rc-4e53053](https://github.com/hypnotoadtrance/silverfish-coop/commit/4e530539dbe844aa579af8ff68cb7535b04b3ebe)** on Windows. The packaged worker passed 326 focused tests. Clean and upgrade preflight passed. An isolated startup used the same two DLLs and worker as the public ZIP. Separate Direct IP pairs used the [private harness](VIDEO-REVIEW.md#crossroads), staged encounters and disposable saves.

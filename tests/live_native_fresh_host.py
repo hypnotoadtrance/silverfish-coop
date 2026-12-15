@@ -212,6 +212,9 @@ async def play_pair(seats, shared, proof, review):
     if (shared / "encounter-enabled.json").is_file():
         proof["step"] = "encounter"
         await check_encounter(seats, shared, proof, review)
+    if (shared / "campaign-enabled.json").is_file():
+        from native_campaign_live import run_campaign
+        await run_campaign(seats, shared, proof, review)
     if area in (CROSSROADS, OBSERVATORY):
         proof["step"] = "crossroads"
         await run_crossroads(seats, shared, proof, review)
@@ -343,7 +346,9 @@ async def check_dock(seats, shared, proof, review):
         raise AssertionError(proof["dock_findings"])
 
 
-async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False, encounter=False, wipe=False):
+async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False,
+                 encounter=False, wipe=False, campaign=False, resume=None, ending_only=False, bounty=False,
+                 rejoin_only=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -366,6 +371,12 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
         avatar = (source_checkout / "native/native_fresh_host_avatar.cpp.inc").read_bytes()
         area = OBSERVATORY if OBSERVATORY.encode() in avatar else CROSSROADS
         runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True, "area": area})
+    if campaign:
+        if not (source_checkout / "native/native_campaign_route.cpp.inc").is_file() or dock or encounter or wipe:
+            raise ValueError("Use a standalone campaign check on a Dock build")
+        runtime.write_json(shared / "campaign-enabled.json", {"enabled": True})
+        if bounty:
+            runtime.write_json(shared / "bounty-enabled.json", {"enabled": True})
     if wipe and not (shared / "crossroads-enabled.json").is_file():
         raise ValueError("The wipe check requires --crossroads or --observatory at build time")
     if encounter:
@@ -393,6 +404,10 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                     shutil.copy2(source, saves / source.name)
                 pins = fixtures.enter_context(stage_replica(replica, bundle, work, name, port, proof, source_checkout))
                 assert pins == proof.setdefault("build", pins), "The two replicas received different builds"
+            if resume:
+                from native_campaign_live import copy_checkpoint
+                copy_checkpoint(ISOLATED / "proof", resume, case, name)
+                check_saved_pair(case / "host/campaigns" / name, profiles["host"], runtime.read_json(shared / "resume.json")["area"])
             if not stage_only:
                 try:
                     if deadline is not None and (deadline - datetime.now(timezone.utc)).total_seconds() < 60:
@@ -417,7 +432,12 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                                 profiles[role], work / "campaigns" / name, work / "clients/local", port,
                                 runtime.Bridge(mailbox, process),
                             )
-                        await play_pair(seats, shared, proof, review)
+                        if resume:
+                            from native_campaign_live import run_campaign
+                            await run_campaign(seats, shared, proof, review, ending_only=ending_only,
+                                               rejoin_only=rejoin_only)
+                        else:
+                            await play_pair(seats, shared, proof, review)
                 finally:
                     review.mark("Stop" if proof["step"] == "complete" else "Failed at " + proof["step"])
                     proof["exit_before_cleanup"] = {role: process.poll() for role, process in processes.items()}
@@ -465,15 +485,30 @@ if __name__ == "__main__":
     parser.add_argument("--deadline", type=datetime.fromisoformat)
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--review-video", action="store_true", help="Record both private rendered views for visual review")
+    steps = parser.add_mutually_exclusive_group()
+    steps.add_argument("--rejoin-only", action="store_true", help="Verify saved character, wallet and redeemed bounty after a cold restart")
+    steps.add_argument("--ending-only", action="store_true", help="Repeat the ending checks from a private Dock checkpoint")
+    parser.add_argument("--resume", help="Cold-load a copy of a stopped private pair by its eight-digit case ID")
+    parser.add_argument("--bounty", action="store_true", help="Exercise the shared Crossroads bounty in a fresh campaign")
+    parser.add_argument("--campaign", action="store_true", help="Run a fresh campaign through the stock exits")
     parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
     parser.add_argument("--wipe", action="store_true", help="Finish the pair with a stock wipe and recovery")
     parser.add_argument("--encounter", action="store_true", help="Run Dock checks and a guest encounter")
     options = parser.parse_args()
-    if options.stage_only and (options.review_video or options.dock or options.encounter or options.wipe):
+    if options.bounty:
+        if options.resume:
+            parser.error("Use a fresh campaign for --bounty")
+        options.campaign = True
+    if (options.ending_only or options.rejoin_only) and not options.resume:
+        parser.error("An isolated restart requires --resume")
+    if options.resume:
+        options.campaign = True
+    if options.stage_only and (options.review_video or options.dock or options.encounter or options.wipe or options.campaign):
         parser.error("Video review and Dock checks require live game processes")
     if options.deadline is not None and options.deadline.tzinfo is None:
         parser.error("--deadline must include a UTC offset")
     asyncio.run(verify(options.archive.resolve(strict=True), options.sha256,
                        source_checkout=options.source.resolve(strict=True),
                        stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock,
-                       encounter=options.encounter, wipe=options.wipe))
+                       encounter=options.encounter, wipe=options.wipe, campaign=options.campaign, resume=options.resume, ending_only=options.ending_only,
+                       bounty=options.bounty, rejoin_only=options.rejoin_only))

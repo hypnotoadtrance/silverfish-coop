@@ -113,10 +113,17 @@ class Actor:
 
     async def host(self, campaign, port):
         await self.click("host", "host-menu", keys=("new",))
-        await self.click("new", "host-settings", keys=("submit", "password-mode"))
+        resume = (self.pair / "resume.json").is_file()
+        if resume:
+            _, _, menu = await self.click("browse", "host-browse", keys=("back",))
+            key, = (key for key in menu["actions"] if key.startswith("load-"))
+            await self.click(key, "host-settings", keys=("submit", "password-mode"))
+        else:
+            await self.click("new", "host-settings", keys=("submit", "password-mode"))
         if (self.pair / "crossroads-enabled.json").is_file():
             await self.click("friendly-fire", "host-settings", keys=("submit", "friendly-fire"))
-        await self.input("set", "campaign", campaign)
+        if not resume:
+            await self.input("set", "campaign", campaign)
         await self.input("set", "bind", "127.0.0.1")
         await self.input("set", "port", str(port))
         await self.input("click", "submit")
@@ -177,6 +184,23 @@ class Actor:
         await self.click("join", "join-address", keys=("connect",), no_password=True)
         await self.input("set", "address", "127.0.0.1")
         await self.input("set", "port", str(port))
+        if (self.pair / "resume.json").is_file():
+            character = runtime.read_json(self.pair / "resume.json")["character"]
+            await self.input("click", "connect")
+            async with asyncio.timeout(30):
+                while True:
+                    sample = self.sample()
+                    if sample and sample[2] and sample[2].get("name", sample[2]["page"]) in ("join-trust", "join-catalogue"):
+                        break
+                    await asyncio.sleep(.05)
+            if "trust" in sample[2]["actions"]:
+                await self.input("click", "trust")
+            key = "character-" + character
+            await self.page("join-catalogue", keys=(key,), no_password=True, characters=1)
+            await self.click(key, "join-confirm", keys=("confirm",), no_password=True)
+            await self.input("click", "confirm")
+            return {"admission": await self.admission("join"), "character_id": character,
+                    "host_pid": host["pid"], "resumed": True}
         await self.click("connect", "join-trust", keys=("trust",), no_password=True)
         revision, lease, _ = await self.click("trust", "join-catalogue", keys=("new-character",),
                                               no_password=True, characters=0)
