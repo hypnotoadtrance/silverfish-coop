@@ -4855,6 +4855,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.zone_epoch = "visit"
         by_id = {guest.guest_id: guest for guest in guests}
         host.members = SimpleNamespace(members=guests, get=by_id.get)
+        host.stopping = False
         host.native_requests = service.NativeRequestQueue(host.native_request_peers)
         host.native_request_ready = asyncio.Event()
 

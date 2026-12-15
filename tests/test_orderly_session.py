@@ -163,6 +163,29 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
             resumed = store.activate(guest_id, invite["credential"], character)
             self.assertTrue(resumed["resumed"])
 
+    async def test_simultaneous_escape_releases_pending_guest_leave_before_link_close(self):
+        with CampaignStore(Path(self.enterContext(tempfile.TemporaryDirectory())) / "save") as store:
+            invite = store.issue_invitation("Alice", "Scout")
+            host = self.host(store, invite)
+            host.roles = lambda: {"host": "host", "guest": invite["character_id"]}
+            host.native_requests = service.NativeRequestQueue(host.native_request_peers)
+            relay = SimpleNamespace(announce_session_end=AsyncMock(return_value=1))
+            request = {"action": link.GUEST_LEAVE, "operation_id": OPERATION, "target": EPOCH}
+            leave = asyncio.create_task(host.enqueue_native_request(invite["guest_id"], request))
+            await asyncio.wait_for(host.native_request_ready.wait(), 1)
+            host.checkpoint_native.side_effect = RuntimeError("incomplete")
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                await host.end_session("bridge", relay)
+            self.assertFalse(leave.done())
+            host.checkpoint_native.side_effect = None
+            await host.end_session("bridge", relay)
+            self.assertTrue(host.native_requests.empty())
+            self.assertFalse(host.native_request_ready.is_set())
+            self.assertFalse((await asyncio.wait_for(leave, .5))["ok"])
+            late = await asyncio.wait_for(host.enqueue_native_request(invite["guest_id"], request), .5)
+            self.assertFalse(late["ok"])
+            relay.announce_session_end.assert_awaited_once()
+
     async def test_host_end_announces_only_after_exact_paired_commit(self):
         with CampaignStore(Path(self.enterContext(tempfile.TemporaryDirectory())) / "save") as store:
             invite = store.issue_invitation("Alice", "Scout")

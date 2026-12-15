@@ -1189,6 +1189,10 @@ class Host:
             self.transitioning = False
         self.session_stop_reason = "host_session_ended"
         self.stopping = True
+        # A guest can press Continue while the paired checkpoint is pending.
+        # The game loop will no longer service those requests, but HostLink
+        # waits for their replies before it can return the host to title.
+        self.refuse_pending_native_requests()
         peers_acknowledged = 0
         with contextlib.suppress(OSError, RuntimeError):
             peers_acknowledged = await transport.announce_session_end(self.control.generation, revision)
@@ -3572,7 +3576,19 @@ class Host:
         return (self.zone_epoch, game.get("map"), game.get("save_scope"),
                 game.get("pawns", {}).get("local", {}).get("name"))
 
+    def refuse_pending_native_requests(self) -> None:
+        while not self.native_requests.empty():
+            try:
+                entry = self.native_requests.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not entry.response.done():
+                entry.response.set_result({"ok": False, "error": "game_snapshot_unavailable"})
+        self.native_request_ready.clear()
+
     async def enqueue_native_request(self, guest_id: str, request: dict) -> dict:
+        if self.stopping:
+            return {"ok": False, "error": "game_snapshot_unavailable"}
         identity = self.authenticated_guest(guest_id)
         transport_current = link.host_action_current.get()
         lease = self.guest_lease_ids().get(identity[1]) if identity else None
@@ -7412,6 +7428,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 try:
                     if controller:
                         controller.stopping = True
+                        controller.refuse_pending_native_requests()
                         reason = controller.session_stop_reason
                         if (transport is not None and reason != "host_session_ended"
                                 and (result == "failed" or controller.native_checkpoint_unsafe)
