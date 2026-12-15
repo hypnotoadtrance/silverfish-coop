@@ -1,4 +1,7 @@
 #include "session_exit_input.hpp"
+#include "campaign_escape.hpp"
+#include <Unreal/Property/FSoftObjectProperty.hpp>
+#include <Unreal/SoftObjectPtr.hpp>
 #include "interaction_input.hpp"
 #include "title_surface.hpp"
 #include "world_path.hpp"
@@ -724,7 +727,7 @@ namespace
     std::optional<Exit> pending, published;
     std::uint64_t serial{};
     std::array<Hooks::GlobalCallbackId, 3> hooks{Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
-    U::FName quit_event{}, save_event{};
+    U::FName quit_event{}, save_event{}, travel_event{};
 
     void clear_native_scene(Role role)
     {
@@ -771,10 +774,11 @@ namespace
         return pause;
     }
 
-    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function, bool party_press)
+    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function, bool party_press, void* args)
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw() ||
-            !function || call.OriginalFunctionCallPrevented()) return;
+            !function) return;
+        if (call.OriginalFunctionCallPrevented() && function->GetFName() != travel_event) return;
         if (widget && party_options.menu.Get() &&
             (widget == party_options.button.Get() || std::ranges::any_of(party_options.controls,
                 [widget](const auto& control) { return widget == control.Get(); })))
@@ -789,6 +793,27 @@ namespace
             return;
         }
         const auto name = function->GetFName();
+        // The last page of the stock escape screen requests a solo title
+        // load. Route only that request through the current co-op exit lease.
+        // Earlier pages and ordinary zone travel must never count as consent.
+        if (name == travel_event && args && native_scene && widget == native_scene->seat.instance.Get() &&
+            function == script(instance_path, STR("Prep_OpenNextLevel")) &&
+            silverfish::campaign_escape::state(native_scene->seat.controller.Get()) ==
+                silverfish::campaign_escape::Menu::escaped)
+        {
+            auto* level = silverfish::weather_reflection::field<U::FSoftObjectProperty>(function, STR("Level"));
+            if (!level || !level->HasAnyPropertyFlags(U::CPF_Parm) || level->GetOffset_Internal() != 0 ||
+                level->GetSize() != sizeof(U::FSoftObjectPtr)) return;
+            const auto asset = level->ContainerPtrToValuePtr<U::FSoftObjectPtr>(args)->ToSoftObjectPath().GetAssetPathString();
+            if (RC::StringViewType{*asset} != STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P")) return;
+            const auto lease = read_lease();
+            if (!lease || lease->native_scene != native_scene->identity.native_scene ||
+                !native_scene->seat.current(*lease) || serial >= max_serial) return;
+            if (!call.OriginalFunctionCallPrevented()) call.PreventOriginalFunctionCall();
+            if (call.OriginalFunctionCallPrevented() && publish(*lease, serial + 1, Intent::quit_to_menu))
+                ++serial;
+            return;
+        }
         if (name != quit_event && name != save_event) return;
         auto lease = read_lease();
         if ((!lease && !published && !native_scene) || !exact(widget, pause_path)) return;
@@ -978,15 +1003,16 @@ namespace silverfish::native_session_exit_input
     {
         if (installed.load(std::memory_order_acquire) || !enabled(L"SILVERFISH_COOP_EMBEDDED_ENGINE") ||
             !enabled(L"SILVERFISH_COOP_NATIVE_ZONE")) return;
+        travel_event = U::FName{STR("Prep_OpenNextLevel"), U::FNAME_Add};
         quit_event = U::FName{quit_name, U::FNAME_Add};
         save_event = U::FName{save_name, U::FNAME_Add};
         hooks[0] = Hooks::RegisterProcessEventPreCallback(
-            [](Iteration& call, U::UObject* widget, U::UFunction* function, void*) {
-                intercept(call, widget, function, true);
+            [](Iteration& call, U::UObject* widget, U::UFunction* function, void* args) {
+                intercept(call, widget, function, true, args);
             }, {false, false, owner, STR("Route exact stock Pause exit input")});
         hooks[1] = Hooks::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* widget, U::FFrame& frame, void*) {
-                if (widget == frame.Object()) intercept(call, widget, frame.Node(), false);
+                if (widget == frame.Object()) intercept(call, widget, frame.Node(), false, frame.Locals());
             }, {false, false, owner, STR("Route exact Blueprint Pause exit input")});
         hooks[2] = Hooks::RegisterEngineTickPreCallback(
             [](Iteration&, U::UEngine*, float, bool) { tick(); },
