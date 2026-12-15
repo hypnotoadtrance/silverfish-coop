@@ -258,6 +258,33 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
         ])
         client.gameplay_action.assert_not_awaited()
 
+    async def test_escape_follows_settlement_once_for_the_current_visit(self):
+        wallet = native_wallet.GuestWallet()
+        scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")
+        save = CHARACTER.replace("-", "")
+        client = SimpleNamespace(
+            bridge=SimpleNamespace(local_bridge=object(), command=AsyncMock(), snapshot=dict),
+            stock_interaction_scope=lambda: scope, gameplay={"shared_wallet": 60, native_wallet.ACK: [],
+                native_wallet.DEBT: 0, native_wallet.ESCAPE: "e" * 32},
+            gameplay_seen=time.monotonic(), last_game={"native_resident_guest_status": True, "save_scope": save},
+            gameplay_action=AsyncMock(), control=Mock(),
+        )
+        async def settle():
+            await wallet.sync(client)
+            await wallet.projection_job[1]
+            await wallet.sync(client)
+
+        await settle()
+        self.assertEqual(client.bridge.command.await_count, 1)
+        client.gameplay[native_wallet.ESCAPE] = VISIT
+        await settle()
+        await wallet.sync(client)
+        calls = client.bridge.command.await_args_list
+        self.assertEqual([c.args[0] for c in calls], [native_wallet.RESIDENT_SYNC] * 2 + [native_wallet.SHOW_ESCAPE])
+        self.assertEqual(calls[-1].args, (native_wallet.SHOW_ESCAPE, *scope, save))
+        self.assertIsNone(wallet.projection_job)
+        await wallet.close()
+
     async def test_guest_ignores_an_older_wallet_frame_after_acknowledgement(self):
         wallet = native_wallet.GuestWallet()
         scope = (SESSION, VISIT, OBSERVATORY, "exact pawn")

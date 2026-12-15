@@ -21,6 +21,9 @@ CHANGE = "wallet_guest_change"
 ACK = "wallet_guest_ack"
 DEBT = "shared_debt"
 DEBT_STATUS = "native_debt_balance"
+ESCAPE_STATUS = "native_campaign_escaped"
+ESCAPE = "campaign_escape_visit"
+SHOW_ESCAPE = "native-resident-escape-show"
 MAX_TOTAL = 2**53 - 1
 MIN_CASH, MAX_CASH = -(2**31), 2**31 - 1
 _NUMBER = re.compile(r"-?[0-9]{1,16}")
@@ -137,6 +140,7 @@ class _Projection(NamedTuple):
     total: int
     debt: int | None
     generation: int
+    escaped: bool = False
 
     @property
     def binding(self):
@@ -182,6 +186,14 @@ class GuestWallet:
             await client.bridge.command(RESIDENT_SYNC, *projection.scope, projection.save, self.stream,
                                         *map(str, projection.amounts), timeout=2, update_status=False,
                                         skip_if_busy=True)
+            # The stock ending reads the local wallet when it opens. Only present
+            # it after the final shared balances have reached this exact pawn.
+            if projection.escaped:
+                if (projection_binding(client, projection.scope) != projection.binding
+                        or client.gameplay.get(ESCAPE) != projection.scope[1]):
+                    return .05
+                await client.bridge.command(SHOW_ESCAPE, *projection.scope, projection.save,
+                                            timeout=2, update_status=False, skip_if_busy=True)
         except LocalCommandDeferred:
             return .05
         except (OSError, RuntimeError, ValueError) as error:
@@ -237,7 +249,8 @@ class GuestWallet:
         debt = client.gameplay.get(DEBT)
         if type(debt) is not int or not MIN_CASH <= debt <= MAX_CASH:
             debt = None
-        projection = _Projection(scope, save, balance, sequence, total, debt, generation)
+        escaped = resident and debt is not None and client.gameplay.get(ESCAPE) == scope[1]
+        projection = _Projection(scope, save, balance, sequence, total, debt, generation, escaped)
         if projection != self.projection:
             if resident:
                 if self.projection_job is None and time.monotonic() >= self.projection_retry_after:

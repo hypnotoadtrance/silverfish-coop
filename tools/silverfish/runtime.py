@@ -4480,6 +4480,8 @@ class Bridge:
                     })
                 elif fields[0] == "wallet" and len(fields) == 2:
                     data["native_wallet"] = None if fields[1] == "-" else int(fields[1])
+                elif fields == ["campaign-escaped", "1"] and data.get("state") == "hosting":
+                    data[native_wallet.ESCAPE_STATUS] = True
                 elif fields[0] == "campaign-debt" and len(fields) == 2 and data.get("state") == "hosting":
                     debt = int(fields[1])
                     if native_wallet.MIN_CASH <= debt <= native_wallet.MAX_CASH:
@@ -5698,6 +5700,12 @@ class Bridge:
                 return native_resident_party.parse_reply(raw, fields)
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST):
                 return native_resident_wipe.parse_reply(raw, fields)
+            if action == native_wallet.SHOW_ESCAPE:
+                expected = ("native-resident-escape-reply", "1", fields[0], *fields[2:])
+                row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
+                if tuple(row[:-1]) != expected or row[-1] != "shown":
+                    raise RuntimeError("Campaign escape screen did not open in the current visit")
+                return None
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
                 return native_wallet.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:

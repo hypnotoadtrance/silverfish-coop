@@ -53,6 +53,7 @@
 #include "stock_trade_menu.hpp"
 #include "resident_sewer.hpp"
 #include "resident_wallet.hpp"
+#include "campaign_escape.hpp"
 #include "resident_cash_popup.hpp"
 #include "resident_crate_input_wake.hpp"
 #include "session_exit_input.hpp"
@@ -296,7 +297,8 @@ namespace
         resident_cube_options, resident_dream_stock,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         resident_world_loot_cancel_preview, resident_world_drop_release,
-        host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
+        host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained,
+        resident_escape
     };
     constexpr std::string_view breakables_action = "native-resident-breakables-project";
     constexpr std::string_view acid_action = "native-resident-acid-pools-project";
@@ -673,6 +675,7 @@ namespace
             {
                 if (action == quest_project_action) return NativeCommand::resident_quest_project;
                 if (action == quest_xp_projection_action) return NativeCommand::resident_quest_xp_project;
+                if (action == "native-resident-escape-show") return NativeCommand::resident_escape;
                 if (action == wallet_sync_action) return NativeCommand::resident_wallet_sync;
                 if (action == breakables_action) return NativeCommand::resident_breakables_project;
                 if (action == acid_action) return NativeCommand::resident_acid_project;
@@ -4703,6 +4706,9 @@ namespace
                     silverfish::native_loot_crate_input::append_host_crate_unlocks(frame, world, observation->map);
                     if (silverfish::stock_enemy_drops::pending_farmhouse_birth(connection.world))
                         frame.append("native-buried-birth-pending\t1\n");
+                    if (connection.clients && silverfish::campaign_escape::state(connection.controller) ==
+                        silverfish::campaign_escape::Menu::escaped)
+                        frame.append("campaign-escaped\t1\n");
                     if (const auto balances = wallets::Wallet::read_balances(save))
                     {
                         frame.append("wallet\t").append(std::to_string(balances->cash)).push_back('\n');
@@ -10375,6 +10381,29 @@ namespace
 
 #include "resident_bag_bridge.cpp.inc"
 
+    void dispatch_resident_escape(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, action, fields.size() == 7)) return;
+        namespace guest = silverfish::native_guest_join;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        std::string_view status = "escape_scope_unavailable";
+        if (world && observation::world_package(world) == fields[4])
+        {
+            const auto seat = guest::observe_ordinary(world, std::nullopt);
+            if (seat && seat->phase == observation::Phase::connected && seat->connection &&
+                !seat->connection->pawns.empty() && seat->connection->pawns.front().name == fields[5])
+                if (const auto visit = guest::ordinary_visit(*seat->connection); visit &&
+                    std::array{visit->session, visit->visit, visit->map, visit->scope} ==
+                        std::array{fields[2], fields[3], fields[4], fields[6]})
+                    status = silverfish::campaign_escape::show(seat->connection->controller);
+        }
+        std::string reply;
+        append_loot_columns(reply, {"native-resident-escape-reply", "1", fields[0], fields[2], fields[3],
+            fields[4], fields[5], fields[6], status.empty() ? "shown" : status});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
     void dispatch_resident_wallet(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
     {
@@ -10797,6 +10826,8 @@ namespace
             dispatch_resident_hurt(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_wipe_host || action == NativeCommand::resident_wipe_guest)
             dispatch_resident_wipe(ticket, action, fields, engine);
+        else if (action == NativeCommand::resident_escape)
+            dispatch_resident_escape(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_wallet_sync || action == NativeCommand::resident_wallet_report)
             dispatch_resident_wallet(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_reputation_project)
@@ -11797,6 +11828,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_quest = resident_quest_command(native_action);
     const bool resident_shop_view = native_action == NativeCommand::resident_shop_view;
     const bool resident_shop_item = native_action == NativeCommand::resident_shop_item;
+    const bool resident_escape = native_action == NativeCommand::resident_escape;
     const bool resident_wallet_sync = native_action == NativeCommand::resident_wallet_sync;
     const bool resident_wallet_report = native_action == NativeCommand::resident_wallet_report;
     const bool party_host = native_action == NativeCommand::resident_party_host;
@@ -11835,7 +11867,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
                           && !power_project && !power_release && !world_roster_project && !resident_weather && !resident_spatial_cues &&
                           !resident_avatar && !projectile_prop_ack &&
                           !resident_quest && !resident_shop_view &&
-                          !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view && !sewer_guest &&
+                          !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_escape && !resident_barter_view && !sewer_guest &&
                           !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !mindcore_lease && !tape_project && !tape_notice && !cash_popup &&
                           !scientist_progress && !party_guest && !party_markers && !resident_hurt && !wipe_guest) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
@@ -11892,6 +11924,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_shop_view && !shop_view_field_count(parsed->values[1], parsed->count)) ||
             (resident_shop_item && !shop_item_field_count({parsed->values.data(), parsed->count})) ||
             (resident_merchant && !merchant_field_count(parsed->values[1], parsed->count)) ||
+            (resident_escape && parsed->count != 7) ||
             (resident_wallet_sync && parsed->count != 11 && parsed->count != 12) ||
             (resident_wallet_report && parsed->count != 9) ||
             (resident_reputation && parsed->count != 7) ||

@@ -1350,6 +1350,8 @@ class Host:
         debt = self.last_game.get(native_wallet.DEBT_STATUS)
         if self.native_zones and type(debt) is int:
             view[native_wallet.DEBT] = debt
+            if self.last_game.get(native_wallet.ESCAPE_STATUS) is True and not self.transitioning:
+                view[native_wallet.ESCAPE] = self.zone_epoch
         merchant_revisions = self.last_game.get(native_finite_shop.STOCK_REVISION)
         if merchant_revisions and not self.transitioning:
             view[native_finite_shop.STOCK_REVISION] = {
@@ -6789,7 +6791,8 @@ class Host:
         avatar_rows = self.avatar_looks.source_rows(self) if self.resident_native_host else {}
         wipe_state = self.resident_wipe.signature() if game.get(native_resident_wipe.CAPABILITY) else None
         state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal, wipe_state,
-                 game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
+                 game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_wallet.ESCAPE_STATUS),
+                 game.get(native_stock_reputation.STATUS),
                  game.get(native_finite_shop.STOCK_REVISION), self.world_loot.moving_ids(*scope),
                  self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
