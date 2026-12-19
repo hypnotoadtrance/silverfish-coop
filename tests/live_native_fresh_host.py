@@ -410,7 +410,7 @@ async def replace_guest(seats, shared, proof, processes):
 async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False,
                  encounter=False, wipe=False, campaign=False, resume=None, ending_only=False, bounty=False,
                  rejoin_only=False, travel_guard=False, settle_debt=False, interrupt_guest=False,
-                 friendly_fire=True, guest_first=False):
+                 friendly_fire=True, guest_first=False, animation_pass=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -442,6 +442,9 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
         runtime.write_json(shared / "campaign-enabled.json", {"enabled": True})
         if bounty:
             runtime.write_json(shared / "bounty-enabled.json", {"enabled": True})
+    if animation_pass and (not review_video or stage_only or campaign or wipe or
+                           not (source_checkout / "native/native_crossroads.cpp.inc").is_file()):
+        raise ValueError("Use a standalone --review-video Crossroads pair to review animations")
     if wipe and not (shared / "crossroads-enabled.json").is_file():
         raise ValueError("The wipe check requires --crossroads or --observatory at build time")
     if encounter:
@@ -451,7 +454,7 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     port = runtime.spare_udp_port()
     runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
     proof = {"verified": False, "wipe_check": wipe, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
-             "friendly_fire": friendly_fire, "guest_first": guest_first,
+             "friendly_fire": friendly_fire, "guest_first": guest_first, "animation_pass": animation_pass,
              "travel_guard": travel_guard, "settle_debt": settle_debt,
              "archive": str(archive), "archive_sha256": digest, "launches": 0, "pids": {},
              "campaign": name, "archive_files_restored": {}, "replica_files_restored": {}}
@@ -519,7 +522,7 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                         raise RuntimeError(f"Could not stop both private processes: {results}")
         if not stage_only:
             proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof.get("recovered_map", proof["map"]))
-            if proof["map"] == CROSSROADS and "crossroads" in proof and not proof["crossroads_findings"]:
+            if not animation_pass and proof["map"] == CROSSROADS and "crossroads" in proof and not proof["crossroads_findings"]:
                 proof["guest_player_impact"] = verify_player_impact(
                     proof, (case / "guest/UE4SS.log").read_text(encoding="utf-8", errors="replace"))
         proof["verified"] = stage_only or (proof["step"] == "complete" and not proof.get("crossroads_findings"))
@@ -558,6 +561,7 @@ if __name__ == "__main__":
                         help="source checkout that matches the embedded fixture worker")
     parser.add_argument("--deadline", type=datetime.fromisoformat)
     parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--animation-pass", action="store_true", help="Exercise observer clips in both rendered games")
     parser.add_argument("--review-video", action="store_true", help="Record both private rendered views for visual review")
     steps = parser.add_mutually_exclusive_group()
     steps.add_argument("--rejoin-only", action="store_true", help="Verify saved character, wallet and redeemed bounty after a cold restart")
@@ -603,4 +607,4 @@ if __name__ == "__main__":
                        encounter=options.encounter, wipe=options.wipe, campaign=options.campaign, resume=options.resume, ending_only=options.ending_only,
                        bounty=options.bounty, rejoin_only=options.rejoin_only,
                        travel_guard=options.travel_guard, settle_debt=options.settle_debt, interrupt_guest=options.interrupt_guest,
-                       friendly_fire=not options.no_friendly_fire, guest_first=options.guest_first))
+                       friendly_fire=not options.no_friendly_fire, guest_first=options.guest_first, animation_pass=options.animation_pass))

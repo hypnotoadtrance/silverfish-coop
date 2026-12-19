@@ -118,14 +118,33 @@ async def run_crossroads(seats, shared, proof, review):
         # untouched on both seats. Preserve the first result in the step log.
         for attempt in range(2):
             await command(target + "-aim", ("guest",))
-            await asyncio.sleep(.3)
+            await asyncio.sleep(.1 if attempt else .3)
             value, = await command(target + "-swing", ("guest",))
             assert value == "swing", value
-            await asyncio.sleep(2)
-            after = await command(target + "-read")
+            if target == "glass":
+                # Leave the acid on first contact. Still require both games
+                # to remove the bottle before advancing to the next case.
+                clear = False
+                for _ in range(10):
+                    await asyncio.sleep(.18)
+                    after = await command("glass-read")
+                    if "absent" in after and not clear:
+                        await command("approach")
+                        clear = True
+                    if after == ["absent", "absent"]:
+                        break
+            else:
+                await asyncio.sleep(2)
+                after = await command(target + "-read")
             if target != "glass" or after != before or attempt:
                 break
             proof["glass_retry"] = True
+            # The tall cupboard can obstruct the blade once the guest lands.
+            # Re-approach and aim from above its lip on the second attempt.
+            await command("approach")
+            await asyncio.sleep(.5)
+            await command("glass-approach")
+            await asyncio.sleep(.12)
         if target == "player":
             check_player_hit(before, after)
             assert before[1] == after[1], "guest state changed during melee"
@@ -305,17 +324,54 @@ async def run_crossroads(seats, shared, proof, review):
                 return
         raise AssertionError(steps[-1])
 
+    if proof.get("animation_pass"):
+        # These are controlled samples on the real observer rigs. The normal
+        # route checks live player inputs, damage and recovery separately.
+        clips = proof["observer_clips"] = {}
+        await command("player-ranged-approach")
+        for step, expected in (
+                ("pistol", "HandGun_Lowered_BlendSpace"), ("offhand", "HandGun_Lowered_OneHand_BlendSpace"),
+                ("unarmed", "Unarmed_Walk_Blendspace"), ("idle", "Rifle_Lowered_BlendSpace"),
+                ("walk", "Rifle_Lowered_BlendSpace"), ("run", "Rifle_Lowered_BlendSpace"),
+                ("aim", "Rifle_Aiming_Idle"), ("lean-aim", "Rifle_Aiming_Idle"), ("walk-aim", "RifleWalk_BlendSpace"),
+                ("crouch", "RifleCrouch_BlendSpace"), ("crouch-walk", "RifleCrouch_BlendSpace"),
+                ("crouch-aim", "RifleCrouch_BlendSpace"),
+                ("crouch-empty", "Crouching_Idle"), ("crouch-empty-walk", "Crouched_Walking"),
+                ("air", "Rifle_Falling"),
+                ("land", "Falling_To_Landing_Subtle"), ("ladder", "Climbing_A_Rope"),
+                ("climb", "Climbing_A_Rope"), ("float", "Treading_Water"), ("swim", "Swimming"),
+                ("sprint-swim", "SwimmingFast"), ("reload", "Reloading"), ("throw", "Toss_Grenade"),
+                ("interact", "Picking_Up_Fast"), ("hold", "Rifle_Lowered_BlendSpace"),
+                ("use", "Picking_Up_Fast"), ("hit", "Light_Hit_Reaction01"),
+                ("down", "Prone"), ("crawl", "Low_Crawl"), ("rise", "Stand_Up"),
+                ("restored", "Rifle_Lowered_BlendSpace")):
+            if step == "idle":
+                await command("prepare")
+                await asyncio.sleep(.8)
+            review.mark("Animation / " + step)
+            assert await command("anim-" + step) == ["queued", "queued"]
+            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9}.get(step, .64))
+            values = clips[step] = await command("anim-read")
+            for role, value in zip(both, values):
+                if expected not in value.split(",") or (step == "hold" and "," in value):
+                    issues.append(f"{role} {step} expected {expected}, got {value}")
+        await command("anim-end")
+        return
+
+    # Finish drawing the rifle during squad setup. Fight the full worker
+    # squad last so an early wipe cannot block unrelated input checks.
     for name, scenario in (("jump", jump), ("actors", scan),
                            ("equip melee", lambda: command("pipe")),
                            ("friendly fire", lambda: melee("player")),
                            ("loadout", lambda: command("prepare")),
                            ("ranged friendly fire", ranged_friendly_fire),
-                           ("population", population), ("moving NPC", lambda: combat("boar")),
                            ("jammer", lambda: combat("jammer")),
                            ("office", latch), ("TV", television),
-                           ("hostility", hostility),
                            ("reequip melee", lambda: command("pipe")),
-                           ("prop impact", lambda: melee("glass")), ("wipe", wipe)):
+                           ("prop impact", lambda: melee("glass")),
+                           ("reequip rifle", lambda: command("prepare")),
+                           ("population", population), ("hostility", hostility),
+                           ("moving NPC", lambda: combat("boar")), ("wipe", wipe)):
         if name == "wipe" and not proof.get("wipe_check"):
             continue
         observatory = proof.get("map") == OBSERVATORY

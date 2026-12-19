@@ -75,6 +75,16 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         host ? object_field(local.actor, STR("Save")) : visit->save};
     if (!door::qualified_seat(seat)) return reject("crossroads_seat_unavailable");
     if (scene.world.Get() != world || action == "scan") scene.refresh(world, local.actor);
+    if (action.starts_with("anim-"))
+    {
+        auto* peer = U::Cast<U::AActor>(scene.partner.Get());
+        if (!reflection::live_actor(peer, world)) return reject("review_peer_missing");
+        review_video::paired_framing = action != "anim-end";
+        if (action != "anim-end") review_video::face_peer(local, peer, true);
+        else review_video::framing_until = {};
+        result = pair_animation(action.substr(5));
+        return {true, false, result};
+    }
     if (host && action == "populate")
     {
         const auto spawn = [](bool present, bool created) { return present ? "existing" : created ? "spawned" : "missing"; };
@@ -191,8 +201,11 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
                 }
             return false;
         };
-        if (!player && host && !place(local.actor, boar || npc ? 510. : 220., television ? 3 : 4)) return reject("crossroads_host_position");
-        const double spacing = boar || npc || jammer ? 405. : action == "player-ranged-approach" ? 290. : glass ? 65. : 110.;
+        // A randomized rooftop jammer can be just above the water. Start
+        // closer to its platform to reduce the chance of missing the edge.
+        const double observer = boar || npc ? 510. : jammer ? 125. : 220.;
+        if (!player && host && !place(local.actor, observer, television ? 3 : 4)) return reject("crossroads_host_position");
+        const double spacing = boar || npc ? 405. : action == "player-ranged-approach" ? 290. : jammer ? 125. : glass ? 65. : 110.;
         if (!place(pawn, spacing, television ? 4 : 0)) return reject("crossroads_guest_position");
         return {true, true, "positioned"};
     }

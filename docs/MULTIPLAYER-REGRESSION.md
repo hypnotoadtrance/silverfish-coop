@@ -1,5 +1,17 @@
 # Multiplayer regression record
 
+## December 19, 2026 · Host and guest animations
+
+**rc-723450e** passed [31 controlled animation checks](VIDEO-REVIEW.md#review-host-and-guest-animations) on each observer in an isolated Direct IP pair. The test read the asset the game bound to each remote character. It covered rifle and pistol holds, offhand light, walk and run, aim and lean, crouching, landing, climbing, swimming, reload, throw, interaction, item use, hit reaction, downing, crawl and recovery. Holding Interact produced one reach.
+
+Reviewing both views caught a raised muzzle during level aim, empty-handed crouches with a rifle, and weapons visible in the crawl and early stand-up. After correction, the recorded rifle followed the sight line and the weapon returned after the rise. The [animation ownership table](DESIGN.md#animation-ownership) describes which movements use stock clips. The ladder and swim samples drove the rig in place. They do not establish contact with a ladder or water. The recordings were muted.
+
+A separate Crossroads run passed with pipe and rifle hits, a moving boar, the jammer, office latch, TV, acid bottle, NPC hostility and guest-first wipe recovery. Both views showed the players back in the Observatory. The guest kept two items and the host kept four.
+
+Four knife and robot runs failed to complete every check in one session. An early fight and lingering acid damage disrupted later inputs. The knife also missed the bottle behind the cupboard in one run. The guest destroyed it in another. The runner now schedules the fight last and moves the guest clear of the acid on contact. Forced placement near a randomized jammer could put the host camera below terrain even when both peers agreed on destruction. Keep the knife contact and rooftop setup open for follow-up.
+
+The animation pass used ten isolated pairs across development and verification. Both replicas were restored and single-player saves stayed unchanged. A separate cold launch used the release binaries. Clean and upgrade preflights and 151 focused checks against the packaged worker passed. The public ZIP matched its published SHA-256. [Separate-PC checks](KNOWN-ISSUES.md#current-playtest-checks) include rapid utility swaps, hand placement, timing during combat and a live teammate revival.
+
 ## December 18, 2026 · One host and one guest
 
 **rc-5158598** passed ten isolated Direct IP runs on one Windows PC. These used 21 game launches, including one replacement guest. An additional cold start checked the release binaries. Both game replicas were restored after every run and the copied single-player save slots stayed unchanged.
@@ -18,7 +30,7 @@
 
 [Run the scenarios](VIDEO-REVIEW.md). The fixture supplies equipment, stages positions, invokes selected stock controls and aims test attacks. Nine silent recordings were sampled against the paired game state. Guest replacement ran unrecorded. These checks cover an assisted route through the game, with no claim of every quest, free aiming, real network latency or Steam coverage.
 
-The [release ZIP](RELEASES.md#latest-test-build) matched the GitHub asset digest. Clean installation, upgrade preflight, cold startup and 49 checks against the embedded worker passed. All 2,532 tests also passed with the native test libraries in both the checkout and the extracted worker. The full ZIP suite required developer fixtures for the report tool, stock staging and bootstrap subprocess. The C++ stash ticket, crate wake and mushroom path checks passed separately.
+The [release ZIP](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261215.225731.0-rc.g5158598) matched the GitHub asset digest. Clean installation, upgrade preflight, cold startup and 49 checks against the embedded worker passed. All 2,532 tests also passed with the native test libraries in both the checkout and the extracted worker. The full ZIP suite required developer fixtures for the report tool, stock staging and bootstrap subprocess. The C++ stash ticket, crate wake and mushroom path checks passed separately.
 
 ## December 15, 2026 · Boatman dialogue and rejoin
 

@@ -285,6 +285,21 @@ For supported guest-opened containers, a stock physics prop can accompany the sa
 
 For remote avatars, reuse the stock NPC poses and animations for actions that NPCs already perform, including weapon hold, aim, and fire. Use the matching equipment and action state so the game selects the correct stock pose. Reserve custom posing for actions or rigs without a suitable stock path.
 
+### Animation ownership
+
+The local player keeps the stock first-person camera, input and gameplay notifies. The same [motion renderer](../native/resident_avatar_motion.cpp) handles a guest on the host and a host on the guest. It only writes the co-op display body. A live stock death, simulated physics or a replaced body takes precedence. Stock assets resolve from the installed game and must match the display skeleton.
+
+| Action | Observer playback |
+| --- | --- |
+| Move and look | Unarmed, one-hand, handgun and rifle blends smooth the speed changes. Aimed walking and armed crouching use forward and lateral displacement in the facing direction. Lean and head rotation use the existing smoothed pivots. |
+| Jump and traverse | A falling loop leads to a short landing. Ladder contact pauses the climb when stationary. Swimming selects tread, swim or fast swim. Hands are free on the ladder and in water. |
+| Draw, stow and switch | The [equipment renderer](../native/resident_avatar_equipment.cpp) lowers and raises the display gun relative to its hand socket. A direct swap retires the old rig before drawing the new one. The game owns the real weapon. |
+| Aim, fire and reload | Long guns use a stationary aiming clip and a moving blend. During aim the display gun follows the smoothed sight line while its position stays attached to the hand. Projectile direction still comes from the stock shooter. The mounted gun uses stock cycle clips and recoil. Wet and dry reload cues also time a full-body reload to the weapon clip. |
+| Swing, throw, use and interact | Melee cues select slash, backhand or overhead. A throw cue starts a toss. Item use combines the existing prop animation with a short pickup gesture. A grounded Interact press starts one reach. |
+| Injury and recovery | A health decrease can trigger a flinch. Downed display bodies use prone and crawl poses when stock physics is inactive. The stand-up clip completes before the weapon comes back. Stock death and ragdoll simulation keep control of physical bodies. |
+
+The replaceable pose message still carries one flags byte. Mask it with 0xB0 to distinguish unknown (0), falling (16), grounded (32), swimming (128), climbing (144) and grounded interaction (160). The other bits retain movement, sprint, aim, crouch and downed state. Actions that play once use existing cues or state changes. Seeking observer gestures disables gameplay notifies. The [paired review](VIDEO-REVIEW.md#review-host-and-guest-animations) checks both directions.
+
 ## Compatibility with game updates and other mods
 
 - Discover quest offers, objective items, progress, and reward data from the host’s active stock boards and journal. Use stock acceptance and completion paths for quests with the same recipe. Publish the resulting journal and campaign changes to the party.

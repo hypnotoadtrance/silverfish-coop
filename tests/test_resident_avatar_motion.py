@@ -59,6 +59,18 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(motion._download(packet), ((epoch, 11), {player: sample}))
                 self.assertEqual(motion._upload(motion._encode_upload(epoch, 12, sample)), ((epoch, 12), sample))
 
+    def test_traversal_round_trips_both_directions_without_growing_motion_packets(self):
+        epoch = bytes.fromhex(EPOCH)
+        for flags in (128, 129, 131, 144, 145, 160, 161):
+            sample = flags, 250, -100, 0
+            up = motion._encode_upload(epoch, 19, sample)
+            down = motion._encode_view(epoch, 19, {258: sample})
+            self.assertEqual((len(up), len(down)), (26, 28))
+            self.assertEqual(motion._upload(up), ((epoch, 19), sample))
+            self.assertEqual(motion._download(down), ((epoch, 19), {258: sample}))
+        for flags in (176, 48):
+            self.assertIsNone(motion._upload(upload(EPOCH, 1, flags, 0, 0)))
+
     def test_compact_decoder_rejects_reserved_angles_and_duplicate_players(self):
         header = struct.pack("!B16sI", 2, bytes.fromhex(EPOCH), 9)
         valid = motion._pack_angles(150, -175, 0)

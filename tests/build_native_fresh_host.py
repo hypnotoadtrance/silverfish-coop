@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "51585980647f54a0f1f9dbf830b2e1a1b1153810"
+RELEASE = "723450ee28f4daf315fcab9d0df9045faf28bf48"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -138,6 +138,11 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
         files["native/guest_primary_input.cpp"] = replace(primary, "Wep_RustyPistol.Wep_RustyPistol_C",
                                                          "Wep_BattleRifle_01.Wep_BattleRifle_01_C").encode()
         files["native/native_crossroads.cpp.inc"] = (REPO / "tests/fixtures/native_crossroads.cpp.inc").read_bytes()
+        motion = "native/resident_avatar_motion.cpp"
+        code = subprocess.check_output(["git", "show", f"{RELEASE}:{motion}"], cwd=REPO).decode()
+        fixture = (REPO / "tests/fixtures/native_animation_review.cpp.inc").read_text(encoding="utf-8-sig")
+        code = replace(code, "animate(*pose, *rig, peer, now);", "review_pose(*pose, *rig, peer, now);")
+        files[motion] = replace(code, "bool motion::valid(", fixture + "\nbool motion::valid(").encode()
     if robot:
         # Reuse the moving NPC probe and existing command names. Only change
         # the private target recipe and equipment. Start the host one round
@@ -195,7 +200,7 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
         text = replace(text, "auto intent = door_input::captured_resident_door(press->sequence)",
                        "auto intent = scripted ? door::from_press(seat, press->component) : door_input::captured_resident_door(press->sequence)")
     if "native/native_crossroads.cpp.inc" in inputs:
-        text = "#include <Unreal/AActor.hpp>\nstd::string pair_wipe_chooser(RC::Unreal::UWorld*, bool);\nbool crossroads_spawn(RC::Unreal::UWorld*, bool);\nbool crossroads_host_contact(RC::Unreal::AActor*, RC::Unreal::AActor*);\n" + text
+        text = "#include <Unreal/AActor.hpp>\nstd::string pair_animation(std::string_view);\nstd::string pair_wipe_chooser(RC::Unreal::UWorld*, bool);\nbool crossroads_spawn(RC::Unreal::UWorld*, bool);\nbool crossroads_host_contact(RC::Unreal::AActor*, RC::Unreal::AActor*);\n" + text
     text = replace(text, signature, '    #include "native_review_capture.cpp.inc"\n'
                    '    #include "native_fresh_host_avatar.cpp.inc"\n\n' + signature)
     dispatch = "                dispatch_native_command(engine);"
@@ -276,11 +281,16 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         changed.add("native/anomaly_fields.cpp")
     extra_units = (
         "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
-        "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
+        "native/resident_avatar_motion.cpp", "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
         "native/guest_item.cpp", "native/guest_primary_input.cpp", "native/guest_clock.cpp",
     )
-    if changed - {*extra_units, "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
+    if "native/resident_avatar_motion.hpp" in changed:
+        changed |= {"native/resident_avatar_motion.cpp", "native/resident_avatar_equipment.cpp"}
+    if "native/resident_avatar_weapon_cycle.inc" in changed:
+        changed.add("native/resident_avatar_equipment.cpp")
+    if changed - {*extra_units, "native/resident_avatar_motion.hpp", "native/resident_avatar_motion_wire.cpp.inc",
+                  "native/resident_avatar_weapon_cycle.inc", "native/resident_avatar_wire.cpp.inc", "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
                   "native/native_campaign_route.cpp.inc", "native/native_campaign_board.cpp.inc", "native/campaign_escape.hpp",
                   "native/guest_item.hpp", "native/native_review_capture.cpp.inc",

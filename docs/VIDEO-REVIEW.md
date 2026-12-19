@@ -20,6 +20,14 @@ python -B tests/live_native_fresh_host.py --archive $package.file --sha256 $pack
 
 Omit `--review-video` for the normal test. With it, only the private fixture issues the fixed Unreal viewport screenshot command. The isolated launcher uses copied profiles, no Steam, no sound and no desktop or microphone capture. The test camera frames the host after the guest has checked its components. Treat this view as staged. Stock arrival and the framing step have separate markers.
 
+## Review host and guest animations
+
+Build once with `--crossroads` in the builder command above. Use `--animation-pass --review-video` on the live command. Omit `--animation-pass` for the separate gameplay run with real contact, damage and weapon changes. Add `--wipe` to that gameplay run to check recovery.
+
+The animation run feeds controlled motion samples and one-shot cues to both remote displays. The two cameras use the line between the players so each view stays centered while the other turns. Compare the **Animation** markers with `observer_clips` in the result. Each value comes from the current asset on the live animation instance. A missing clip or a held interaction playing twice fails the check.
+
+The subjects stay in place for the gait and traversal samples. Their actual equipment can differ from the simulated pose. The normal Crossroads run leaves the moving enemy encounter until last so a squad wipe cannot block the earlier door, TV or prop checks. These checks establish rig compatibility and pose selection. Check grip, contact with the ground or ladder, recoil timing, sounds and natural input transitions separately.
+
 ## Campaign route
 
 Use the default Dock build above. Append one of these options to the live command. Each run uses two isolated game processes.

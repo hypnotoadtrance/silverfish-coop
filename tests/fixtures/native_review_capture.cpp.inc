@@ -14,6 +14,8 @@ namespace review_video
     std::optional<U::FWeakObjectPtr> observer, subject, controller;
     std::chrono::steady_clock::time_point framing_until{};
 
+    bool paired_framing{};
+
     void frame_camera(U::UWorld* world)
     {
         if (std::chrono::steady_clock::now() >= framing_until || !observer || !subject || !controller) return;
@@ -26,9 +28,13 @@ namespace review_video
         if (!reflected::live(camera) || camera->GetOuterPrivate() != local) return;
         const auto target = peer->K2_GetActorLocation();
         constexpr auto degrees = 57.29577951308232;
-        const auto angle = peer->K2_GetActorRotation().GetYaw() / degrees;
-        const auto dx = 215. * std::cos(angle) - 54. * std::sin(angle);
-        const auto dy = 215. * std::sin(angle) + 54. * std::cos(angle);
+        // When both seats frame each other, following the other controller's
+        // yaw would turn the two cameras into a feedback loop.
+        const auto origin = static_cast<U::AActor*>(local)->K2_GetActorLocation();
+        const auto angle = paired_framing ? std::atan2(origin.Y() - target.Y(), origin.X() - target.X()) :
+            peer->K2_GetActorRotation().GetYaw() / degrees;
+        const auto dx = 215. * std::cos(angle) - (paired_framing ? 0. : 54.) * std::sin(angle);
+        const auto dy = 215. * std::sin(angle) + (paired_framing ? 0. : 54.) * std::cos(angle);
         const std::array<double, 3> eye{target.X() + dx, target.Y() + dy, target.Z() + 45.};
         for (const auto n : eye) if (!std::isfinite(n)) return;
         const std::array<double, 3> aim{degrees * std::atan2(-35., std::hypot(dx, dy)),
