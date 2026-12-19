@@ -26,7 +26,8 @@ _ANGLE_MASK = (1 << 11) - 1
 _LEAN_MASK = (1 << 9) - 1
 _YAW_OFFSET = 9
 _PITCH_OFFSET = _YAW_OFFSET + 11
-_MOVEMENT_MASK = 127
+_TRAVERSAL = 128
+_MOVEMENT_MASK = 255
 _SPRINTING, _AIRBORNE, _GROUNDED = 2, 16, 32
 
 
@@ -51,7 +52,7 @@ class SnapshotCoverage:
 
 def _valid(sample):
     flags, pitch, yaw, lean = sample
-    return (0 <= flags <= _MOVEMENT_MASK and not (flags & _AIRBORNE and flags & _GROUNDED)
+    return (0 <= flags <= _MOVEMENT_MASK and not (flags & _AIRBORNE and flags & (_GROUNDED | _TRAVERSAL))
             and (pitch == yaw == _NO_AIM or max(abs(pitch), abs(yaw)) <= 18000)
             and abs(lean) <= 4000)
 

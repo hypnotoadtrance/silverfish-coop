@@ -230,7 +230,7 @@
                 if (const auto rig = avatar_view::components(seat.world, peer.player_id))
                     avatar_equipment::sync(seat.world, peer, *rig);
             render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
-                avatar_projection.peers);
+                avatar_projection.peers, avatar_projection.party);
         }
         advance_party_hud(seat, avatar_projection.party);
         if (environment_enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"))

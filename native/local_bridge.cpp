@@ -9115,6 +9115,7 @@ namespace
                     if (serial && *serial && *serial < 1'000'000'000'000'000 && source && *source >= 0 &&
                         local && *local != *source && location && effects::play_throw_sound(pawn, (*use)[2], *location))
                     {
+                        avatar_motion::signal(world, epoch, *source, avatar_motion::Action::toss, .55);
                         if (!message.empty()) message.push_back(',');
                         message.append(std::format("{}:throw_sound", *serial));
                     }
@@ -9136,6 +9137,7 @@ namespace
                         }
                         if (played & equipment::use_visual)
                         {
+                            avatar_motion::signal(world, epoch, *player, avatar_motion::Action::use, .65);
                             if (!message.empty()) message.push_back(',');
                             message.append(std::format("{}:consume_visual", *serial));
                         }

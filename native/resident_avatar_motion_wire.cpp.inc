@@ -82,7 +82,7 @@
     }
 
     void render_resident_avatar_motion(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit,
-        std::string_view binding, std::span<const appearance::Descriptor> peers)
+        std::string_view binding, std::span<const appearance::Descriptor> peers, const auto& party)
     {
         take_resident_avatar_motion(visit, binding);
         const auto count = BridgeClock::now() - resident_motion_frame.received <= avatar_motion_max_age ?
@@ -94,9 +94,11 @@
         {
             if (size == records.size()) break;
             const auto sample = std::ranges::find(samples, peer.player_id, &ResidentMotionRow::player);
+            const auto member = std::ranges::find_if(party, [&](const auto& row) { return row.player_id == peer.player_id; });
             records[size++] = {peer.player_id, peer.look.held_kind,
                 sample == samples.end() ? std::nullopt : std::optional{sample->value},
-                peer.look.flashlight.offhand != 0};
+                peer.look.flashlight.offhand != 0, member == party.end() ? -1 : member->percent,
+                member != party.end() && member->downed, peer.look.held_class};
         }
         avatar_motion::sync(world, session, visit, std::span{records}.first(size));
     }

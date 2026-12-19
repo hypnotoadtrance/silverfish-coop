@@ -1,6 +1,7 @@
 #include "resident_avatar_equipment.hpp"
 #include "resident_avatar_view.hpp"
 #include "stock_recoil.hpp"
+#include "resident_avatar_motion.hpp"
 #include "content_paths.hpp"
 #include "guest_primary_input.hpp"
 #include "interaction_input.hpp"
@@ -618,6 +619,7 @@ namespace
             double recovery{};
         } recoil;
         Pose weapon_rest;
+        Clock::time_point drawing{}, holstering{};
         std::string session, visit, held;
         std::vector<U::FWeakObjectPtr> components;
         std::vector<StockMask> masks;
@@ -657,6 +659,28 @@ namespace
         const auto hand = literal(STR("Weapon_Socket01"));
         auto* socket = property<U::FNameProperty>(rig, STR("AttachSocketName"));
         return !hand.IsNone() && socket && socket->GetPropertyValueInContainer(rig) == hand;
+    }
+
+    // A short hand-space arc for guns with no third-person equip sequence.
+    // Never move the stock actor or its collision. The last draw frame is the
+    // exact authored socket transform, even after a long frame.
+    bool carry_arc(View& view, U::UObject* pawn, Clock::time_point now, bool lowering)
+    {
+        auto* rig = view.weapon_rig.Get();
+        if ((view.stance != appearance::Held::handgun && view.stance != appearance::Held::long_gun) ||
+            !weapon_mounted(view, rig, pawn) || reflect::flag(pawn, STR("Dead")) != false) return false;
+        auto& start = lowering ? view.holstering : view.drawing;
+        if (start == Clock::time_point{}) start = now;
+        const double t = std::clamp(std::chrono::duration<double>(now - start).count() / (lowering ? .16 : .21), 0., 1.);
+        const double ease = t * t * (3. - 2. * t);
+        const double amount = lowering ? ease : 1. - ease;
+        auto pose = view.weapon_rest;
+        pose.rotation[0] -= 32. * amount;
+        pose.rotation[2] += 12. * amount;
+        pose.location[2] -= 3. * amount;
+        if (!move(rig, pose)) return false;
+        if (t == 1.) start = {};
+        return t < 1.;
     }
 
     bool only_owner(U::UObject* component, bool value)
@@ -708,6 +732,7 @@ namespace
         view.cycle = {};
         view.weapon_rig.Reset();
         view.recoil = {};
+        view.drawing = view.holstering = {};
         if (!switching) view.masks.clear();
         view.stock_actor.Reset();
         view.components.clear();
@@ -990,12 +1015,18 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.body.Get() == avatar.body && view.session == descriptor.session && view.visit == descriptor.visit;
     if (empty)
     {
+        if (same_peer && !view.held.empty() && carry_arc(view, avatar.pawn, Clock::now(), true)) return;
         if (!view.held.empty() || !same_peer) retire(view, same_peer);
         else if (Clock::now() >= view.next_check) release_masks(view, true);
         view.held.clear();
         if (view.masks.empty()) views.erase(descriptor.player_id);
         else if (Clock::now() >= view.next_check) view.next_check = Clock::now() + std::chrono::milliseconds(500);
         return;
+    }
+    if (view.holstering != Clock::time_point{})
+    {
+        view.holstering = {};
+        view.drawing = Clock::now();
     }
     if (!same_peer || view.held != descriptor.look.held_class || view.stance != descriptor.look.held_kind)
     {
@@ -1020,6 +1051,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.next_check = {};
     }
     advance_weapon_cycle(world, avatar.pawn, view.weapon_rig.Get(), view.cycle, now);
+    if (view.drawing != Clock::time_point{} &&
+        (view.recoil.recovery > 0. || !carry_arc(view, avatar.pawn, now, false))) view.drawing = {};
     if (view.recoil.recovery > 0.)
     {
         auto* rig = view.weapon_rig.Get();
@@ -1071,6 +1104,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     }
     else
     {
+        carry_arc(view, avatar.pawn, now, false);
         update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
         project_flashlights(view, light);
     }
@@ -1089,12 +1123,16 @@ bool equipment::play_cycle(U::UWorld* world, U::AActor* listener, std::string_vi
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
         !weapon_mounted(view, rig, pawn)) return false;
     const U::FWeakObjectPtr original_pawn{pawn}, original_body{view.body.Get()};
-    return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle, [&] {
+    const bool started = start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle, [&] {
         return original_pawn.Get() == pawn && original_body.Get() && view.body.Get() == original_body.Get() &&
             view.weapon_rig.Get() == rig && current_weapon_body(world, player, view) &&
             reflect::live_actor(pawn, world) && reflect::flag(pawn, STR("Dead")) == false &&
             weapon_mounted(view, rig, pawn);
     });
+    if (started && view.cycle.reload)
+        silverfish::resident_avatar_motion::signal(world, visit, player,
+            silverfish::resident_avatar_motion::Action::reload, view.cycle.length);
+    return started;
 }
 
 bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_view visit, std::int32_t player,

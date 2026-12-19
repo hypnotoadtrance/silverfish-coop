@@ -18,6 +18,7 @@
         std::vector<CycleSound> sounds;
         std::size_t next_sound{};
         std::uint8_t previous_tick{};
+        bool reload{};
     };
 
     U::FEnumProperty* cycle_tick_option(U::UObject* rig)
@@ -248,7 +249,7 @@
         if (!option) return false;
         cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr,
             skin, instance, rig, pawn, Clock::now(),
-            length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig)};
+            length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig), reload};
         *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = 0;
         if (cycle_tick(rig, true)) return true;
         stop_weapon_cycle(rig, cycle);

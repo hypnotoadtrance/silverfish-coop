@@ -15,9 +15,9 @@ namespace silverfish::resident_avatar_motion
     enum Flag : std::uint8_t
     {
         moving = 1, sprinting = 2, aiming = 4, crouched = 8,
-        falling = 16, grounded = 32, downed = 64,
+        falling = 16, grounded = 32, downed = 64, traversal = 128, // grounded marks ladder contact, otherwise swimming.
     };
-    inline constexpr std::uint8_t flag_mask = moving | sprinting | aiming | crouched | falling | grounded | downed;
+    inline constexpr std::uint8_t flag_mask = moving | sprinting | aiming | crouched | falling | grounded | downed | traversal;
 
     struct Aim
     {
@@ -39,12 +39,19 @@ namespace silverfish::resident_avatar_motion
         resident_avatar_appearance::Held held{};
         std::optional<Sample> sample;
         bool offhand_light{};
+        int health{-1};
+        bool incapacitated{};
+        std::string_view equipment;
     };
 
     // The current qualified ordinary host or guest census supplies the local
     // possessed pawn. There are no actor searches or disk operations here.
     std::optional<Sample> observe_local(const session_observation::Snapshot& seat);
     bool valid(const Sample& sample);
+
+    enum class Action { reload, toss, pickup, use };
+    void signal(RC::Unreal::UWorld* world, std::string_view visit, std::int32_t player,
+        Action action, double seconds);
 
     bool play_melee(RC::Unreal::UWorld* world, std::string_view visit, std::int32_t player,
         std::string_view kind, double duration, double fraction);
