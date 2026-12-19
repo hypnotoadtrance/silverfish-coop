@@ -120,7 +120,8 @@ class Actor:
             await self.click(key, "host-settings", keys=("submit", "password-mode"))
         else:
             await self.click("new", "host-settings", keys=("submit", "password-mode"))
-        if (self.pair / "crossroads-enabled.json").is_file():
+        scenario = self.pair / "crossroads-enabled.json"
+        if scenario.is_file() and runtime.read_json(scenario).get("friendly_fire", True):
             await self.click("friendly-fire", "host-settings", keys=("submit", "friendly-fire"))
         if not resume:
             await self.input("set", "campaign", campaign)

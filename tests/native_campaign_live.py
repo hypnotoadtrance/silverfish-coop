@@ -198,10 +198,26 @@ async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoi
                 raise RuntimeError(f"Pair did not settle in {destination}: {replies}")
             await asyncio.sleep(2)
 
-    if (shared / "resume.json").is_file():
+    if (shared / "resume.json").is_file() and "guest_replacement" not in proof:
         await rejoin(seats, shared, proof, review)
     start = next(key for key, value in AREAS.items() if value == proof["map"])
     await arrival(start)
+    if proof.get("travel_guard"):
+        review.mark("Host attempts Dock exit without guest")
+        host = ("host",)
+        await command("stage-hub", host, "positioned")
+        await asyncio.sleep(1)
+        distance = int((await command("distance", host))[0])
+        if distance <= 1500:
+            raise RuntimeError(f"Invalid gate setup, guest only {distance} cm away")
+        initial = int((await command("check-hub", host))[0])
+        await command("enter-hub", host, "walking")
+        await asyncio.sleep(4.5)
+        final = int((await command("check-hub", host))[0])
+        state = await command("status")
+        if state[0] != state[1] or not state[0].startswith(TUTORIAL + "|") or final <= 0:
+            raise RuntimeError(f"Unaccompanied host crossed exit: {state}, {final} cm")
+        proof["guard"] = dict(separation_cm=distance, start_cm=initial, finish_cm=final)
     if rejoin_only:
         old = proof["resume"]
         if visits[0]["cash"] != old["wallet"]:
@@ -300,6 +316,16 @@ async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoi
         await dock("close", roles)
         await asyncio.sleep(1)
 
+    if proof.get("settle_debt"):
+        proof["step"] = "settle_debt"
+        review.mark("Prepare disposable debt-free ending")
+        if visits[-1]["debt"] <= 0:
+            raise RuntimeError("No outstanding debt to settle")
+        await command("settle-debt", ("host",), "settled")
+        await asyncio.sleep(1)
+        await arrival("dock")
+        if visits[-1]["debt"] or visits[-1]["cash"] != visits[-2]["cash"]:
+            raise RuntimeError(f"Debt settlement did not converge: {visits[-2:]}")
     proof["step"] = "boatman_inventory"
     review.mark("Check both inventories")
     counts = proof["dock_inventory"] = await dock("count", BOTH)

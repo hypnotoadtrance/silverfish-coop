@@ -13,22 +13,32 @@ from bootstrap import release_setup
 
 
 _RUNTIME_PARENT = PurePosixPath("SilverFish/Binaries/Win64/ue4ss/Mods/SilverfishCoopEmbeddedRuntime")
-_SHIM_NAME = "_silverfish_snapshot_compare_v1.pyd"
+_SHIMS = {
+    "snapshot": "_silverfish_snapshot_compare_v1.pyd",
+    "datagram": "_silverfish_game_datagram_v1.pyd",
+    "steam": "_silverfish_steam_messages_v1.pyd",
+}
 _RUN = """
 from pathlib import Path
+import os
 import sys
 import unittest
 
-from tools.silverfish import gameplay_snapshot, service
+from tools.silverfish import gameplay_snapshot, link, service, steamworks
 
 repo = Path(sys.argv.pop(1))
 revision = sys.argv.pop(1)
-shim = sys.argv.pop(1) == 'yes'
+shims = sys.argv.pop(1).split(',')
+sdk = sys.argv.pop(1)
+if sdk:
+    os.environ['SILVERFISH_TEST_STEAM_DLL'] = sdk
 runtime = Path(sys.executable).parent
 if not Path(service.__file__).is_relative_to(runtime / 'app'):
     raise RuntimeError('Imported the workspace instead of the packaged worker')
-if shim and gameplay_snapshot._native_copy_frame is None:
-    raise RuntimeError('The optional native snapshot test shim did not load')
+for name, loaded in [('snapshot', gameplay_snapshot._native_copy_frame),
+                     ('datagram', link._native_game_datagram), ('steam', steamworks._native_messages)]:
+    if name in shims and loaded is None:
+        raise RuntimeError(f'The requested {name} test shim did not load')
 print(f'Packaged worker {revision}: {service.__file__}', flush=True)
 sys.path.extend([str(repo), str(repo / 'tests')])
 unittest.main(module=None)
@@ -66,10 +76,16 @@ def main() -> None:
     parser.add_argument("archive", type=Path)
     parser.add_argument("--sha256", required=True, help="Expected checksum reported by the packager")
     parser.add_argument("--revision", required=True, help="Full source commit reported by the packager")
-    parser.add_argument("--snapshot-test-shim", type=Path,
-                        help="Separate offline test extension built from tests/fixtures/native_snapshot_compare_module.cpp")
+    for name in _SHIMS:
+        parser.add_argument(f"--{name}-test-shim", type=Path, help=f"Offline {name} test extension")
+    parser.add_argument("--steam-test-sdk", type=Path, help="Offline Steam SDK fixture DLL")
+    parser.add_argument("--development-fixtures", action="store_true",
+                        help="Also stage the offline report tool, bootstrap and staging inputs for source-only tests")
     parser.add_argument("tests", nargs="+", help="unittest module, class, or test names")
     args = parser.parse_args()
+    if bool(args.steam_test_sdk) != bool(args.steam_test_shim):
+        parser.error("Provide the Steam shim and its offline SDK fixture together")
+    sdk = str(args.steam_test_sdk.resolve(strict=True)) if args.steam_test_sdk else ""
     repo = Path(__file__).resolve().parents[1]
     if not release_setup.REVISION.fullmatch(args.revision):
         parser.error("Supply the full lowercase release revision")
@@ -81,10 +97,24 @@ def main() -> None:
             runtime = Path(temporary)
             with ZipFile(source) as archive:
                 unpack_runtime(archive, runtime, args.revision)
-            if args.snapshot_test_shim is not None:
-                shutil.copyfile(args.snapshot_test_shim, runtime / _SHIM_NAME)
+            if args.development_fixtures:
+                # The embedded interpreter ignores PYTHONPATH, including in the pipe-test
+                # subprocess. Never replace the ZIP's worker or ship these inputs.
+                print("Adding developer-only inputs to the temporary test directory", flush=True)
+                for relative in ("bootstrap/coordinator.py", "tools/compare_network_reports.py"):
+                    target = runtime / "app" / relative
+                    target.parent.mkdir(exist_ok=True)
+                    with (repo / relative).open("rb") as source_file, target.open("xb") as output:
+                        shutil.copyfileobj(source_file, output)
+                shutil.copytree(repo / "mod/SilverfishCoop", runtime / "app/mod/SilverfishCoop")
+            enabled = []
+            for name, filename in _SHIMS.items():
+                extension = getattr(args, f"{name}_test_shim")
+                if extension:
+                    shutil.copyfile(extension, runtime / filename)
+                    enabled.append(name)
             result = subprocess.run([str(runtime / "python.exe"), "-B", "-c", _RUN, str(repo), args.revision,
-                                     "yes" if args.snapshot_test_shim else "no", *args.tests], cwd=runtime)
+                                     ",".join(enabled), sdk, *args.tests], cwd=runtime)
     raise SystemExit(result.returncode)
 
 

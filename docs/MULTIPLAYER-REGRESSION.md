@@ -1,5 +1,25 @@
 # Multiplayer regression record
 
+## December 18, 2026 · One host and one guest
+
+**rc-5158598** passed ten isolated Direct IP runs on one Windows PC. These used 21 game launches, including one replacement guest. An additional cold start checked the release binaries. Both game replicas were restored after every run and the copied single-player save slots stayed unchanged.
+
+| Scenario | Evidence |
+| --- | --- |
+| New characters | Both creators completed. The guest matched the host’s face, eyes, armor and held rig. Three High Jump stacks gave both simulations a jump velocity of 975. |
+| River Dock | Guest radio and circuit changes persisted beyond the preview, then reverted on request. The warehouse worker died in both games and ammunition matched. |
+| Crossroads | Guest attacks killed a moving boar and a worker in separate runs. Both games agreed on the jammer, office latch, door, TV clip and broken acid bottle. One boar death reached the guest after the host. Both recorded death at the two-second follow-up. |
+| Friendly Fire | Pipe, knife and rifle attacks lowered host health when enabled. With damage disabled, the guest hit the host with a knife and rifle. Health stayed at 250 on both seats. The guest still saw blood. Impact logs confirmed the rifle hit the host. |
+| Hostility | The Observatory and Crossroads checks matched the affected NPC’s combat target after scripted host contact. This does not establish a whole faction’s reaction to a thrown prop. |
+| Wipe and recovery | Both confirmation orders worked. The guest submitted two selections and the host four in the guest-first test. The guest briefly saw the title during cross-map recovery. Two cold loads returned to the Observatory. One continued through Crossroads, back through the Observatory and out of River Dock. |
+| Fresh campaign | At 212 m separation, the host stopped 62 cm short of the Dock exit centre. Together they crossed four gates. Both journals advanced and redeemed the jammer bounty once for $200. Both saw the in-debt outcome and returned to the co-op menu. |
+| Rejoin | The fresh campaign loaded at revision 12. The runner stopped only the guest and reconnected in 17.1 seconds. The host session stayed up with one bound guest, the same character, $200 and the redeemed contract. On a separate post-wipe load, the guest’s debt initially read zero and matched the host’s outstanding debt at the next sample two seconds later. |
+| Alternate ending | The fixture cleared debt on a copy of a Dock save. Both screens showed $200 cash and “Debts paid”. The guest’s retained gear added $8 only to their results. Both returned to the co-op menu. |
+
+[Run the scenarios](VIDEO-REVIEW.md). The fixture supplies equipment, stages positions, invokes selected stock controls and aims test attacks. Nine silent recordings were sampled against the paired game state. Guest replacement ran unrecorded. These checks cover an assisted route through the game, with no claim of every quest, free aiming, real network latency or Steam coverage.
+
+The [release ZIP](RELEASES.md#latest-test-build) matched the GitHub asset digest. Clean installation, upgrade preflight, cold startup and 49 checks against the embedded worker passed. All 2,532 tests also passed with the native test libraries in both the checkout and the extracted worker. The full ZIP suite required developer fixtures for the report tool, stock staging and bootstrap subprocess. The C++ stash ticket, crate wake and mushroom path checks passed separately.
+
 ## December 15, 2026 · Boatman dialogue and rejoin
 
 **rc-5158598** on Windows. [Repeat the one-host, one-guest route](VIDEO-REVIEW.md#campaign-route). Both processes ran on the same PC over Direct IP.
@@ -99,26 +119,25 @@ Two combat runs and a separate appearance run used this candidate's gameplay cod
 
 In each combat run, the worker started at 120 health. Host and guest agreed on 34.95 after the first input and death after the second. A second read confirmed death after two seconds. Both inventory counts went from eight to six. The input fixture supplies the item and stages the contact. It cannot establish free aim or real network latency.
 
-### How to repeat the automated checks
+## How to repeat the automated checks
 
-Use the development checkout for the full suite. Run the [isolated pair](VIDEO-REVIEW.md) separately. For a ZIP run, pass the release SHA-256, full commit ID and offline snapshot extension to `tests.verify_packaged_worker`. This selection keeps the developer-only modules in the source run.
+Build the three test extensions and Steam SDK fixture from `tests/fixtures` for the worker’s Python version. Set `$fixtures` to their directory and use the development environment with the worker dependencies. Supply the archive, full commit ID and expected SHA-256 from the build record.
 
 ```powershell
-$sourceOnly = @('test_native_game_datagram', 'test_native_steam_messages',
-    'test_bootstrap_coordinator', 'test_compare_network_reports', 'test_runtime')
-$modules = Get-ChildItem tests -Filter 'test_*.py' | Where-Object BaseName -NotIn $sourceOnly |
-    ForEach-Object { 'tests.' + $_.BaseName }
-python -B -m tests.verify_packaged_worker --sha256 $sha256 --revision $revision --snapshot-test-shim $shim $archive $modules
+$env:PYTHONPATH = "$fixtures;$env:PYTHONPATH"
+$env:SILVERFISH_TEST_STEAM_DLL = "$fixtures/steam_sdk_fixture.dll"
+python -B -m unittest discover -s tests -v
+
+$modules = Get-ChildItem tests -Filter 'test_*.py' | ForEach-Object { 'tests.' + $_.BaseName }
+python -B -m tests.verify_packaged_worker --sha256 $sha256 --revision $revision `
+    --snapshot-test-shim "$fixtures/_silverfish_snapshot_compare_v1.pyd" `
+    --datagram-test-shim "$fixtures/_silverfish_game_datagram_v1.pyd" `
+    --steam-test-shim "$fixtures/_silverfish_steam_messages_v1.pyd" `
+    --steam-test-sdk $env:SILVERFISH_TEST_STEAM_DLL --development-fixtures $archive @modules
 ```
 
-The five source modules cover developer utilities, stock staging, child processes and the two native network fixtures. Check the final summary for skipped tests. The source run needs the three offline native extension modules on `PYTHONPATH` and `SILVERFISH_TEST_STEAM_DLL` pointing to the test adapter.
+Check both summaries for skipped tests. The full verifier adds the offline libraries and developer inputs only under a temporary directory. For a focused check without those additions, follow [release verification](RELEASING.md). Historical Lua-driven game scenarios require a different loader and do not validate the native-only build.
 
-### Separate PC checks
+## Separate PC checks
 
-* Use a fresh Steam lobby for identity, portraits, invitations, join latency, reconnect, voice and a third player trading. These require additional accounts and independent audio devices.
-* Exercise the [Crossroads route](KNOWN-ISSUES.md#current-playtest-checks). The scripted pair covers a Dock worker and two controls. A boar, latched office door, jammer, Friendly Fire, and modded content have different interactions. Their field reports remain open.
-* Run through a transition, a rest and Save and Quit. Reopen the save and inspect all guest slots. The scoped checkpoint check only reads the new campaign and cannot prove a complete multi-map replay.
-
-A test that cannot start, find a target or observe the result is inconclusive. Keep the last successful step and the first disagreement. Recheck the affected path after a change. Recordings are silent and sampled independently of game frames.
-
-See [known issues](KNOWN-ISSUES.md) for the compact group playtest route.
+Use the [Steam retest list](KNOWN-ISSUES.md#current-playtest-checks). Prioritize unscripted hits, visual and audio effects, reconnecting after a crash and confirming a wipe with the actual item picker.

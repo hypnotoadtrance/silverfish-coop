@@ -416,6 +416,17 @@ namespace campaign_route
                 return {true,false,message};
             }
         }
+        // Private endgame setup on a disposable pair. Keep cash unchanged, and
+        // let the ordinary wallet update the guest before talking to the Boatman.
+        if (host && map == dock && action == "settle-debt")
+        {
+            wallets::detail::Flags flags;
+            if (!flags.bind(save)) return reject("route_wallet_not_ready");
+            const auto cash = flags.read(wallets::detail::cash_name());
+            if (!wallets::detail::write_flags(flags, cash, cash.value_or(0), 0).empty())
+                return reject("route_settlement_failed");
+            return {true, true, "settled"};
+        }
         if (action == "status")
         {
             const auto money = wallets::Wallet::read_balances(save);
@@ -453,7 +464,8 @@ namespace campaign_route
             return {true, false, visible ? "escaped" : "in-zone"};
         }
         const bool cross = action.starts_with("enter-");
-        if ((!cross && !action.starts_with("stage-") && !action.starts_with("guest-")) || !host) return reject("invalid_route_action");
+        const bool check = action.starts_with("check-");
+        if ((!cross && !check && !action.starts_with("stage-") && !action.starts_with("guest-")) || !host) return reject("invalid_route_action");
         const bool partner = action.starts_with("guest-");
         if (partner) pawn = peer;
         const auto destination = action.substr(6);
@@ -482,6 +494,14 @@ namespace campaign_route
         };
         const auto depth = (*extent)[along ? 0 : 1], width = (*extent)[along ? 1 : 0];
         if (depth < 1 || width < 50 || (*extent)[2] < 30) return reject("route_bad_extent");
+        if (check)
+        {
+            const auto p = pawn->K2_GetActorLocation();
+            const double signed_distance = (p.X()-(*center)[0])*normal[0] + (p.Y()-(*center)[1])*normal[1];
+            // Positive on the approach side of the exit, negative past its centre.
+            message = std::to_string(int(side(normal) < 0 ? -signed_distance : signed_distance));
+            return {true, false, message};
+        }
         if (cross) return walk(world,pawn,normal,side(normal)<0 ? 1. : -1.)
             ? TitleResult{true,true,"walking"} : reject("route_walk_schema");
         const double offset = (side(normal) < 0 ? -1 : 1) * (depth + 210.);

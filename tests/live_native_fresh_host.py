@@ -22,7 +22,7 @@ from bootstrap import resident_boot_config, resident_drop
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from tools.silverfish.udp_ownership import verify_loopback_socket
 from tests.review_video import Review
-from native_crossroads_live import run_crossroads
+from native_crossroads_live import run_crossroads, verify_player_impact
 
 
 TITLE = Path("titles/local")
@@ -346,9 +346,71 @@ async def check_dock(seats, shared, proof, review):
         raise AssertionError(proof["dock_findings"])
 
 
+async def replace_guest(seats, shared, proof, processes):
+    """Drop only our disposable guest and rejoin the same still-running host."""
+    from tools.silverfish.control import current_status
+
+    host, guest = seats["host"], seats["guest"]
+    old = proof["resume"]
+    original = processes["guest"]
+    if original is not guest.bridge.process or original.pid != proof["pids"]["guest"] or original.poll() is not None:
+        raise RuntimeError("Expected the active private guest")
+    before = await current_status(host.campaign / "run")
+    if before.get("pid") != processes["host"].pid or before["state"] != "hosting":
+        raise RuntimeError("The original host was unavailable")
+    proof["step"] = "interrupt_guest"
+    started = monotonic()
+    await runtime.stop_game(original)
+    record = proof["guest_replacement"] = dict(previous_pid=original.pid, exit_code=original.returncode,
+                                                host_generation=before["generation"])
+    for name in ("guest-avatar.json", "guest-title-input.json"):
+        (shared / name).rename(shared / ("before-" + name))
+    previous = guest.bridge.directory
+    if previous.exists():
+        runtime._ordinary_private_path(previous, directory=True)
+        if previous.parent != shared.parent / "guest" / TITLE / "run/game-bridge":
+            raise RuntimeError("Unexpected previous guest mailbox")
+        previous.rename(shared / "previous-guest-mailbox")
+    proof["step"] = "replace_guest"
+    replacement = processes["guest"] = smoke.launch_portable(ISOLATED / "B", guest.profile, rendered=True)
+    proof["launches"] += 1
+    proof["pids"]["guest"] = replacement.pid
+    mailbox = await smoke.discover_mailbox(shared.parent / "guest" / TITLE / "run/game-bridge", replacement)
+    if runtime.read_json(mailbox / embedded_startup.UNIFIED_FILE) != {
+            "schema": 1, "campaign": host.campaign.name, "bind": "127.0.0.1", "port": host.port}:
+        raise RuntimeError("Replacement guest had the wrong startup settings")
+    seat = seats["guest"] = Seat(guest.profile, guest.campaign, guest.client, guest.port,
+                                  runtime.Bridge(mailbox, replacement))
+    for name in ("guest-title-input", "guest-avatar"):
+        receipt = await read_until(shared / (name + ".json"), seat, lambda r: r.get("verified"))
+        if not receipt.get("resumed") or receipt["pid"] != replacement.pid:
+            raise RuntimeError("Missing replacement receipt")
+        if name == "guest-title-input":
+            if receipt["character_id"] != old["character"] or receipt["host_pid"] != before["pid"]:
+                raise RuntimeError("Reconnected to a different campaign or character")
+        elif receipt["scope"] != proof["guest_avatar"]["scope"] or receipt["map"] != old["area"]:
+            raise RuntimeError("Guest did not restore their own save")
+    async with asyncio.timeout(15):
+        while True:
+            frame = await current_status(host.campaign / "run")
+            if (frame["pid"], frame["generation"], frame["state"]) != (before["pid"], before["generation"], "hosting"):
+                raise RuntimeError("Host session restarted during guest loss")
+            play = frame["gameplay"]
+            members = frame["game"]["native_guest_save_members"]
+            players = play["players"]
+            pawns = [play["native_pawns"].get(role) for role, player in players.items()
+                     if player.get("character_id") == old["character"]]
+            if (len(players) == 2 and len(pawns) == len(members) == 1
+                    and members.get(pawns[0], {}).get("state") == "bound"):
+                record.update(bound_pawn=pawns[0], seconds=round(monotonic() - started, 2))
+                break
+            await asyncio.sleep(.25)
+
+
 async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False,
                  encounter=False, wipe=False, campaign=False, resume=None, ending_only=False, bounty=False,
-                 rejoin_only=False):
+                 rejoin_only=False, travel_guard=False, settle_debt=False, interrupt_guest=False,
+                 friendly_fire=True, guest_first=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -370,7 +432,10 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
             raise ValueError("Use a Dock build for --dock or --encounter")
         avatar = (source_checkout / "native/native_fresh_host_avatar.cpp.inc").read_bytes()
         area = OBSERVATORY if OBSERVATORY.encode() in avatar else CROSSROADS
-        runtime.write_json(shared / "crossroads-enabled.json", {"enabled": True, "area": area})
+        runtime.write_json(shared / "crossroads-enabled.json",
+                           {"enabled": True, "area": area, "friendly_fire": friendly_fire})
+    elif not friendly_fire:
+        raise ValueError("The friendly-fire check requires a Crossroads or Observatory build")
     if campaign:
         if not (source_checkout / "native/native_campaign_route.cpp.inc").is_file() or dock or encounter or wipe:
             raise ValueError("Use a standalone campaign check on a Dock build")
@@ -386,6 +451,8 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     port = runtime.spare_udp_port()
     runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
     proof = {"verified": False, "wipe_check": wipe, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
+             "friendly_fire": friendly_fire, "guest_first": guest_first,
+             "travel_guard": travel_guard, "settle_debt": settle_debt,
              "archive": str(archive), "archive_sha256": digest, "launches": 0, "pids": {},
              "campaign": name, "archive_files_restored": {}, "replica_files_restored": {}}
     profiles, processes, seats = {}, {}, {}
@@ -434,6 +501,10 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                             )
                         if resume:
                             from native_campaign_live import run_campaign
+                            if interrupt_guest:
+                                from native_campaign_live import rejoin
+                                await rejoin(seats, shared, proof, review)
+                                await replace_guest(seats, shared, proof, processes)
                             await run_campaign(seats, shared, proof, review, ending_only=ending_only,
                                                rejoin_only=rejoin_only)
                         else:
@@ -448,6 +519,9 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                         raise RuntimeError(f"Could not stop both private processes: {results}")
         if not stage_only:
             proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof.get("recovered_map", proof["map"]))
+            if proof["map"] == CROSSROADS and "crossroads" in proof and not proof["crossroads_findings"]:
+                proof["guest_player_impact"] = verify_player_impact(
+                    proof, (case / "guest/UE4SS.log").read_text(encoding="utf-8", errors="replace"))
         proof["verified"] = stage_only or (proof["step"] == "complete" and not proof.get("crossroads_findings"))
     except BaseException as error:
         proof["failure"] = f"{type(error).__name__}: {error}"
@@ -489,12 +563,28 @@ if __name__ == "__main__":
     steps.add_argument("--rejoin-only", action="store_true", help="Verify saved character, wallet and redeemed bounty after a cold restart")
     steps.add_argument("--ending-only", action="store_true", help="Repeat the ending checks from a private Dock checkpoint")
     parser.add_argument("--resume", help="Cold-load a copy of a stopped private pair by its eight-digit case ID")
+    parser.add_argument("--guest-first", action="store_true", help="Have the guest commit wipe choices first")
+    parser.add_argument("--no-friendly-fire", action="store_true", help="Exercise hits with Friendly Fire off")
+    parser.add_argument("--interrupt-guest", action="store_true",
+                        help="End the guest process and rejoin the running host during --rejoin-only")
+    parser.add_argument("--travel-guard", action="store_true", help="Attempt the Dock exit without the guest first")
+    parser.add_argument("--settle-debt", action="store_true", help="Test a debt-free escape on the disposable pair")
     parser.add_argument("--bounty", action="store_true", help="Exercise the shared Crossroads bounty in a fresh campaign")
     parser.add_argument("--campaign", action="store_true", help="Run a fresh campaign through the stock exits")
     parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
     parser.add_argument("--wipe", action="store_true", help="Finish the pair with a stock wipe and recovery")
     parser.add_argument("--encounter", action="store_true", help="Run Dock checks and a guest encounter")
     options = parser.parse_args()
+    if options.guest_first and not options.wipe:
+        parser.error("Use --guest-first with --wipe")
+    if options.interrupt_guest and (not options.rejoin_only or options.review_video):
+        parser.error("Guest replacement requires --rejoin-only without video (one PID per view)")
+    if options.travel_guard and options.resume:
+        parser.error("Run the distance gate on a fresh pair")
+    if options.settle_debt and options.rejoin_only:
+        parser.error("Debt settlement requires an ending")
+    if options.travel_guard or options.settle_debt:
+        options.campaign = True
     if options.bounty:
         if options.resume:
             parser.error("Use a fresh campaign for --bounty")
@@ -511,4 +601,6 @@ if __name__ == "__main__":
                        source_checkout=options.source.resolve(strict=True),
                        stage_only=options.stage_only, deadline=options.deadline, review_video=options.review_video, dock=options.dock,
                        encounter=options.encounter, wipe=options.wipe, campaign=options.campaign, resume=options.resume, ending_only=options.ending_only,
-                       bounty=options.bounty, rejoin_only=options.rejoin_only))
+                       bounty=options.bounty, rejoin_only=options.rejoin_only,
+                       travel_guard=options.travel_guard, settle_debt=options.settle_debt, interrupt_guest=options.interrupt_guest,
+                       friendly_fire=not options.no_friendly_fire, guest_first=options.guest_first))

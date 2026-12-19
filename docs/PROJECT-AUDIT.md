@@ -6,10 +6,10 @@ Use **rc-5158598** for the current handoff. [Release index](RELEASES.md#latest-t
 
 | Check | Result |
 | --- | --- |
-| Packaged worker | 156 focused tests passed against the packaged worker, covering campaigns, travel, session exit, clock, wallet and title flows. |
+| Packaged worker | 49 checks passed directly against the ZIP. All 2,532 tests also passed in both the checkout and the extracted worker with [offline test dependencies](MULTIPLAYER-REGRESSION.md#how-to-repeat-the-automated-checks). |
 | Installation | Clean and upgrade preflight passed. An obsolete activation descriptor was rejected until moved aside. |
-| Windows startup | The isolated title opened in 3.85 seconds with matching gameplay and embedded DLLs, worker and loader. Copied singleplayer saves were unchanged. |
-| Direct IP | A fresh pair accepted, completed and redeemed the Crossroads jammer bounty, reached the in-debt ending and returned to title. A cold restart restored the guest and wallet. Both reached the ending even with the guest in the Boatman’s greeting. [Test scope and limitations](MULTIPLAYER-REGRESSION.md) |
+| Windows startup | The isolated title opened in 3.54 seconds with matching gameplay and embedded DLLs, worker and loader. Copied singleplayer saves were unchanged. |
+| Direct IP | A fresh pair accepted, completed and redeemed the Crossroads jammer bounty, reached the in-debt ending and returned to title. The same guest recovered after an abrupt exit. Both confirmation orders passed the wipe check. A separate checkpoint covered a debt-free ending. [Test scope and limitations](MULTIPLAYER-REGRESSION.md) |
 | Separate PCs | The rc-15f71b7 field session confirmed appearance and the office latch. Retest the remaining [known issues](KNOWN-ISSUES.md#current-playtest-checks) on the current build. The earlier three-player trade crash has no confirmed reproduction. |
 
 ### Crossroads regression
@@ -24,7 +24,7 @@ The earlier power fix remains in this build. The Dock encounter runs with the gu
 
 ZIP SHA-256
 
-307d131e02208ec824a30c236483cb120f0755f95100fa962836488e482268e7
+e892f5e4e2bbf6729237f5353028b7f5f7217631d869f32384260c4e11fc547d
 
 ## Completion criteria for this cycle
 

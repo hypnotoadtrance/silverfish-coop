@@ -1,11 +1,31 @@
 """Crossroads checks on the already-admitted, isolated Direct IP pair."""
 import asyncio
+import re
 from time import monotonic
 
 from tools.silverfish.control import current_status
 from tools.silverfish.__main__ import _events
 from tools.silverfish.travel import OBSERVATORY
 from live_native_title_pair import read_until, runtime
+
+
+def verify_player_impact(proof, log):
+    """A shot stopped by scenery must never qualify as a friendly-fire pass."""
+    target = None
+    for step in proof["crossroads"]:
+        guest = step["replies"].get("guest", {})
+        if step["action"] == "player-read":
+            target = guest["message"].split("|")[0]
+        if step["action"] == "player-input":
+            shot = int(guest["message"].split("|")[1])
+            if target and re.fullmatch(r"Player_FP_C_\d+", target):
+                area = proof["map"]
+                actor = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel.{target}"
+                token = f"Stock projectile fixture shot={shot} impact_actor={actor} "
+                if any(token in line for line in log.splitlines()):
+                    return {"shot": shot, "actor": target}
+            raise RuntimeError(f"Guest shot {shot} did not register on the expected player {target}")
+    raise RuntimeError("Missing guest friendly-fire shot")
 
 
 async def run_crossroads(seats, shared, proof, review):
@@ -77,6 +97,16 @@ async def run_crossroads(seats, shared, proof, review):
         host, guest = proof["jump_height"].values()
         assert min(host, guest) > 220 and abs(host - guest) < 35, (host, guest)
 
+    def check_player_hit(before, after):
+        enabled = proof["friendly_fire"]
+        assert before[0].split("|")[-1] == str(int(enabled)), before
+        for i, role in enumerate(both):
+            hp, result = float(before[i].split("|")[1]), float(after[i].split("|")[1])
+            if role == "host" and enabled:
+                assert result < hp, (before, after)
+            else:
+                assert result >= hp, f"{role} took unexpected damage: {before} -> {after}"
+
     async def melee(target):
         await command(target + "-approach")
         await asyncio.sleep(1)
@@ -97,9 +127,8 @@ async def run_crossroads(seats, shared, proof, review):
                 break
             proof["glass_retry"] = True
         if target == "player":
-            assert before[0].endswith("|1"), "friendly fire unavailable"
-            assert before[1] == after[1], "guest also took damage"
-            assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), after
+            check_player_hit(before, after)
+            assert before[1] == after[1], "guest state changed during melee"
         else:
             assert after == ["absent", "absent"], after
 
@@ -237,14 +266,12 @@ async def run_crossroads(seats, shared, proof, review):
         await command("player-ranged-approach")
         await asyncio.sleep(2.6)
         before = await command("player-read")
-        assert before[0].endswith("|1"), before
         shot, = await command("player-input", ("guest",))
         label, _, loaded, remaining, births = shot.split("|")
         assert label == "input" and int(loaded) == int(remaining) + 1 and int(births) == 1, shot
         await asyncio.sleep(2)
         after = await command("player-read")
-        assert float(after[0].split("|")[1]) < float(before[0].split("|")[1]), (before, after)
-        assert float(after[1].split("|")[1]) >= float(before[1].split("|")[1]), "guest also took damage"
+        check_player_hit(before, after)
 
     async def wipe():
         # A hostile squad can have already downed both players.
@@ -256,12 +283,16 @@ async def run_crossroads(seats, shared, proof, review):
             if screens == ["open", "open"]:
                 break
         assert screens == ["open", "open"], steps[-1]
-        for role in both:
+        order = both[::-1] if proof["guest_first"] else both
+        selections = proof["kept_counts"] = {}
+        for role in order:
             sent, = await command("wipe-submit", (role,))
-            assert sent.startswith("sent-"), steps[-1]
-            if role == "host":
+            assert sent.startswith("sent-") and int(sent[5:]) > 0, steps[-1]
+            selections[role] = int(sent[5:])
+            if role == order[0]:
                 await asyncio.sleep(1)
-                assert await command("wipe-read") == ["confirmed", "open"], steps[-1]
+                expected = ["confirmed" if seat == role else "open" for seat in both]
+                assert await command("wipe-read") == expected, steps[-1]
         for _ in range(40):
             await asyncio.sleep(.75)
             await command("wipe-status")
