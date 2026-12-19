@@ -87,7 +87,7 @@ namespace
     {
         U::FWeakObjectPtr pawn_class, movement_class, velocity, aim;
         U::FWeakObjectPtr arrow_class, capsule_class;
-        U::FBoolProperty *destroying{}, *aiming{}, *sprinting{}, *crouched{}, *dead{}, *blocked{}, *ladder{};
+        U::FBoolProperty *destroying{}, *aiming{}, *sprinting{}, *crouched{}, *dead{}, *blocked{}, *ladder{}, *interact{};
         U::FObjectProperty* movement{};
         U::FObjectProperty *lean_pivot{}, *capsule{}, *attach_parent{};
         U::FStructProperty* lean_rotation{};
@@ -109,6 +109,7 @@ namespace
             velocity = axis_reader(STR("/Script/Engine.Actor:GetVelocity"), vector_type, vector_names);
             aim = axis_reader(STR("/Script/Engine.Pawn:GetBaseAimRotation"), rotator_type, rotation_names);
             destroying = field<U::FBoolProperty>(pawn, STR("bActorIsBeingDestroyed"));
+            interact = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
             ladder = field<U::FBoolProperty>(pawn, STR("OnLadder"));
             aiming = field<U::FBoolProperty>(pawn, STR("Aiming"));
             sprinting = field<U::FBoolProperty>(pawn, STR("Sprinting"));
@@ -172,11 +173,15 @@ namespace
         if (source.crouched->GetPropertyValueInContainer(pawn)) result.flags |= motion::crouched;
         if (source.ladder && source.ladder->GetPropertyValueInContainer(pawn))
         {
-            result.flags = motion::traversal | motion::grounded;
+            result.flags = motion::climbing;
             if (std::abs(velocity[2]) > 5.) result.flags |= motion::moving;
         }
-        else if (mode == 4) result.flags |= motion::traversal;
-        else if (mode == 1 || mode == 2) result.flags |= motion::grounded;
+        else if (mode == 4) result.flags |= motion::swimming;
+        else if (mode == 1 || mode == 2)
+        {
+            const bool reaching = source.interact && source.interact->GetPropertyValueInContainer(pawn);
+            result.flags |= reaching ? motion::interacting : motion::grounded;
+        }
         else if (mode == 3) result.flags |= motion::falling;
         if (local) result.lean = lean_input(pawn);
         if (auto* aim = static_cast<U::UFunction*>(source.aim.Get()))
@@ -193,7 +198,7 @@ namespace
     {
         unarmed, handgun, handgun_one_hand, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk,
         slash, backhand, overhead, reload, toss, pickup, hit, landing, recover,
-        climb, tread, swim, swim_fast, injured, crawl, count,
+        climb, tread, swim, swim_fast, prone, crawl, count,
     };
     constexpr std::array clip_names{
         STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"),
@@ -204,7 +209,7 @@ namespace
         STR("Standing_Melee_Attack_Downward"), STR("Reloading"), STR("Toss_Grenade"), STR("Picking_Up_Fast"),
         STR("Light_Hit_Reaction01"), STR("Falling_To_Landing_Subtle"), STR("Stand_Up"),
         STR("Climbing_A_Rope"), STR("Treading_Water"), STR("Swimming"), STR("SwimmingFast"),
-        STR("Injured_Hurting_Idle"), STR("Low_Crawl"),
+        STR("Prone"), STR("Low_Crawl"),
     };
     static_assert(clip_names.size() == static_cast<std::size_t>(Clip::count));
 
@@ -212,9 +217,10 @@ namespace
     {
         const bool armed = held == avatar::Held::handgun || held == avatar::Held::long_gun || held == avatar::Held::optic;
         const bool ready = armed && (state.flags & motion::aiming) && !(state.flags & motion::sprinting);
-        if (state.flags & motion::traversal)
+        const auto mode = state.flags & motion::mode_mask;
+        if (mode == motion::climbing) return Clip::climb;
+        if (mode == motion::swimming)
         {
-            if (state.flags & motion::grounded) return Clip::climb;
             if (!(state.flags & motion::moving)) return Clip::tread;
             return state.flags & motion::sprinting ? Clip::swim_fast : Clip::swim;
         }
@@ -254,11 +260,12 @@ namespace
         double fraction{};
     };
 
-    struct Swing
+    struct OneShot
     {
         U::FWeakObjectPtr clip, mesh, instance;
         Clock::time_point start;
         double duration{}, first{}, length{};
+        bool finish_release{};
     };
 
     struct Pose
@@ -273,11 +280,11 @@ namespace
         U::FWeakObjectPtr eye_material;
         Lean lean;
         avatar::Held held{};
-        std::optional<Swing> swing;
+        std::optional<OneShot> active;
         std::optional<Gesture> pending;
         std::string equipment;
         int health{-1};
-        bool airborne{}, incapacitated{}, ladder_paused{};
+        bool airborne{}, incapacitated{}, ladder_paused{}, interacting{}, stowed{};
         double lateral{};
         std::optional<Axes> position;
         double forward{1.}, side{};
@@ -287,7 +294,7 @@ namespace
     // notifies, retain a pawn across travel, or restart on unchanged packets.
     void queue(Pose& pose, Gesture gesture)
     {
-        pose.swing.reset();
+        pose.active.reset();
         pose.pending = gesture;
     }
 
@@ -413,7 +420,7 @@ namespace
         return asset;
     }
 
-    bool set_swing_position(U::UObject* body, float time)
+    bool seek_without_notifies(U::UObject* body, float time)
     {
         reflect::Call position{body, STR("/Script/Engine.SkeletalMeshComponent:SetPosition"), 2, sizeof(float) + 1};
         if (!position.param<U::FFloatProperty>(STR("InPos"), 0, sizeof(float)) ||
@@ -548,7 +555,7 @@ namespace
 
         bool seek(U::UObject* asset, float time) const
         {
-            return prepare_pose_write(asset) && set_swing_position(body.Get(), time) && playing(asset);
+            return prepare_pose_write(asset) && seek_without_notifies(body.Get(), time) && playing(asset);
         }
 
         bool blend(U::UObject* asset, Clip clip, double value, double lateral) const
@@ -684,11 +691,11 @@ namespace
     {
         restore_lean(pose);
         restore_head(pose);
-        pose.swing.reset();
+        pose.active.reset();
         pose.pending.reset();
         pose.clip.reset();
         pose.position.reset();
-        pose.airborne = pose.ladder_paused = false;
+        pose.interacting = pose.airborne = pose.ladder_paused = false;
     }
 
     void aim_head(Pose& pose, const view::Components& rig, const std::optional<motion::Aim>& wanted, double elapsed)
@@ -743,14 +750,14 @@ namespace
         if (!value) return false;
         length_call.invoke(asset);
         const double length = value->GetPropertyValueInContainer(length_call.data.data());
-        if (!std::isfinite(length) || length <= 0. || length > 5.) return false;
+        if (!std::isfinite(length) || length <= 0. || length > 15.) return false;
         // Seek the observer's display rig without dispatching stock attack notifies.
         pose.clip.reset();
         if (!binding.select(asset)) return false;
         const auto first = length * fraction;
         if (!reflect::invoke_empty(body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
             !binding.seek(asset, static_cast<float>(first))) return false;
-        pose.swing = Swing{asset, mesh, node, start, duration, first, length};
+        pose.active = OneShot{asset, mesh, node, start, duration, first, length, clip == Clip::toss};
         pose.pending.reset();
         return true;
     }
@@ -763,6 +770,8 @@ namespace
         const bool rising = pose.incapacitated && !down;
         const bool hurt = peer.health > 0 && peer.health < pose.health;
         pose.incapacitated = down;
+        const int movement = state ? (state->flags & motion::mode_mask) : 0;
+        pose.stowed = down || movement == motion::climbing || movement == motion::swimming;
         if (peer.health >= 0) pose.health = peer.health;
         if (!state || reflect::flag(rig.pawn, STR("Dead")) != false)
         {
@@ -787,7 +796,7 @@ namespace
             lean_body(pose, rig, *state, elapsed);
             aim_head(pose, rig, state->aim, elapsed);
         }
-        const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::injured} : desired(*state, peer.held, peer.offhand_light &&
+        const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::prone} : desired(*state, peer.held, peer.offhand_light &&
             !playing.missing[static_cast<std::size_t>(Clip::handgun_one_hand)]);
         if (!requested) return;
         auto* mesh = read(player.skin, rig.body);
@@ -797,23 +806,28 @@ namespace
             return PlaybackBinding{rig.pawn->GetWorld(), rig.pawn, rig.body, mesh, node, peer.player_id};
         };
         const bool land = pose.airborne && (state->flags & motion::grounded);
-        pose.airborne = state->flags & motion::falling;
-        const bool interrupted = down || pose.airborne || (state->flags & motion::traversal);
+        const bool reach = movement == motion::interacting && !pose.interacting;
+        pose.interacting = movement == motion::interacting;
+        pose.airborne = movement == motion::falling;
+        const bool interrupted = pose.stowed || pose.airborne;
         if (interrupted || pose.equipment != peer.equipment)
         {
-            pose.swing.reset();
+            if (interrupted || !peer.equipment.empty() || !pose.active || !pose.active->finish_release) pose.active.reset();
             // A released item can clear the hands in the same update as its toss.
-            if (interrupted || (pose.pending && pose.pending->clip == Clip::reload)) pose.pending.reset();
+            if (interrupted || (pose.pending && (pose.pending->clip == Clip::reload ||
+                (pose.pending->clip == Clip::toss && !peer.equipment.empty())))) pose.pending.reset();
         }
         pose.held = peer.held;
         pose.equipment = peer.equipment;
         if (!interrupted)
         {
             if (rising) queue(pose, {Clip::recover, now, .85});
-            else if (!pose.swing && !pose.pending)
+            else if (!pose.active && !pose.pending)
             {
                 if (hurt) queue(pose, {Clip::hit, now, .3});
                 else if (land) queue(pose, {Clip::landing, now, .23});
+                else if (reach && !(state->flags & (motion::sprinting | motion::aiming)))
+                    queue(pose, {Clip::pickup, now, .52});
             }
         }
         if (pose.pending)
@@ -827,16 +841,16 @@ namespace
                 if (start_action(pose, target, rig.body, mesh, node, action, now) || !target.current()) return;
             }
         }
-        if (pose.swing)
+        if (pose.active)
         {
-            const auto& swing = *pose.swing;
-            const auto age = std::chrono::duration<double>(now - swing.start).count();
-            if (age < swing.duration && swing.mesh.Get() == mesh &&
-                swing.instance.Get() == node &&
-                swing.clip.Get() &&
-                binding().seek(swing.clip.Get(), static_cast<float>(swing.first + (swing.length - swing.first) * age / swing.duration)))
+            const auto& active = *pose.active;
+            const auto age = std::chrono::duration<double>(now - active.start).count();
+            if (age < active.duration && active.mesh.Get() == mesh &&
+                active.instance.Get() == node &&
+                active.clip.Get() &&
+                binding().seek(active.clip.Get(), static_cast<float>(active.first + (active.length - active.first) * age / active.duration)))
                 return;
-            pose.swing.reset();
+            pose.active.reset();
         }
         const bool blend = *requested <= Clip::aimed;
         const double speed = (state->flags & motion::moving) ? (state->flags & motion::sprinting ? 2. : 1.) : 0.;
@@ -903,9 +917,16 @@ namespace
 
 bool motion::valid(const Sample& sample)
 {
-    return !(sample.flags & falling && sample.flags & (grounded | traversal)) &&
+    return !((sample.flags & falling) && (sample.flags & grounded)) &&
         std::abs(sample.lean) <= 4000 &&
         (!sample.aim || (std::abs(sample.aim->pitch) <= 18000 && std::abs(sample.aim->yaw) <= 18000));
+}
+
+bool motion::stowed(U::UWorld* world, std::string_view visit, std::int32_t id)
+{
+    if (!U::IsInGameThreadRaw() || !world || playing.world.Get() != world || playing.visit != visit) return false;
+    const auto pose = std::ranges::find(playing.poses, id, &Pose::player_id);
+    return pose != playing.poses.end() && pose->stowed;
 }
 
 void motion::signal(U::UWorld* world, std::string_view visit, std::int32_t id, Action action, double seconds)
@@ -915,7 +936,6 @@ void motion::signal(U::UWorld* world, std::string_view visit, std::int32_t id, A
     const auto pose = std::ranges::find(playing.poses, id, &Pose::player_id);
     if (pose == playing.poses.end() || pose->incapacitated) return;
     const auto clip = action == Action::reload ? Clip::reload : action == Action::toss ? Clip::toss : Clip::pickup;
-    if (action == Action::pickup && (pose->pending || pose->swing)) return;
     queue(*pose, {clip, Clock::now(), seconds, action == Action::use ? .48 : 0.});
 }
 

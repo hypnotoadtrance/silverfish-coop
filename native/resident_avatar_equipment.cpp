@@ -701,8 +701,8 @@ namespace
             if (!component || !world || !reflect::live_actor(mask.owner.Get(), world) ||
                 reflect::owner(component) != mask.owner.Get()) return true;
             if (switching && pawn && reflect::live_actor(stock, world) &&
-                (object(stock, STR("User")) == pawn || object(stock, STR("Owner")) == pawn) &&
-                Call{stock, STR("/Script/Engine.Actor:GetAttachParentActor"), 1}.object_result() == pawn)
+                (object(stock, STR("User")) == pawn || object(stock, STR("Owner")) == pawn ||
+                 Call{stock, STR("/Script/Engine.Actor:GetAttachParentActor"), 1}.object_result() == pawn))
                 return false;
             only_owner(component, false);
             return true;
@@ -1008,7 +1008,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     if (!reflect::live(world) || !reflect::live_actor(avatar.pawn, world) || !reflect::live(avatar.body) ||
         reflect::owner(avatar.body) != avatar.pawn || descriptor.player_id < 0 || descriptor.visit.empty()) return;
     project_visor(world, descriptor, avatar);
-    const auto empty = descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none;
+    const auto empty = descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none ||
+        silverfish::resident_avatar_motion::stowed(world, descriptor.visit, descriptor.player_id);
     if (empty && !views.contains(descriptor.player_id)) return;
     auto& view = views[descriptor.player_id];
     const bool same_peer = view.world.Get() == world && view.pawn.Get() == avatar.pawn &&
