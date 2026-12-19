@@ -286,7 +286,7 @@ namespace
         std::optional<Gesture> pending;
         std::string equipment;
         int health{-1};
-        bool airborne{}, incapacitated{}, ladder_paused{}, interacting{}, stowed{};
+        bool airborne{}, incapacitated{}, ladder_paused{}, interacting{}, stowed{}, aiming{};
         double lateral{};
         std::optional<Axes> position;
         double forward{1.}, side{};
@@ -772,6 +772,7 @@ namespace
         const bool rising = pose.incapacitated && !down;
         const bool hurt = peer.health > 0 && peer.health < pose.health;
         pose.incapacitated = down;
+        pose.aiming = state && state->aim && (state->flags & motion::aiming) && !(state->flags & motion::sprinting);
         const int movement = state ? (state->flags & motion::mode_mask) : 0;
         pose.stowed = down || movement == motion::climbing || movement == motion::swimming;
         if (peer.health >= 0) pose.health = peer.health;
@@ -930,6 +931,15 @@ bool motion::valid(const Sample& sample)
     return !((sample.flags & falling) && (sample.flags & grounded)) &&
         std::abs(sample.lean) <= 4000 &&
         (!sample.aim || (std::abs(sample.aim->pitch) <= 18000 && std::abs(sample.aim->yaw) <= 18000));
+}
+
+std::optional<std::array<double, 3>> motion::sight_line(U::UWorld* world, std::string_view visit, std::int32_t id)
+{
+    if (!U::IsInGameThreadRaw() || !world || playing.world.Get() != world || playing.visit != visit) return {};
+    const auto pose = std::ranges::find(playing.poses, id, &Pose::player_id);
+    if (pose == playing.poses.end() || !pose->aiming || pose->stowed || pose->active ||
+        (pose->clip != Clip::aim_idle && pose->clip != Clip::aimed && pose->clip != Clip::crouch_armed)) return {};
+    return pose->angles;
 }
 
 bool motion::stowed(U::UWorld* world, std::string_view visit, std::int32_t id)

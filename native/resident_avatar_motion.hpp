@@ -2,6 +2,7 @@
 
 #include "resident_avatar_appearance.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -53,7 +54,8 @@ namespace silverfish::resident_avatar_motion
     std::optional<Sample> observe_local(const session_observation::Snapshot& seat);
     bool valid(const Sample& sample);
 
-    // True only while the observer needs both hands free on this visit.
+    std::optional<std::array<double, 3>> sight_line(RC::Unreal::UWorld* world, std::string_view visit,
+        std::int32_t player);
     bool stowed(RC::Unreal::UWorld* world, std::string_view visit, std::int32_t player);
     enum class Action { reload, toss, use };
     void signal(RC::Unreal::UWorld* world, std::string_view visit, std::int32_t player,

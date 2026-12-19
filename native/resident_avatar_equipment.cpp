@@ -619,6 +619,7 @@ namespace
             double recovery{};
         } recoil;
         Pose weapon_rest;
+        std::optional<Vector> sight;
         Clock::time_point drawing{}, holstering{};
         std::string session, visit, held;
         std::vector<U::FWeakObjectPtr> components;
@@ -659,6 +660,30 @@ namespace
         const auto hand = literal(STR("Weapon_Socket01"));
         auto* socket = property<U::FNameProperty>(rig, STR("AttachSocketName"));
         return !hand.IsNone() && socket && socket->GetPropertyValueInContainer(rig) == hand;
+    }
+
+    // NPC poses animate the wrist. The stock NPC aim graph normally corrects
+    // the barrel afterward. Keep the display gun on its socket and apply the
+    // observer's smoothed sight line only to its rotation during ADS.
+    bool track_sights(View& view, U::UObject* pawn, const std::optional<Vector>& sight)
+    {
+        if (view.sight == sight) return true;
+        auto* rig = view.weapon_rig.Get();
+        if (!weapon_mounted(view, rig, pawn)) return false;
+        const bool transition = bool(view.sight) != bool(sight);
+        if (transition)
+        {
+            Call mode{rig, STR("/Script/Engine.SceneComponent:SetAbsolute"), 3};
+            if (!mode.boolean(STR("bNewAbsoluteLocation"), false) ||
+                !mode.boolean(STR("bNewAbsoluteRotation"), bool(sight)) ||
+                !mode.boolean(STR("bNewAbsoluteScale"), false) || !mode.run()) return false;
+            // Recoil keyframes in the old reference frame cannot interpolate
+            // across this boundary.
+            view.recoil = {};
+        }
+        view.sight = sight;
+        view.weapon_rest.rotation = sight ? Vector{(*sight)[2], (*sight)[1] - 90., -(*sight)[0]} : Vector{0., -90., 0.};
+        return view.recoil.recovery > 0. || move(rig, view.weapon_rest);
     }
 
     // A short hand-space arc for guns with no third-person equip sequence.
@@ -731,6 +756,7 @@ namespace
         // restoring visibility or changing animation ticks on that pawn.
         view.cycle = {};
         view.weapon_rig.Reset();
+        view.sight.reset();
         view.recoil = {};
         view.drawing = view.holstering = {};
         if (!switching) view.masks.clear();
@@ -1016,7 +1042,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.body.Get() == avatar.body && view.session == descriptor.session && view.visit == descriptor.visit;
     if (empty)
     {
-        if (same_peer && !view.held.empty() && carry_arc(view, avatar.pawn, Clock::now(), true)) return;
+        if (same_peer && !view.held.empty() && track_sights(view, avatar.pawn, {}) &&
+            carry_arc(view, avatar.pawn, Clock::now(), true)) return;
         if (!view.held.empty() || !same_peer) retire(view, same_peer);
         else if (Clock::now() >= view.next_check) release_masks(view, true);
         view.held.clear();
@@ -1078,6 +1105,15 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
                 position.boolean(STR("bSweep"), false) && position.boolean(STR("bTeleport"), true) && position.run();
             if (!placed || elapsed >= rise + view.recoil.recovery) view.recoil = {};
         }
+    }
+    if ((view.stance == appearance::Held::handgun || view.stance == appearance::Held::long_gun) &&
+        view.drawing == Clock::time_point{} && !view.components.empty() &&
+        !track_sights(view, avatar.pawn,
+            silverfish::resident_avatar_motion::sight_line(world, descriptor.visit, descriptor.player_id)))
+    {
+        retire(view, true);
+        view.next_check = now + std::chrono::milliseconds(500);
+        return;
     }
     update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
     const auto light = descriptor.look.flashlight;
