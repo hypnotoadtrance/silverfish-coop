@@ -196,15 +196,16 @@ namespace
 
     enum class Clip : std::size_t
     {
-        unarmed, handgun, handgun_one_hand, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk,
+        unarmed, handgun, handgun_one_hand, rifle, aimed, crouch_armed,
+        aim_idle, jump, crouch_idle, crouch_walk,
         slash, backhand, overhead, reload, toss, pickup, hit, landing, recover,
         climb, tread, swim, swim_fast, prone, crawl, count,
     };
     constexpr std::array clip_names{
         STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"),
         STR("HandGun_Lowered_OneHand_BlendSpace"), STR("Rifle_Lowered_BlendSpace"),
-        STR("RifleWalk_BlendSpace"), STR("Rifle_Falling"), STR("Crouching_Idle"), STR("Crouched_Walking"),
-        STR("Idle_Crouching_Aiming"), STR("Walk_Crouching_Forward"),
+        STR("RifleWalk_BlendSpace"), STR("RifleCrouch_BlendSpace"), STR("Rifle_Aiming_Idle"),
+        STR("Rifle_Falling"), STR("Crouching_Idle"), STR("Crouched_Walking"),
         STR("Standing_Melee_Attack_Horizontal"), STR("Standing_Melee_Attack_Backhand"),
         STR("Standing_Melee_Attack_Downward"), STR("Reloading"), STR("Toss_Grenade"), STR("Picking_Up_Fast"),
         STR("Light_Hit_Reaction01"), STR("Falling_To_Landing_Subtle"), STR("Stand_Up"),
@@ -229,10 +230,11 @@ namespace
         if (state.flags & motion::crouched)
         {
             const bool walk = state.flags & motion::moving;
-            if (ready) return walk ? Clip::crouch_aim_walk : Clip::crouch_aim_idle;
+            if (armed) return Clip::crouch_armed;
             return walk ? Clip::crouch_walk : Clip::crouch_idle;
         }
-        if (ready) return Clip::aimed;
+        if (ready)
+            return !(state.flags & motion::moving) && held == avatar::Held::long_gun ? Clip::aim_idle : Clip::aimed;
         if (held == avatar::Held::handgun) return offhand_light ? Clip::handgun_one_hand : Clip::handgun;
         if (held == avatar::Held::long_gun) return Clip::rifle;
         return Clip::unarmed;
@@ -265,7 +267,7 @@ namespace
         U::FWeakObjectPtr clip, mesh, instance;
         Clock::time_point start;
         double duration{}, first{}, length{};
-        bool finish_release{};
+        Clip kind{};
     };
 
     struct Pose
@@ -389,7 +391,7 @@ namespace
 
         void axis(U::UObject* node, Clip clip, double value, double lateral) const
         {
-            Axes param = clip == Clip::aimed ? Axes{lateral, value, 0.} : Axes{value, 0., 0.};
+            Axes param = clip == Clip::aimed || clip == Clip::crouch_armed ? Axes{lateral, value, 0.} : Axes{value, 0., 0.};
             node->ProcessEvent(static_cast<U::UFunction*>(blend.Get()), param.data());
         }
     } player;
@@ -412,7 +414,7 @@ namespace
                 playing.missing[index] = !live(asset);
             }
             auto* kind = clip <= Clip::rifle ? find<U::UClass>(STR("/Script/Engine.BlendSpace1D")) :
-                clip == Clip::aimed ? find<U::UClass>(STR("/Script/Engine.BlendSpace")) :
+                clip <= Clip::crouch_armed ? find<U::UClass>(STR("/Script/Engine.BlendSpace")) :
                 find<U::UClass>(STR("/Script/Engine.AnimSequence"));
             if (!live(asset) || !kind || !asset->IsA(kind)) return nullptr;
             playing.assets[index] = asset;
@@ -757,7 +759,7 @@ namespace
         const auto first = length * fraction;
         if (!reflect::invoke_empty(body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
             !binding.seek(asset, static_cast<float>(first))) return false;
-        pose.active = OneShot{asset, mesh, node, start, duration, first, length, clip == Clip::toss};
+        pose.active = OneShot{asset, mesh, node, start, duration, first, length, clip};
         pose.pending.reset();
         return true;
     }
@@ -798,7 +800,15 @@ namespace
         }
         const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::prone} : desired(*state, peer.held, peer.offhand_light &&
             !playing.missing[static_cast<std::size_t>(Clip::handgun_one_hand)]);
-        if (!requested) return;
+        if (!requested)
+        {
+            // During a mode handoff there may be no ground sample yet.
+            // Keep a paused last frame from surviving a lost completion cue.
+            pose.pending.reset();
+            pose.active.reset();
+            pose.clip.reset();
+            return;
+        }
         auto* mesh = read(player.skin, rig.body);
         auto* node = player.single_node(rig.body);
         if (!live(mesh) || !node) return;
@@ -812,7 +822,7 @@ namespace
         const bool interrupted = pose.stowed || pose.airborne;
         if (interrupted || pose.equipment != peer.equipment)
         {
-            if (interrupted || !peer.equipment.empty() || !pose.active || !pose.active->finish_release) pose.active.reset();
+            if (interrupted || !peer.equipment.empty() || !pose.active || pose.active->kind != Clip::toss) pose.active.reset();
             // A released item can clear the hands in the same update as its toss.
             if (interrupted || (pose.pending && (pose.pending->clip == Clip::reload ||
                 (pose.pending->clip == Clip::toss && !peer.equipment.empty())))) pose.pending.reset();
@@ -852,11 +862,11 @@ namespace
                 return;
             pose.active.reset();
         }
-        const bool blend = *requested <= Clip::aimed;
+        const bool blend = *requested <= Clip::crouch_armed;
         const double speed = (state->flags & motion::moving) ? (state->flags & motion::sprinting ? 2. : 1.) : 0.;
         // Use replicated displacement in the pawn's facing frame. A simulated
         // proxy can have zero GetVelocity between network samples.
-        if (*requested == Clip::aimed && speed > 0.)
+        if ((*requested == Clip::aimed || *requested == Clip::crouch_armed) && speed > 0.)
         {
             const auto point = rig.pawn->K2_GetActorLocation();
             if (pose.position && elapsed < .25)
@@ -898,7 +908,7 @@ namespace
             else player.start_loop(rig.body);
             pose.ladder_paused = pause;
             if (!playback.playing(chosen)) return;
-            if (swapped_rig || !pose.clip || *pose.clip > Clip::aimed || elapsed >= .25) pose.axis = goal;
+            if (swapped_rig || !pose.clip || *pose.clip > Clip::crouch_armed || elapsed >= .25) pose.axis = goal;
             pose.mesh = mesh;
             pose.instance = node;
             pose.clip = requested;
@@ -926,7 +936,9 @@ bool motion::stowed(U::UWorld* world, std::string_view visit, std::int32_t id)
 {
     if (!U::IsInGameThreadRaw() || !world || playing.world.Get() != world || playing.visit != visit) return false;
     const auto pose = std::ranges::find(playing.poses, id, &Pose::player_id);
-    return pose != playing.poses.end() && pose->stowed;
+    return pose != playing.poses.end() && (pose->stowed ||
+        (pose->active && pose->active->kind == Clip::recover) ||
+        (pose->pending && pose->pending->clip == Clip::recover));
 }
 
 void motion::signal(U::UWorld* world, std::string_view visit, std::int32_t id, Action action, double seconds)
