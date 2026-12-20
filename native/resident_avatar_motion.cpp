@@ -665,13 +665,14 @@ namespace
     void lean_body(Pose& pose, const view::Components& rig, const motion::Sample& state, double elapsed)
     {
         auto& lean = pose.lean;
-        const double target = state.lean / 100.;
+        // The camera can roll farther than the whole body without lifting a foot.
+        const double target = std::clamp(state.lean / 100., -16., 16.);
         const bool shifting = pose.stance > 0. && pose.stance < 1.;
         if (!shifting && target == 0. && lean.roll == 0. && !lean.base) return;
         if (!lean.base) lean.base = lean_base(rig);
         if (!lean.base) return;
         const double interval = std::clamp(elapsed, 0., .25);
-        double roll = target + (lean.roll - target) * std::exp(-interval / .045);
+        double roll = target + (lean.roll - target) * std::exp(-interval / .075);
         if (std::abs(roll - target) < .05) roll = target;
         auto* mesh = read(player.skin, rig.body);
         if (roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
@@ -856,7 +857,11 @@ namespace
         if (down)
         {
             restore_lean(pose);
-            restore_head(pose);
+            // The prone clip rolls the neck socket onto its side. Keep the
+            // private head looking along the crawl direction, below horizontal.
+            const auto yaw = rig.pawn->K2_GetActorRotation().GetYaw();
+            if (std::isfinite(yaw)) aim_head(pose, rig, motion::Aim{-1600, quantize(yaw)}, elapsed);
+            else restore_head(pose);
         }
         else
         {
@@ -1043,8 +1048,10 @@ void motion::signal(U::UWorld* world, std::string_view visit, std::int32_t id, A
         !std::isfinite(seconds) || seconds <= 0. || seconds > 30.) return;
     const auto pose = std::ranges::find(playing.poses, id, &Pose::player_id);
     if (pose == playing.poses.end() || pose->incapacitated) return;
-    const auto clip = action == Action::reload ? Clip::reload : action == Action::toss ? Clip::toss : Clip::pickup;
-    queue(*pose, {clip, Clock::now(), seconds, action == Action::use ? .48 : 0.});
+    // Use the raised hands from the stock handling sequence. Picking_Up_Fast
+    // bends down to the floor and leaves an attached consumable at the thigh.
+    const auto clip = action == Action::toss ? Clip::toss : Clip::reload;
+    queue(*pose, {clip, Clock::now(), seconds, action == Action::use ? .12 : 0.});
 }
 
 bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t player_id,

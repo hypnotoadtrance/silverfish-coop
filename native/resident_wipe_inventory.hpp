@@ -16,6 +16,7 @@ namespace silverfish::native_resident_wipe_inventory
         std::string guid, class_path, source;
         int index{}, quantity{};
         bool stackable{}, important{}, cannot_keep{};
+        std::string backpack_key;
     };
 
     struct Frozen;

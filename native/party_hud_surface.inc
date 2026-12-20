@@ -11,6 +11,7 @@
         U::FWeakObjectPtr portrait, portrait_target, portrait_pawn, head, plumage, eye_material;
         std::string label;
         std::optional<Vec> marker;
+        U::FWeakObjectPtr marker_pawn;
         std::chrono::steady_clock::time_point portrait_retry{};
         int percent{-2};
         bool downed{}, card_visible{}, pointer_visible{}, portrait_ready{};
@@ -242,6 +243,7 @@
         if (settings.roster && (layout_changed || health_changed || !row.card_visible) &&
             !position_party_card(row, index, scale)) return false;
 
+        row.marker_pawn = player.marker ? player.pawn : nullptr;
         auto point = settings.markers && player.marker ? hud_marker_position(controller, *player.marker) : std::nullopt;
         if (point && (point->x < 16 || point->y < 41 * scale + 8 || point->x > viewport.x - 16 || point->y > viewport.y - 8))
             point.reset();

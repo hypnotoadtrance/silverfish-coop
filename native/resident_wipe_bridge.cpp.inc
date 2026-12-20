@@ -691,7 +691,10 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             for (const auto& item : seat->capture.items)
             {
                 const auto policy = wipe_inventory::selection_policy(item);
-                if (item.source == "backpack") append_loot_columns(rows, {item.guid, policy});
+                if (item.source == "backpack" && !item.backpack_key.empty() && seat->capture.items.size() <= 256)
+                    append_loot_columns(rows, {item.guid, policy, item.source, item.backpack_key,
+                        item.class_path, std::to_string(item.quantity)});
+                else if (item.source == "backpack") append_loot_columns(rows, {item.guid, policy});
                 else append_loot_columns(rows, {item.guid, policy, item.source, std::to_string(item.index),
                     item.class_path, std::to_string(item.quantity)});
             }

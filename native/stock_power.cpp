@@ -259,8 +259,15 @@ namespace
         if (!kind->flame())
         {
             device.hit = component(actor, STR("Box"), STR("/Script/Engine.BoxComponent"));
-            if (!device.hit || (kind->kind == Kind::television && !field<U::FBoolProperty>(actor, STR("Working"))))
-                return {};
+            if (kind->media())
+            {
+                auto* working = field<U::FBoolProperty>(actor, STR("Working"));
+                // PropBroken destroys the interaction box. The actor remains
+                // the identity for late observers and must still be sampled.
+                if (!working) return {};
+                if (!working->GetPropertyValueInContainer(actor)) return device;
+            }
+            if (!device.hit) return {};
             if (kind->circuit())
             {
                 const bool box = kind->kind != Kind::light_switch;
@@ -297,6 +304,7 @@ namespace
     Power::State state(const Device& device)
     {
         auto* receiver = device.alarm ? device.alarm : device.latch_door ? device.latch_door : device.actor;
+        if (device.profile->media() && !flag(device.actor, STR("Working"))) return {false, Lamp::broken};
         const auto lamp = !device.broken ? Lamp::none :
             device.broken->GetPropertyValueInContainer(receiver) ? Lamp::broken : Lamp::intact;
         return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(receiver), lamp};
@@ -1307,9 +1315,27 @@ namespace
         return true;
     }
 
+    bool break_media(const Device& device)
+    {
+        if (!device.profile->media()) return false;
+        if (state(device).lamp == Lamp::broken) return true;
+        struct Hit { std::array<double, 3> location; U::UObject* instigator{}; };
+        auto* broken = method(device, STR("PropBroken"), 2, sizeof(Hit));
+        auto* point = parameter<U::FStructProperty>(broken, STR("HitLoc"), 0);
+        if (!point || point->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+            !parameter<U::FObjectProperty>(broken, STR("Instigator"), offsetof(Hit, instigator))) return false;
+        const U::FWeakObjectPtr actor{device.actor};
+        const auto at = device.actor->K2_GetActorLocation();
+        Hit args{{at.X(), at.Y(), at.Z()}};
+        device.actor->ProcessEvent(broken, &args);
+        return actor.Get() == device.actor && state(device).lamp == Lamp::broken;
+    }
+
     std::string_view project(const Power::Seat& seat, const Device& device, Power::State expected, bool cue)
     {
         const auto current = state(device);
+        if (device.profile->media() && expected.lamp == Lamp::broken && !expected.powered)
+            return break_media(device) ? std::string_view{} : "stock_media_break_unverified";
         if ((expected.lamp == Lamp::none) != (current.lamp == Lamp::none) ||
             (expected.lamp >= Lamp::broken && expected.powered)) return "stock_switch_state_unavailable";
         if (device.profile->circuit())
@@ -1624,11 +1650,13 @@ namespace silverfish::native_stock_power
                     // glass. Restore the confirmed break before publishing that actor.
                     if (entry.restore_break)
                     {
-                        if (!apply_lamp_break(*device, state(*device), nullptr)) continue;
+                        if (entry.profile->media() ? !break_media(*device) :
+                            !apply_lamp_break(*device, state(*device), nullptr)) continue;
                         entry.restore_break = false;
                     }
                     auto settled = observed_state(*device);
-                    entry.break_confirmed = device->profile->breakable_lamp() && settled.lamp == Lamp::broken;
+                    entry.break_confirmed = (entry.profile->breakable_lamp() || entry.profile->media()) &&
+                        settled.lamp == Lamp::broken;
                     entry.retain_power = can_retain_power(*device);
                     const auto retained = entry.retain_power && settled.lamp < Lamp::broken
                         ? retained_power(entry.name) : std::nullopt;

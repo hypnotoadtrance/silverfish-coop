@@ -199,6 +199,7 @@
             }
             auto& row = rows[count++];
             row = {member.name, member.percent, member.downed, marker};
+            if (marker && match) row.pawn = match->actor;
             if (portraits && match)
                 if (const auto rig = avatar_view::components(seat.world, member.player_id); rig && rig->pawn == match->actor)
                 {
@@ -221,6 +222,7 @@
         if (!world || state.world.Get() != world) return;
         render_resident_avatar_motion(world, state.session, state.visit, state.binding, state.peers, state.party);
         avatar_equipment::advance_remote_uses(world, state.visit, state.peers);
+        party_surface::advance_party_pointers(world);
         for (const auto& peer : state.peers)
             if (auto rig = avatar_view::components(world, peer.player_id))
                 avatar_equipment::sync(world, peer, *rig, true);

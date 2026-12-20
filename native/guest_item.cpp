@@ -4914,7 +4914,7 @@ namespace
 
     template <typename Current>
     std::string_view apply_inventory_addition(Context& context, std::string_view class_path, std::string_view reported,
-                                              std::optional<int> before, const Current& current_owner, bool loadout_merge = false)
+                                              std::optional<int> before, const Current& current_owner, bool loadout_merge = false, bool world_drop = false)
     {
         if (!silverfish::content_paths::item_class(std::string_view{class_path}, 512) ||
             reported.empty() || reported.size() > max_inventory_item_text || reported.front() != '(' ||
@@ -4963,6 +4963,28 @@ namespace
         const auto same_row = [&](const void* first, const void* second) {
             return inventory.type->Identical(first, second) && same_payload(first, second);
         };
+        // A confirmed drop is a transfer of units. The detached copy may
+        // still include rounds already loaded by the guest, or a stack the
+        // guest spent entirely. Do not restore those rounds from the mirror.
+        if (world_drop && before)
+        {
+            const auto after = inventory.ammo->GetPropertyValueInContainer(row.get());
+            if (*before <= 0 || *before >= after ||
+                !boolean(expected->GetClassDefaultObject().Get(), STR("Stacks"), true))
+                return "native_inventory_grant_refused_stack";
+            if (!inventory.item)
+            {
+                Value split(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+                if (!split || !silverfish::loot_escrow::calculate_stock_stack(context.pawn, inventory.type,
+                        row.get(), split.get(), -*before) || !current_owner() ||
+                    inventory.row_class(split.get()) != expected || !same_payload(split.get(), row.get()) ||
+                    inventory.ammo->GetPropertyValueInContainer(split.get()) != after - *before)
+                    return "native_inventory_grant_refused_stack";
+                inventory.set_identity(split.get(), context.guid);
+                row.swap(split);
+                before.reset();
+            }
+        }
         const auto identical = [&](const void* target) { return same_row(row.get(), target); };
         if (before)
         {
@@ -4979,15 +5001,22 @@ namespace
             };
             if (!matches_receipt(inventory.item))
             {
-                if (inventory.ammo->GetPropertyValueInContainer(inventory.item) != *before)
+                const int local = inventory.ammo->GetPropertyValueInContainer(inventory.item);
+                const auto delta = after - *before;
+                if (local != *before && (!world_drop || local < 1 || local > std::numeric_limits<int>::max() - delta))
                     return "native_inventory_grant_refused_stack";
                 Value previous(inventory.type->AllocateAndInitializeValue(), {inventory.type});
                 Value calculated(inventory.type->AllocateAndInitializeValue(), {inventory.type});
                 if (!previous || !calculated) return "native_inventory_grant_refused_storage";
                 inventory.type->CopyCompleteValue(previous.get(), inventory.item);
                 if (!silverfish::loot_escrow::calculate_stock_stack(context.pawn, inventory.type,
-                        previous.get(), calculated.get(), after - *before) || !matches_receipt(calculated.get()) ||
-                    !current_owner())
+                        previous.get(), calculated.get(), delta) || !current_owner())
+                    return "native_inventory_grant_refused_stack";
+                if (world_drop ? inventory.identity(calculated.get()) != context.guid ||
+                        inventory.row_class(calculated.get()) != expected || !same_payload(previous.get(), row.get()) ||
+                        !same_payload(calculated.get(), previous.get()) ||
+                        inventory.ammo->GetPropertyValueInContainer(calculated.get()) != local + delta
+                    : !matches_receipt(calculated.get()))
                     return "native_inventory_grant_refused_stack";
                 Inventory current;
                 if (!locate(context, current, expected).empty() || current.backpack_index != inventory.backpack_index ||
@@ -7115,7 +7144,7 @@ bool silverfish::native_guest_item::stock_pickup_auto_equip(Unreal::UWorld* worl
 
 std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
     Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
-    std::string_view item_class, std::string_view text, std::optional<int> previous, bool loadout_merge)
+    std::string_view item_class, std::string_view text, std::optional<int> previous, bool loadout_merge, std::string_view world_drop)
 {
     constexpr auto owner_error = "native_inventory_grant_refused_owner";
     const auto current_visit = [&] {
@@ -7147,8 +7176,28 @@ std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
     if (!owner_current()) return owner_error;
     StockCarryWeight carried;
     if (!carried.bind(context)) return "guest_pickup_stock_carry_schema_unavailable";
-    const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current, loadout_merge);
+    // A lost reply or delayed actor retirement must not grant the delta twice.
+    struct AppliedDrop
+    {
+        std::string session, visit, scope, id, guid;
+        Unreal::FWeakObjectPtr save;
+    };
+    static thread_local std::deque<AppliedDrop> applied;
+    const bool merge_drop = previous && !world_drop.empty();
+    if (merge_drop)
+        for (const auto& old : applied)
+            if (old.id == world_drop && old.visit == visit.visit && old.session == visit.session &&
+                old.scope == visit.scope && old.save.Get() == context.save)
+                return old.guid == guid ? "present" : "native_inventory_grant_refused_guid";
+    const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current,
+        loadout_merge, merge_drop);
     if (!inventory_addition_succeeded(result)) return result;
+    if (merge_drop)
+    {
+        if (applied.size() >= 256) applied.pop_front();
+        applied.push_back({std::string{visit.session}, std::string{visit.visit}, std::string{visit.scope},
+            std::string{world_drop}, std::string{guid}, Unreal::FWeakObjectPtr{context.save}});
+    }
     context.instance->ProcessEvent(carried.recalculate, nullptr);
     if (!owner_current()) return "mutation_unverified_guest_pickup_owner_changed";
     return carried.valid(context) ? result : "mutation_unverified_guest_pickup_carry_readback";

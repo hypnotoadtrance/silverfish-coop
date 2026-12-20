@@ -73,6 +73,7 @@ namespace silverfish::native_title_surface
 
     bool party_hud_wants_rows(RC::Unreal::UObject* controller);
     void show_party_hud(RC::Unreal::UObject* controller, std::span<const PartyRow> rows);
+    void advance_party_pointers(RC::Unreal::UWorld* world);
     void clear_party_hud();
     // Local Interact only. Independent of the optional party roster.
     bool show_revive_meter(RC::Unreal::UObject* controller, double fraction);

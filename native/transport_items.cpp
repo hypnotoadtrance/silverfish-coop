@@ -3215,6 +3215,26 @@ namespace
                 return;
             }
         }
+        // Dropping a travel item on the character card can enter through
+        // InsertItem directly, without a subsequent UseHeldItem callback.
+        if (resident && scope.host && name == entries->insert_item && parameters &&
+            exact_class(context, manager_path) && function->GetOuterPrivate() == context->GetClassPrivate() &&
+            function->GetNumParms() == 2 && !function->GetReturnProperty() &&
+            !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
+        {
+            auto* screen = object_field(context, STR("ParentScreen"));
+            auto* card = object_field(screen, STR("PlayerCard"));
+            auto* target = field<Unreal::FObjectProperty>(function, STR("InventoryWidget"));
+            if (!card || !target || target->GetOffset_Internal() != 0 || object_value(target, parameters) != card ||
+                !same_widget_player(card) || !exact_class(screen, inventory_screen_path) ||
+                object_field(context, STR("ActiveReturnLocation")) != object_field(screen, STR("BackpackPanel"))) return;
+            const auto cursor = manager_item(context, entries->use_held);
+            if (!cursor.artifact || std::ranges::find(transport_artifacts, cursor.artifact) == transport_artifacts.end()) return;
+            iteration.PreventOriginalFunctionCall();
+            if (iteration.OriginalFunctionCallPrevented())
+                record(*cursor.artifact, cursor, "use_held_item", context, true, {});
+            return;
+        }
         const bool manager = name == entries->action_use || name == entries->quick_move ||
                              name == entries->use_held || name == entries->confirm_use;
         const bool primary = name == entries->use_primary;

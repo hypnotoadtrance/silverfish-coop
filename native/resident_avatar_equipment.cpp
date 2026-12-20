@@ -620,6 +620,8 @@ namespace
         } recoil;
         Pose weapon_rest;
         std::optional<Vector> sight;
+        Clock::time_point sight_start{};
+        Vector sight_origin{};
         Clock::time_point drawing{}, holstering{};
         std::string session, visit, held;
         std::vector<U::FWeakObjectPtr> components;
@@ -667,23 +669,53 @@ namespace
     // observer's smoothed sight line only to its rotation during ADS.
     bool track_sights(View& view, U::UObject* pawn, const std::optional<Vector>& sight)
     {
-        if (view.sight == sight) return true;
+        if (view.sight == sight && view.sight_start == Clock::time_point{}) return true;
         auto* rig = view.weapon_rig.Get();
         if (!weapon_mounted(view, rig, pawn)) return false;
         const bool transition = bool(view.sight) != bool(sight);
         if (transition)
         {
+            Call orientation{rig, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), 1};
+            const auto before = orientation.structure_result<Vector>(rotator_struct);
             Call mode{rig, STR("/Script/Engine.SceneComponent:SetAbsolute"), 3};
             if (!mode.boolean(STR("bNewAbsoluteLocation"), false) ||
                 !mode.boolean(STR("bNewAbsoluteRotation"), bool(sight)) ||
                 !mode.boolean(STR("bNewAbsoluteScale"), false) || !mode.run()) return false;
+            view.sight_start = {};
+            // Start from the actual rendered barrel, including a reversed
+            // transition. Lowering returns to the animated hand's frame.
+            if (before)
+            {
+                view.sight_origin = *before;
+                if (!sight)
+                {
+                    Call restore{rig, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 2};
+                    if (!restore.structure(STR("NewRotation"), rotator_struct, *before) ||
+                        !restore.boolean(STR("bTeleport"), true) || !restore.run()) return false;
+                    if (auto relative = template_pose(rig))
+                        view.sight_origin = relative->rotation;
+                    else view.sight_origin = {0., -90., 0.};
+                }
+                view.sight_start = Clock::now();
+            }
             // Recoil keyframes in the old reference frame cannot interpolate
             // across this boundary.
             view.recoil = {};
         }
         view.sight = sight;
         view.weapon_rest.rotation = sight ? Vector{(*sight)[2], (*sight)[1] - 90., -(*sight)[0]} : Vector{0., -90., 0.};
-        return view.recoil.recovery > 0. || move(rig, view.weapon_rest);
+        if (view.recoil.recovery > 0.) { view.sight_start = {}; return true; }
+        auto rendered = view.weapon_rest;
+        if (view.sight_start != Clock::time_point{})
+        {
+            const double t = std::clamp(std::chrono::duration<double>(Clock::now() - view.sight_start).count() / .15, 0., 1.);
+            const double blend = t * t * (3. - 2. * t);
+            for (std::size_t i = 0; i < 3; ++i)
+                rendered.rotation[i] = view.sight_origin[i] +
+                    blend * std::remainder(view.weapon_rest.rotation[i] - view.sight_origin[i], 360.);
+            if (t >= 1.) view.sight_start = {};
+        }
+        return move(rig, rendered);
     }
 
     // A short hand-space arc for guns with no third-person equip sequence.
@@ -766,6 +798,7 @@ namespace
         view.cycle = {};
         view.weapon_rig.Reset();
         view.sight.reset();
+        view.sight_start = {};
         view.recoil = {};
         view.drawing = view.holstering = {};
         if (!switching) view.masks.clear();
@@ -1123,6 +1156,23 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         retire(view, true);
         view.next_check = now + std::chrono::milliseconds(500);
         return;
+    }
+    // The flashlight grip follows the left palm, but its beam should
+    // follow the same world sight line as the pistol during ADS.
+    if (auto* beam = view.offhand_light.spot.Get(); beam && view.offhand_light.visible)
+    {
+        if (view.sight)
+        {
+            Call align{beam, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 2};
+            if (align.structure(STR("NewRotation"), rotator_struct, *view.sight) &&
+                align.boolean(STR("bTeleport"), true)) align.run();
+        }
+        else
+        {
+            Call lower{beam, STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"), 2};
+            if (lower.structure(STR("NewRotation"), rotator_struct, Vector{0., 90., 0.}) &&
+                lower.boolean(STR("bTeleport"), true)) lower.run();
+        }
     }
     if (between_samples) return;
     update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);

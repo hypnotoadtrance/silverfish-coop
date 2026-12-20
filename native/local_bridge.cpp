@@ -7231,7 +7231,8 @@ namespace
                             {
                                 const items::InventoryBootstrapVisit owner{visit->session, visit->visit,
                                     visit->map, visit->scope, pawn.name};
-                                const auto result = items::apply_ordinary_pickup(world, owner, fields[8], fields[9], fields[10], before);
+                                const auto result = items::apply_ordinary_pickup(world, owner, fields[8], fields[9], fields[10],
+                                    before, true, fields[3]);
                                 if (result == "added" || result == "present" || result == "merged")
                                 {
                                     if (world_loot::retire_resident_item(seat, epoch, fields[3]))

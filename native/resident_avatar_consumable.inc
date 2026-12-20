@@ -117,6 +117,7 @@
         Clock::time_point start;
         std::vector<U::FWeakObjectPtr> hidden;
         U::FWeakObjectPtr hidden_mount;
+        bool oral{};
     };
 
     thread_local std::array<UseProp, 4> consumables;
@@ -172,6 +173,31 @@
         if (use.player_id >= 0)
         {
             const auto lift = ease(elapsed / .3) * (1. - ease((elapsed - .3 - use.duration) / .5));
+            auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
+            auto* body = use.body.Get();
+            if (!pawn || !body || reflect::owner(body) != pawn) return false;
+            const auto socket = [&](const U::TCHAR* name) -> std::optional<Vector> {
+                Call query{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
+                const auto joint = literal(name);
+                if (joint.IsNone() || !has_socket(body, joint) ||
+                    !query.fname(STR("InSocketName"), joint)) return {};
+                return query.structure_result<Vector>(vector_struct);
+            };
+            const auto hand = socket(STR("Weapon_Socket01"));
+            const auto neck = socket(STR("HeadSocket"));
+            const auto yaw = pawn->K2_GetActorRotation().GetYaw() * .017453292519943295;
+            if (use.oral && hand && neck && use_coordinates(*hand, 1e7) && use_coordinates(*neck, 1e7) &&
+                std::isfinite(yaw) && std::hypot((*hand)[0] - (*neck)[0], (*hand)[1] - (*neck)[1],
+                                                (*hand)[2] - (*neck)[2]) < 160.)
+            {
+                const Vector target{(*neck)[0] + 24. * std::cos(yaw), (*neck)[1] + 24. * std::sin(yaw),
+                    (*neck)[2] + 4.};
+                Vector at{};
+                for (std::size_t i = 0; i < at.size(); ++i) at[i] = std::lerp((*hand)[i], target[i], lift);
+                Call move_to{use.prop.Get(), STR("/Script/Engine.SceneComponent:K2_SetWorldLocation"), 4};
+                return move_to.structure(STR("NewLocation"), vector_struct, at) &&
+                    move_to.boolean(STR("bSweep"), false) && move_to.boolean(STR("bTeleport"), true) && move_to.run();
+            }
             pose.location = {0., 0., 4. * lift};
             pose.rotation[0] += 18. * lift;
         }
@@ -219,6 +245,13 @@
             stop_use(slot);
             return false;
         };
+        if (id >= 0)
+            if (auto* sound = object(defaults, STR("UseSound")); reflect::live(sound))
+            {
+                const auto name = RC::to_utf8_string(sound->GetName());
+                slot.oral = name.starts_with("Eat_") || name.starts_with("Drink_") ||
+                    name.find("Swallow") != std::string::npos || name.find("Pill") != std::string::npos;
+            }
         if (!mesh_asset(mount, authored, false) || !move(prop, Pose{{}, {}, pose->scale}, &mount)) return refuse();
         if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot.authored)) return refuse();
         if (!move(prop, Pose{{}, {}, slot.authored.scale}, &mount) ||

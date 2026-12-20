@@ -2,6 +2,7 @@
 #include "resident_wipe_inventory.hpp"
 
 #include "content_paths.hpp"
+#include "loot_escrow.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
@@ -134,7 +135,7 @@ namespace silverfish::native_resident_wipe_inventory
             });
         }
 
-        bool read_items(const Inventory& inventory, const Unreal::UObject* stock, std::vector<Item>& items)
+        bool read_items(const Inventory& inventory, Unreal::UObject* stock, std::vector<Item>& items)
         {
             auto* ammo = field<Unreal::FIntProperty>(inventory.type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
             if (!ammo) return false;
@@ -158,7 +159,23 @@ namespace silverfish::native_resident_wipe_inventory
                 if (quantity < 1) return false;
                 items.push_back({std::format("{:08X}{:08X}{:08X}{:08X}", identity[0], identity[1], identity[2], identity[3]),
                     std::move(path), std::string{source}, index, quantity, stackable,
-                    important->GetPropertyValueInContainer(defaults), cannot_keep->GetPropertyValueInContainer(defaults)});
+                    important->GetPropertyValueInContainer(defaults), cannot_keep->GetPropertyValueInContainer(defaults), {}});
+                // A detached guest save may have assigned a different stack ID.
+                // Compare the stock serialization including payload, ignoring only
+                // the top-level GUID. Never alter either copy of the frozen save.
+                if (source == "backpack" && index < 256)
+                {
+                    auto normalized = new_value(inventory.row, item);
+                    if (normalized)
+                    {
+                        auto* data = inventory.guid->ContainerPtrToValuePtr<void>(normalized.get());
+                        for (auto* word : inventory.words) word->SetPropertyValueInContainer(data, 1);
+                        const auto row = silverfish::loot_escrow::export_stock_inventory_row(
+                            stock, inventory.row, normalized.get());
+                        if (row && !row->text.empty())
+                            items.back().backpack_key = std::format("{:016x}", std::hash<std::string>{}(row->text));
+                    }
+                }
                 return true;
             };
 

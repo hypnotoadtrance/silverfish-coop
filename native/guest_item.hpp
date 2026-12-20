@@ -158,7 +158,7 @@ namespace silverfish::native_guest_item
                                    std::string_view guid, bool report, bool merged);
     std::string_view apply_ordinary_pickup(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {},
-        bool loadout_merge = false);
+        bool loadout_merge = false, std::string_view world_drop = {});
     // Apply a settled sale to the current private backpack. Empty means applied or already reflected locally.
     std::string_view apply_ordinary_shop_transfer(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {},

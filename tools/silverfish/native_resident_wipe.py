@@ -68,7 +68,7 @@ class CaptureManifest(dict):
     def aliases(self, remote):
         # Translate only within this frozen wipe. Never rewrite inventory IDs
         # or infer a match from a display name or backpack position.
-        if not isinstance(remote, dict) or len(remote) > 32:
+        if not isinstance(remote, dict) or len(remote) > 256:
             raise RuntimeError("Invalid wipe equipment manifest")
         result = {}
         for key, local in self.slots.items():
@@ -116,18 +116,26 @@ def parse_reply(raw, request):
             return values
     if verb == "capture" and outcome == "captured" and len(lines) <= native_inventory_wipe.MAX_ITEMS + 1:
         manifest = CaptureManifest()
+        ambiguous = set()
         for line in lines[1:]:
             row = line.split("\t")
             if len(row) not in (2, 6) or not valid_guid(row[0]) or row[0] in manifest or row[1] not in POLICIES:
                 raise RuntimeError("The stock wipe receipt contained an ambiguous item")
             if len(row) == 6:
-                if (row[2] not in ("equipment", "helmet", "armor") or not re.fullmatch(r"[0-9]{1,2}", row[3])
+                backpack = row[2] == "backpack"
+                if (row[2] not in native_inventory_wipe.SOURCES
+                        or not re.fullmatch(r"[0-9a-f]{16}" if backpack else r"[0-9]{1,2}", row[3])
                         or not row[4].startswith("/") or not re.fullmatch(r"[1-9][0-9]{0,9}", row[5])):
                     raise RuntimeError("Invalid wipe equipment descriptor")
                 key = sha256(line.partition("\t")[2].encode("utf-8")).hexdigest()[:32]
-                if key in manifest.slots:
+                if backpack and (key in manifest.slots or key in ambiguous):
+                    # Two identical items cannot be distinguished by their order.
+                    ambiguous.add(key)
+                    manifest.slots.pop(key, None)
+                elif key in manifest.slots:
                     raise RuntimeError("Duplicate wipe equipment descriptor")
-                manifest.slots[key] = row[0]
+                else:
+                    manifest.slots[key] = row[0]
             manifest[row[0]] = row[1]
         return manifest
     if verb == "poll" and outcome == "waiting" and len(lines) == 1:

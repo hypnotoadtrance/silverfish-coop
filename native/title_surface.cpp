@@ -26,6 +26,7 @@
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
+#include <Unreal/AActor.hpp>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -1677,6 +1678,31 @@ bool surface::party_hud_wants_rows(U::UObject* controller)
         return false;
     }
     return true;
+}
+
+// The roster changes on the session tick. Screen coordinates also change
+// whenever the local camera moves, even if a teammate stands perfectly still.
+void surface::advance_party_pointers(U::UWorld* world)
+{
+    if (!world || !ready_thread() || !party_hud.visible || !party_hud.viewport ||
+        !party_hud.preferences || !party_hud.preferences->markers || !party_hud.view.Get()) return;
+    auto* controller = party_hud.controller.Get();
+    if (!controller || controller->GetWorld() != world) return;
+    const auto extent = *party_hud.viewport;
+    constexpr std::array scales{.8, 1., 1.2};
+    const auto scale = scales[static_cast<std::size_t>(party_hud.preferences->size)];
+    for (auto& row : party_hud.slots)
+    {
+        auto* pawn = U::Cast<U::AActor>(row.marker_pawn.Get());
+        if (!pawn || pawn->GetWorld() != world || !row.pointer_visible) continue;
+        const auto at = pawn->K2_GetActorLocation();
+        auto point = hud_marker_position(controller, {at.X(), at.Y(), at.Z() + (row.downed ? 64. : 118.)});
+        if (!point || point->x < 16 || point->y < 41 * scale + 8 ||
+            point->x > extent.x - 16 || point->y > extent.y - 8) continue;
+        if (row.marker && std::abs(row.marker->x - point->x) < .25 &&
+                std::abs(row.marker->y - point->y) < .25) continue;
+        if (position_party_pointer(row, *point, extent, scale)) row.marker = point;
+    }
 }
 
 void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> rows)
