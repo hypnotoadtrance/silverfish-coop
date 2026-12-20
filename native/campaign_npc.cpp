@@ -929,6 +929,7 @@ namespace
         U::FWeakObjectPtr shown_target{};
         bool projecting_combat{};
         std::array<bool, 3> prior_combat{};
+        std::array<U::FWeakObjectPtr, silverfish::session_observation::resident_party_guest_limit + 1> alerted{};
     };
 
     struct IdentityScope
@@ -1374,7 +1375,47 @@ namespace
             marker->K2_DestroyActor();
     }
 
-    void sample_corpse_markers(const Network& active, Clock::time_point now)
+    bool inactive_target(U::UWorld* world, U::UObject* target);
+
+    void share_player_threat(IdentityBinding& binding, U::UObject* npc,
+        const silverfish::session_observation::Snapshot& roster)
+    {
+        // Keep target selection, perception and damage on the host. Let the
+        // stock AI remember the other party members once per engagement.
+        auto* focus = object(npc, STR("CombatTarget"));
+        if (!focus || !std::ranges::any_of(roster.pawns, [focus](const auto& seat) { return seat.actor == focus; }))
+        {
+            binding.alerted = {};
+            return;
+        }
+        if (roster.pawns.size() < 2 || roster.pawns.size() > binding.alerted.size()) return;
+        for (std::size_t i = 0; i < roster.pawns.size(); ++i)
+        {
+            auto* pawn = roster.pawns[i].actor;
+            if (!pawn || pawn == focus || binding.alerted[i].Get() == pawn ||
+                inactive_target(roster.world, pawn) || !in_level(pawn, roster.world) ||
+                !bool_field(pawn, STR("Dead"), false)) continue;
+            auto* add = find<U::UFunction>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:AddTargetToList"));
+            auto* input = field<U::FObjectProperty>(add, STR("CombatTarget"));
+            auto* output = field<U::FBoolProperty>(add, STR("TargetAdded"));
+            auto* type = input ? input->GetPropertyClass().Get() : nullptr;
+            if (!type || !pawn->IsA(type) || !output || add->GetNumParms() != 2 ||
+                add->GetParmsSize() < 9 || add->GetParmsSize() > 16 || add->GetReturnProperty() ||
+                add->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+                npc->GetFunctionByNameInChain(add->GetFName()) != add ||
+                !input->HasAnyPropertyFlags(U::CPF_Parm) || input->HasAnyPropertyFlags(U::CPF_OutParm) ||
+                input->GetOffset_Internal() != 0 || output->GetOffset_Internal() != 8 ||
+                !output->HasAnyPropertyFlags(U::CPF_OutParm)) return;
+            alignas(8) std::array<std::byte, 16> args{};
+            input->SetObjectPropertyValue(args.data(), pawn);
+            binding.alerted[i] = U::FWeakObjectPtr{pawn};
+            npc->ProcessEvent(add, args.data());
+            return;
+        }
+    }
+
+    void sample_corpse_markers(const Network& active, Clock::time_point now,
+        const silverfish::session_observation::Snapshot& roster)
     {
         namespace corpses = silverfish::native_stock_prop_motion;
         if (identities.actors.empty() || now < identities.next_corpse_sample) return;
@@ -1398,6 +1439,7 @@ namespace
                 {
                     // Refresh the seed for guests that first become relevant after this actor was hurt.
                     publish_live_marker_health(marker, actor);
+                    share_player_threat(binding, actor, roster);
                     continue;
                 }
                 auto* mesh = corpses::corpse_mesh(actor, active.world);
@@ -1432,7 +1474,7 @@ namespace
 
     #include "resident_npc_melee.inc"
 
-    void work_identities(const Network& active)
+    void work_identities(const Network& active, const silverfish::session_observation::Snapshot& roster)
     {
         const auto start = Clock::now(), deadline = start + std::chrono::milliseconds{1};
         const auto cleanup = std::min(npc_work_per_tick, identities.retired_markers.size());
@@ -1474,7 +1516,7 @@ namespace
             identities.pending.push_back(entry);
         }
         census_identities(active.world);
-        sample_corpse_markers(active, start);
+        sample_corpse_markers(active, start, roster);
         maintain_npc_melee(active.world, active.seat);
     }
 
@@ -3473,7 +3515,7 @@ namespace silverfish::campaign_npc
             identity_current(snapshot.world))
         {
             identities.viewer = snapshot.pawns.front().actor;
-            work_identities({snapshot.world, snapshot.driver, nullptr, expected});
+            work_identities({snapshot.world, snapshot.driver, nullptr, expected}, snapshot);
             return;
         }
         const auto active = network(snapshot.world, false, true);
@@ -3499,7 +3541,7 @@ namespace silverfish::campaign_npc
         identities.viewer = snapshot.pawns.front().actor;
         identities.seat = expected;
         identities.visit = visit;
-        work_identities(active);
+        work_identities(active, snapshot);
     }
 
     void clear_resident_identities(U::UWorld* world)

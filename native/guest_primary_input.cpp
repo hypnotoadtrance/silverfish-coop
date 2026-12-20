@@ -3443,9 +3443,13 @@ namespace silverfish::native_guest_primary_input
         const auto after = updated && updated->guid == expected ? ammo->GetPropertyValueInContainer(live_receiver) : -1;
         if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after)
         {
+            const int expected_round = direct_contact ?
+                native_guest_item::direct_round_id(projectile_type, expected_births) : 0;
+            auto expected_body = std::format("{}|{}|{}", guid, before, after);
+            if (expected_round) expected_body.append(std::format("|{}", expected_round));
             const auto receipt = std::ranges::find(resident_shots.records, previous_sequence + 1, &ShotRecord::sequence);
             if (receipt != resident_shots.records.end() && receipt->kind == WeaponRecordKind::shot && receipt->births == expected_births &&
-                receipt->body == std::format("{}|{}|{}", guid, before, after))
+                receipt->body == expected_body)
                 return {true, "stock resident primary input fired", before, after, receipt->sequence, receipt->births};
         }
         return {false, "native_resident_shot_fixture_debit_unverified", before, after};
