@@ -572,8 +572,8 @@ namespace
             return;
         }
 
-        // Stock GoToSleep can load a local save. Only a validated host SleepScreen
-        // can publish a selection, and the original must not run on either peer.
+        // Stock GoToSleep can load a local save. Capture the host screen or
+        // the bed's own Insomnia roll without running the original on either peer.
         iteration.PreventOriginalFunctionCall();
         if (!iteration.OriginalFunctionCallPrevented()) return;
         auto* owner_pawn = object_field(context, STR("Player"));
@@ -590,8 +590,11 @@ namespace
         }
         auto* caller = frame ? frame->PreviousFrame() : nullptr;
         auto* faction = field<Unreal::FByteProperty>(context, STR("Faction"));
-        const bool insomnia = faction && faction->GetPropertyValueInContainer(context) == 0 && caller &&
-            caller->Object() == context && caller->Node() == guard.bed_script;
+        // ProcessEvent has no script frame. On the armed host bed, allow its
+        // screenless roll to reach inspection. Both inspection and apply require
+        // the real Insomnia effect before the game clock can advance.
+        const bool insomnia = faction && faction->GetPropertyValueInContainer(context) == 0 &&
+            (!frame || (caller && caller->Object() == context && caller->Node() == guard.bed_script));
         auto* screen = !insomnia && frame ? qualified_screen(*frame, context) : nullptr;
         if (scope.generation != epoch || (!screen && !insomnia) || !live_scope(scope) || owner_pawn != scope.pawn.Get())
         {

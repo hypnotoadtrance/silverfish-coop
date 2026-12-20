@@ -10591,6 +10591,20 @@ namespace
                 }
             }
         }
+        // Sealed packages grant their contents before removing the source.
+        // Refresh the still-mounted backpack once after that final transfer.
+        if (status.empty() && kind == "remove")
+        {
+            const auto guest = silverfish::native_guest_join::observe_ordinary(world, std::nullopt);
+            if (guest && guest->connection && !guest->connection->pawns.empty())
+            {
+                const auto active = silverfish::native_guest_join::ordinary_visit(*guest->connection);
+                if (active && active->session == visit.session && active->visit == visit.visit &&
+                    active->map == visit.map && active->scope == visit.scope &&
+                    guest->connection->pawns.front().name == visit.pawn)
+                    silverfish::native_inventory_view::refresh_ordinary_pickup(*guest->connection, active->save);
+            }
+        }
         std::string reply;
         append_loot_columns(reply, {"native-resident-shop-item-reply", "1", fields[0], visit.session, visit.visit,
             visit.map, visit.scope, visit.pawn, kind, guid, status.empty() ? "accepted" : "error",
