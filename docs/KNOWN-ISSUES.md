@@ -4,7 +4,7 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-a6129d0
+## Retest on rc-cab6f32
 
 Use a fresh Steam Public campaign with the same build on both PCs. We saw the failures below in rc-723450e. The [regression record](MULTIPLAYER-REGRESSION.md) explains which checks we could reproduce locally.
 
@@ -14,7 +14,8 @@ Use a fresh Steam Public campaign with the same build on both PCs. We saw the fa
 | Crossroads | Have the guest hit a loose prop, break an acid bottle, kill a robot and destroy the jammer. Check for snapback, continued attacks and journal credit on both PCs. |
 | World | Alternate who opens wardrobes, chests, fridges, double-wide crates and trunks. Both players should see the open container and share the contents. Try the Farm House music box and compare sound. |
 | Hostility | At the Observatory, have the host provoke an NPC with a thrown object. Check that the guest sees the attack and that the NPC can target either player. |
-| Animation | Watch each other lean left and right, eat, use medicine, and switch from lockpicks to a gun. Report the item and which view shows any missing or lingering model. Check the sound and blast from a propane explosion. |
+| Animation | Alternate walking, sprinting and crouching while watching each other. Try leaning, swapping a utility item for a gun, firing and holstering. Report any snapping, repeated clips or lingering items. Check the sound and blast from a propane explosion. |
+| Revive | Release Interact halfway, then start again. Only the rescuer should see the bar. It should reset on release and disappear on completion. Swap roles and repeat. |
 | Travel and recovery | Watch for a title flash on normal travel. In a disposable campaign try Lost to the Zone with different selections. Both players should return to play after the second confirmation. |
 | Escape | Try rejoining at River Dock while the host speaks to the Boatman. Both players should reach the results and return to the multiplayer menu. The stock screen values each player's remaining gear separately. |
 

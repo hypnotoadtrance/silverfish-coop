@@ -215,6 +215,9 @@ async def _crossroads(engine, pair, role, scope):
             flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",
                      "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF")
             with ExitStack() as stack:
+                if action.startswith("assist-"):
+                    stack.enter_context(patch.dict(os.environ, {"SILVERFISH_COOP_TITLE_FIXTURES": "1",
+                                                              "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF": "1"}))
                 if action.endswith(("-input", "-swing")) and role == "guest" and action != "jump-input":
                     stack.enter_context(patch.dict(os.environ, {"SILVERFISH_COOP_" + key: "1" for key in flags}))
                 reply = await engine.bridge.command("native-resident-host-creator-fixture", scope,

@@ -361,15 +361,20 @@ async def run_crossroads(seats, shared, proof, review):
                 ("pistol", "HandGun_Lowered_BlendSpace"), ("offhand", "HandGun_Lowered_OneHand_BlendSpace"),
                 ("unarmed", "Unarmed_Walk_Blendspace"), ("idle", "Rifle_Lowered_BlendSpace"),
                 ("walk", "Rifle_Lowered_BlendSpace"), ("run", "Rifle_Lowered_BlendSpace"),
+                ("pace", "Rifle_Lowered_BlendSpace"), ("pulse", "Rifle_Lowered_BlendSpace"),
                 ("aim", "Rifle_Aiming_Idle"), ("lean-aim", "Rifle_Aiming_Idle"), ("walk-aim", "RifleWalk_BlendSpace"),
                 ("crouch", "RifleCrouch_BlendSpace"), ("crouch-walk", "RifleCrouch_BlendSpace"),
                 ("crouch-aim", "RifleCrouch_BlendSpace"),
                 ("crouch-empty", "Crouching_Idle"), ("crouch-empty-walk", "Crouched_Walking"),
-                ("air", "Rifle_Falling"),
+                ("rise-empty", "Unarmed_Walk_Blendspace"), ("air", "Rifle_Falling"),
                 ("land", "Falling_To_Landing_Subtle"), ("ladder", "Climbing_A_Rope"),
-                ("climb", "Climbing_A_Rope"), ("float", "Treading_Water"), ("swim", "Swimming"),
+                ("climb", "Climbing_A_Rope"), ("stop-climb", "Climbing_A_Rope"),
+                ("resume-climb", "Climbing_A_Rope"), ("float", "Treading_Water"), ("swim", "Swimming"),
                 ("sprint-swim", "SwimmingFast"), ("reload", "Reloading"), ("throw", "Toss_Grenade"),
                 ("interact", "Picking_Up_Fast"), ("hold", "Rifle_Lowered_BlendSpace"),
+                ("melee-slash", "Standing_Melee_Attack_Horizontal"),
+                ("melee-back", "Standing_Melee_Attack_Backhand"),
+                ("melee-down", "Standing_Melee_Attack_Downward"),
                 ("use", "Picking_Up_Fast"), ("hit", "Light_Hit_Reaction01"),
                 ("down", "Prone"), ("crawl", "Low_Crawl"), ("rise", "Stand_Up"),
                 ("restored", "Rifle_Lowered_BlendSpace")):
@@ -378,12 +383,54 @@ async def run_crossroads(seats, shared, proof, review):
                 await asyncio.sleep(.8)
             review.mark("Animation / " + step)
             assert await command("anim-" + step) == ["queued", "queued"]
-            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9}.get(step, .64))
+            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9, "pace": 2.}.get(step, .64))
             values = clips[step] = await command("anim-read")
             for role, value in zip(both, values):
-                if expected not in value.split(",") or (step == "hold" and "," in value):
+                fields = value.split(",")
+                stats = {k: int(v) for k, sep, v in (field.rpartition("-") for field in fields) if sep and v.isdecimal()}
+                if expected not in fields or (step in ("hold", "pulse") and any(
+                        field != expected and "-" not in field for field in fields)):
                     issues.append(f"{role} {step} expected {expected}, got {value}")
+                if step in ("walk", "run", "crouch", "rise-empty") and stats.get("mid", 0) < 2:
+                    issues.append(f"{role} {step} missing intermediate poses {value}")
+                if step in ("rise-empty", "crouch") and stats.get("changes", 0) > 1:
+                    issues.append(f"{role} extra stance change {step} {value}")
+                if step in ("ladder", "stop-climb") and stats.get("cursor", 999) > 3:
+                    issues.append(f"{role} ladder pause drift {value}")
+                if step == "pace" and (stats.get("updates", 0) < 30 or stats.get("p95ms", 999) > 40 or
+                                       stats.get("cursor", 0) < stats.get("updates", 0) * .90):
+                    issues.append(f"{role} observer cadence {value}")
+                if step in ("walk", "run", "climb", "resume-climb", "pace", "hold") and stats.get("changes") != 0:
+                    issues.append(f"{role} unexpected clip restart {step} {value}")
         await command("anim-end")
+        await command("player-approach")
+        await asyncio.sleep(.7)
+        for rescuer, casualty in (("guest", "host"), ("host", "guest")):
+            await command("assist-down-" + casualty, ("host",))
+            await asyncio.sleep(1.)
+            for cancel in (True, False):
+                for _ in range(6):
+                    focus, = await command("assist-face", (rescuer,))
+                    if focus == "matched":
+                        break
+                    await asyncio.sleep(.25)
+                assert focus == "matched", (rescuer, focus)
+                review.mark(f"Revive / {rescuer} " + ("cancel" if cancel else "complete"))
+                await command("assist-press", (rescuer,))
+                try:
+                    await asyncio.sleep(1.25)
+                    status, = await command("assist-status", (rescuer,))
+                    assert status == "holding", (rescuer, status)
+                    if not cancel:
+                        await asyncio.sleep(4.)
+                        status, = await command("assist-status", (rescuer,))
+                        assert status == "completed", (rescuer, status)
+                finally:
+                    await command("assist-release", (rescuer,))
+                await asyncio.sleep(.6)
+                expected = ["down" if role == casualty and cancel else "up" for role in both]
+                observed = await command("assist-state")
+                assert observed == expected, (rescuer, observed, expected)
         return
 
     # Finish drawing the rifle during squad setup. Fight the full worker

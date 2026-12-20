@@ -52,7 +52,9 @@ The Public lobby list shows the advertised build and flags incompatibilities. Se
 
 The upper-left party HUD shows connected teammates’ names, portraits, and health. A yellow name marker appears over visible teammates more than five metres away.
 
-Choose **Multiplayer Options** in the pause menu to adjust the HUD size and toggle its elements. To revive a downed teammate, move close, face them, and hold **Interact** for five seconds.
+Choose **Multiplayer Options** in the pause menu to adjust the HUD size and toggle its elements.
+
+To revive a downed teammate, face them within 2.5 metres and hold **Interact** (default **F**) for five seconds. A gold **REVIVING** bar fills below your reticle. Releasing the key, leaving range or looking away cancels the hold. The bar works with the party roster hidden.
 
 ## Leave through the stock Pause menu
 

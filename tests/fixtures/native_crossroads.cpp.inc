@@ -90,6 +90,7 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
     if (scene.world.Get() != world || action == "scan") scene.refresh(world, local.actor);
     if (action.starts_with("anim-"))
     {
+        review_video::measuring = action == "anim-pace";
         auto* peer = U::Cast<U::AActor>(scene.partner.Get());
         if (!reflection::live_actor(peer, world)) return reject("review_peer_missing");
         review_video::paired_framing = action != "anim-end";
@@ -161,6 +162,36 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         peer_save = peers.front().save;
         return peers.front().pawn;
     };
+    if (host && (action == "assist-down-host" || action == "assist-down-guest"))
+    {
+        const bool self = action == "assist-down-host";
+        auto* casualty = self ? local.actor : guest();
+        if (!casualty || !silverfish::native_death::resident_passive_fatal(
+                world, casualty, self ? seat.save : peer_save, true)) return reject("assist_down_failed");
+        return {true, true, "down"};
+    }
+    if (action.starts_with("assist-"))
+    {
+        namespace input = silverfish::native_interaction_input;
+        auto* peer = U::Cast<U::AActor>(scene.partner.Get());
+        if (!reflection::live_actor(peer, world)) return reject("assist_no_peer");
+        if (action == "assist-face")
+        {
+            review_video::paired_framing = true;
+            review_video::face_peer(local, peer, true);
+            result = std::string(input::probe_resident_revive_fixture(local.actor, peer));
+        }
+        else if (action == "assist-press" || action == "assist-release")
+        {
+            if (!input::inject_resident_revive_fixture(local.actor, action == "assist-press"))
+                return reject("assist_input_unavailable");
+            result = "sent";
+        }
+        else if (action == "assist-state")
+            result = silverfish::native_resident_party_view::downed(world, local.actor) ? "down" : "up";
+        else result = std::string(input::resident_revive_fixture_status(local.actor));
+        return {true, true, result};
+    }
     if (host && action == "wipe-down")
     {
         auto* peer = guest();

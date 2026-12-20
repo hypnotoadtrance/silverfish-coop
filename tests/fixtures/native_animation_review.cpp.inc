@@ -6,7 +6,11 @@ namespace
     bool review_first{};
     bool lean_base_seen{}, lean_setter_seen{};
     int samples{};
-    Clock::time_point first_sample{};
+    Clock::time_point first_sample{}, last_sample{};
+    std::vector<double> gaps;
+    int advancing{}, intermediate{}, switches{};
+    std::optional<float> cursor;
+    U::FWeakObjectPtr last_clip;
     void review_pose(Pose& pose, const view::Components& rig, motion::Peer peer, Clock::time_point now)
     {
         const auto& step = review_step;
@@ -18,18 +22,22 @@ namespace
             if (step == "walk" || step == "run" || step == "walk-aim" || step == "crouch-empty-walk" || step == "crouch-walk" || step == "crawl")
                 sample.flags |= motion::moving;
             if (step == "run") sample.flags |= motion::sprinting;
+            if (step == "pace") sample.flags |= motion::moving;
+            if (step == "pulse" && (!samples || now - first_sample < std::chrono::milliseconds{48}))
+                sample.flags |= motion::crouched;
             if (step.starts_with("crouch")) sample.flags |= motion::crouched;
             if (step.ends_with("aim")) sample.flags |= motion::aiming;
             if (step == "lean-aim") { sample.lean = 1800; sample.aim->pitch = 1400; }
             if (step == "interact" || step == "hold") sample.flags = motion::interacting;
             if (step == "air") sample.flags = motion::falling;
-            if (step == "ladder") sample.flags = motion::climbing;
-            if (step == "climb") sample.flags = motion::climbing | motion::moving;
+            if (step == "ladder" || step == "stop-climb") sample.flags = motion::climbing;
+            if (step == "climb" || step == "resume-climb") sample.flags = motion::climbing | motion::moving;
             if (step == "float") sample.flags = motion::swimming;
             if (step == "swim") sample.flags = motion::swimming | motion::moving;
             if (step == "sprint-swim") sample.flags = motion::swimming | motion::moving | motion::sprinting;
-            if (step == "pistol" || step == "offhand") peer.held = avatar::Held::handgun;
-            else if (step == "unarmed" || step.starts_with("crouch-empty")) peer.held = avatar::Held::none;
+            if (step.starts_with("melee")) peer.held = avatar::Held::utility;
+            else if (step == "pistol" || step == "offhand") peer.held = avatar::Held::handgun;
+            else if (step == "unarmed" || step == "rise-empty" || step.starts_with("crouch-empty")) peer.held = avatar::Held::none;
             else peer.held = avatar::Held::long_gun;
             peer.offhand_light = step == "offhand";
             peer.sample = sample;
@@ -39,6 +47,9 @@ namespace
                 auto play = [&](motion::Action action, double length) {
                     motion::signal(rig.pawn->GetWorld(), playing.visit, peer.player_id, action, length);
                 };
+                if (step == "melee-slash") queue(pose, {Clip::slash, now, .55});
+                if (step == "melee-back") queue(pose, {Clip::backhand, now, .55});
+                if (step == "melee-down") queue(pose, {Clip::overhead, now, .55});
                 if (step == "reload") play(motion::Action::reload, 1.4);
                 if (step == "throw") play(motion::Action::toss, .8);
                 if (step == "use") play(motion::Action::use, .65);
@@ -53,14 +64,33 @@ namespace
             if (std::abs(pose.lean.roll) < 5. || !angles ||
                 std::hypot((*angles)[0], (*angles)[2]) < 5.) return;
         }
-        if (!step.empty() && !samples++) first_sample = now;
-        if (step == "unarmed" || step.starts_with("crouch-empty")) pose.stowed = true;
+        if (!step.empty())
+        {
+            if (!samples++) first_sample = now;
+            else gaps.push_back(std::chrono::duration<double, std::milli>(now - last_sample).count());
+            last_sample = now;
+            if ((step == "walk" && pose.axis > .05 && pose.axis < .95) ||
+                (step == "run" && pose.axis > 1.05 && pose.axis < 1.95) ||
+                (step == "crouch" && pose.stance > .05 && pose.stance < .95) ||
+                (step == "rise-empty" && pose.stance > .05 && pose.stance < .95)) ++intermediate;
+        }
+        if (step == "unarmed" || step == "rise-empty" || step.starts_with("crouch-empty")) pose.stowed = true;
         if (step.empty() || !player.ready() || !live(rig.body)) return;
         auto* node = player.single_node(rig.body);
         auto* current = node ? read(player.current, node) : nullptr;
         if (live(current) && ((pose.active && pose.active->clip.Get() == current) ||
             (pose.clip && playing.assets[static_cast<std::size_t>(*pose.clip)].Get() == current)))
         {
+            if (last_clip.Get() && last_clip.Get() != current) ++switches;
+            last_clip = current;
+            reflect::Call read_time{rig.body, STR("/Script/Engine.SkeletalMeshComponent:GetPosition"), 1, sizeof(float)};
+            if (auto* value = read_time.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true))
+            {
+                read_time.invoke(rig.body);
+                const float seconds = value->GetPropertyValueInContainer(read_time.data.data());
+                if (cursor && *cursor != seconds) ++advancing;
+                cursor = seconds;
+            }
             const auto name = RC::to_utf8_string(current->GetName());
             if (observed_clip.find(name) == std::string::npos && observed_clip.size() < 180)
                 observed_clip += (observed_clip.empty() ? "" : ",") + name;
@@ -74,13 +104,21 @@ std::string pair_animation(std::string_view step)
     {
         if (review_step == "lean-aim" && observed_clip.empty())
             return !lean_base_seen ? "missing-base" : !lean_setter_seen ? "missing-setter" : "missing-tilt";
-        if (review_step == "walk" && samples > 1)
-            return observed_clip + std::format(",updates-{}", int((samples - 1) /
-                std::max(.01, std::chrono::duration<double>(Clock::now() - first_sample).count())));
+        if (!observed_clip.empty() && !gaps.empty())
+        {
+            std::ranges::sort(gaps);
+            const auto seconds = std::max(.01, std::chrono::duration<double>(last_sample - first_sample).count());
+            return observed_clip + std::format(",updates-{},p95ms-{},cursor-{},mid-{},changes-{}",
+                int(gaps.size() / seconds), int(std::ceil(gaps[gaps.size() * 95 / 100])),
+                int(advancing / seconds), intermediate, switches);
+        }
         return observed_clip.empty() ? "missing" : observed_clip;
     }
     lean_base_seen = lean_setter_seen = false;
-    samples = 0;
+    samples = advancing = intermediate = switches = 0;
+    last_clip.Reset();
+    gaps.clear();
+    cursor.reset();
     review_step = step == "end" ? "" : std::string(step);
     review_first = true;
     observed_clip.clear();

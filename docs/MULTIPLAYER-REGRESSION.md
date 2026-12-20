@@ -1,5 +1,13 @@
 # Multiplayer regression record
 
+## December 20, 2026 · Animation and revive feedback
+
+**rc-cab6f32** passed 39 controlled animation checks on each side of an isolated Direct IP pair. The first run caught an extra idle clip as a moving player stood up from crouch. In the final run each observer saw one clip change through that transition. The stock clips still switch at a threshold while stance and movement inputs ease between samples.
+
+With recording paused for a two-second walking sample, playback advanced 113 times per second on the host and 143 on the guest. The 95th percentile intervals between observer updates were 11 and 9 ms respectively. These measurements describe local playback on one PC. Network updates stayed at 20 Hz.
+
+Both players took turns releasing Interact early and then completing a fresh five-second revive. The [paired recording procedure](VIDEO-REVIEW.md) checks cancellation and recovery. Review the meter in both views and check movement, weapon changes and recoil over Steam on separate PCs.
+
 ## December 20, 2026 · Guest combat and travel
 
 **rc-a6129d0** follows a Steam Public playtest of rc-723450e. The host report showed missing weapon and shot records. The earlier test had used identical inventory identifiers on both sides. The revised [Crossroads run](VIDEO-REVIEW.md) deliberately uses different weapon identifiers and a different starting round count on the host's copy.

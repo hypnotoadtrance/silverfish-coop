@@ -14,7 +14,7 @@ namespace review_video
     std::optional<U::FWeakObjectPtr> observer, subject, controller;
     std::chrono::steady_clock::time_point framing_until{};
 
-    bool paired_framing{};
+    bool paired_framing{}, measuring{};
 
     void frame_camera(U::UWorld* world)
     {
@@ -64,7 +64,7 @@ namespace review_video
 #endif
         static const auto end = now + 600 * interval;
         static auto next = now;
-        if (now < next || now >= end) return;
+        if (measuring || now < next || now >= end) return;
         next = now + interval;
         auto* world = silverfish::native_title_startup::command_world(engine);
         if (!reflected::live(world)) return;
