@@ -375,7 +375,7 @@ async def run_crossroads(seats, shared, proof, review):
                 ("melee-slash", "Standing_Melee_Attack_Horizontal"),
                 ("melee-back", "Standing_Melee_Attack_Backhand"),
                 ("melee-down", "Standing_Melee_Attack_Downward"),
-                ("use", "Picking_Up_Fast"), ("hit", "Light_Hit_Reaction01"),
+                ("use", "Reloading"), ("hit", "Light_Hit_Reaction01"),
                 ("down", "Prone"), ("crawl", "Low_Crawl"), ("rise", "Stand_Up"),
                 ("restored", "Rifle_Lowered_BlendSpace")):
             if step == "idle":

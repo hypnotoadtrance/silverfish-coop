@@ -1,5 +1,15 @@
 # Multiplayer regression record
 
+## December 20, 2026 · Recovery after exchanging items
+
+**rc-a07ec7f** follows a two-player session that stalled on the keep-items screen. The startup report did not contain the rejected selections. The native path now tries to match unique, equivalent backpack rows when internal IDs differ. The regression covers different IDs, altered payloads and ambiguous duplicates.
+
+Two isolated Direct IP pairs opened Lost to the Zone with different loadouts. The host selected four items and the guest selected two. The first confirmation stayed pending for the other player, then both games returned to the Observatory. The host confirmed first on the recovery change at 5964e54a. The guest confirmed first on a07ec7f after the backpack refresh and Insomnia changes. These runs do not recreate an entire Steam session with the original items.
+
+On a07ec7f, both observers passed 39 controlled animation checks and both players cancelled and completed revives. The paired video showed the progress bar only on the rescuer's view. A rifle still tilted steeply during aim entry. The simulated cues do not establish actual food placement or flashlight alignment with a specific loadout.
+
+The focused suite passed 339 checks. The release passed clean install and outdated descriptor checks. An isolated launch with matching gameplay, embedded and worker binaries reached the title menu. Check live ammo transfers, broken media, package awards, Insomnia and travel consumables on separate PCs.
+
 ## December 20, 2026 · Animation and revive feedback
 
 **rc-cab6f32** passed 39 controlled animation checks on each side of an isolated Direct IP pair. The first run caught an extra idle clip as a moving player stood up from crouch. In the final run each observer saw one clip change through that transition. The stock clips still switch at a threshold while stance and movement inputs ease between samples.

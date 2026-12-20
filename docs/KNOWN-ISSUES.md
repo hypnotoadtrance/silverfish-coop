@@ -4,20 +4,23 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-cab6f32
+## Retest on rc-a07ec7f
 
-Use a fresh Steam Public campaign with the same build on both PCs. We saw the failures below in rc-723450e. The [regression record](MULTIPLAYER-REGRESSION.md) explains which checks we could reproduce locally.
+The previous Steam playtest ended at **Lost to the Zone**. Use a disposable campaign to check recovery. [See the local regression results](MULTIPLAYER-REGRESSION.md).
 
 | Area | What to check |
 | --- | --- |
-| Guest combat | With Friendly Fire on, hit the host with a melee weapon and a gun. Check health on the host. With it off, health should stay unchanged. A guest may still see a blood effect. |
-| Crossroads | Have the guest hit a loose prop, break an acid bottle, kill a robot and destroy the jammer. Check for snapback, continued attacks and journal credit on both PCs. |
-| World | Alternate who opens wardrobes, chests, fridges, double-wide crates and trunks. Both players should see the open container and share the contents. Try the Farm House music box and compare sound. |
-| Hostility | At the Observatory, have the host provoke an NPC with a thrown object. Check that the guest sees the attack and that the NPC can target either player. |
-| Animation | Alternate walking, sprinting and crouching while watching each other. Try leaning, swapping a utility item for a gun, firing and holstering. Report any snapping, repeated clips or lingering items. Check the sound and blast from a propane explosion. |
-| Revive | Release Interact halfway, then start again. Only the rescuer should see the bar. It should reset on release and disappear on completion. Swap roles and repeat. |
-| Travel and recovery | Watch for a title flash on normal travel. In a disposable campaign try Lost to the Zone with different selections. Both players should return to play after the second confirmation. |
-| Escape | Try rejoining at River Dock while the host speaks to the Boatman. Both players should reach the results and return to the multiplayer menu. The stock screen values each player's remaining gear separately. |
+| Party wipe | Trade loot, choose different items to keep, then have the host press Continue first. If the guest button reactivates, record both selections. |
+| Inventory | Transfer ammo to a player who has already reloaded. Compare counts after travel. Open a buried package and check for the reward before closing the backpack. |
+| World | Break a playing TV and radio. Check sound and interaction on both sides. Try an Insomnia bed as host and drag travel consumables onto the player card. |
+| Presentation | Compare aim, lean, downed posture, eating, flashlight direction and the overhead marker while panning. Watch for a steep rifle angle during aim entry or a second flashlight after cycling items. |
+
+## Still open
+
+- A guest reported that buying ammo at Lone Wolf Saloon closed the shop without completing the purchase. Another shop worked.
+- Check guest feedback for harvesting, Stim Pills and the Hunger card. Record the stats before and after use.
+- A guest reported a missing flame, a mannequin repeatedly standing up and a dead robot still speaking. Check locked-door sounds and enemy explosion warnings on both screens.
+- Compare arrival direction after travel and retry the River Dock ending with a guest reconnecting during dialogue.
 
 An earlier three-player crash while trading remains unconfirmed. Please report another occurrence with the trader name and number of players nearby.
 

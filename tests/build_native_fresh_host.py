@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "cab6f32b68cef3a80e40a12650b05a9b1081778e"
+RELEASE = "a07ec7f2f55de09cb393c1c47a4d542f82a54ade"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -287,7 +287,12 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
     changed = set(git(source, "diff", "--name-only", CACHE_REVISION, revision, "--", "native").splitlines())
     if "native/anomaly_stock_explosion.inc" in changed:
         changed.add("native/anomaly_fields.cpp")
+    if changed & {"native/resident_wipe_inventory.inc", "native/resident_wipe_inventory.hpp"}:
+        changed.add("native/inventory_wipe.cpp")
+    if "native/party_hud_surface.inc" in changed:
+        changed.add("native/title_surface.cpp")
     extra_units = (
+        "native/transport_items.cpp",
         "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
         "native/resident_avatar_motion.cpp", "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
@@ -301,7 +306,8 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         changed.add("native/resident_avatar_equipment.cpp")
     if changed & {"native/resident_party_markers.inc", "native/title_surface.hpp"}:
         changed |= {"native/resident_party_view.cpp", "native/title_surface.cpp"}
-    if changed - {*extra_units, "native/resident_party_markers.inc", "native/title_surface.hpp", "native/resident_avatar_motion.hpp", "native/resident_avatar_motion_wire.cpp.inc",
+    if changed - {*extra_units, "native/resident_wipe_inventory.inc", "native/resident_wipe_inventory.hpp",
+                  "native/party_hud_surface.inc", "native/resident_party_markers.inc", "native/title_surface.hpp", "native/resident_avatar_motion.hpp", "native/resident_avatar_motion_wire.cpp.inc",
                   "native/resident_avatar_weapon_cycle.inc", "native/resident_avatar_wire.cpp.inc", "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
                   "native/native_campaign_route.cpp.inc", "native/native_campaign_board.cpp.inc", "native/campaign_escape.hpp",

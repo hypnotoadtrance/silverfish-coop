@@ -32,6 +32,22 @@ class WipeIdentityTests(unittest.TestCase):
                f"{guid}\t{policy}\tequipment\t{slot}\t{item}\t{quantity}\n{LOCKED}\tselectable\n")
         return wipe.parse_reply(raw, request)
 
+    def test_backpack_aliases_follow_unique_frozen_payloads_only(self):
+        def capture(*items):
+            request = ("probe", wipe.GUEST, "", "", "", "", "", IDENTIFIER, "capture")
+            raw = f"{wipe.REPLY}\t1\tprobe\t{wipe.GUEST}\t{IDENTIFIER}\tcapture\tcaptured\t-\n"
+            for guid, payload in items:
+                raw += f"{guid}\tselectable\tbackpack\t{payload}\t/Game/Items/Ammo\t44\n"
+            return wipe.parse_reply(raw, request)
+        key = "1" * 16
+        guest = capture((GUEST_ITEM, key))
+        host = capture((HOST_ITEM, key))
+        self.assertEqual(guest.aliases(host.slots), {GUEST_ITEM: HOST_ITEM})
+        self.assertFalse(guest.aliases(capture((HOST_ITEM, "2" * 16)).slots))
+        repeated = capture((HOST_ITEM, key), (LOCKED, key))
+        self.assertFalse(guest.aliases(repeated.slots))
+        self.assertFalse(repeated.aliases(guest.slots))
+
     def test_translate_only_matching_frozen_equipment(self):
         local = self.captured(GUEST_ITEM)
         remote = self.captured(HOST_ITEM)
