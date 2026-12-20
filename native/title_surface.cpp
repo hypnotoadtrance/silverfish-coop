@@ -1674,15 +1674,32 @@ U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* contr
         return nullptr;
     }
     if (!live(controller) || controller->GetWorld() != world) controller = nullptr;
-    auto* type = load_cooked<U::UClass>(travel_cover_class, travel_cover_asset, failure);
+    // FadeToBlack starts its own animation when mounted. Only use it in
+    // the departing world. The intervening title needs a steady blackout.
+    auto* type = opaque ? load_wrapper(failure) :
+        load_cooked<U::UClass>(travel_cover_class, travel_cover_asset, failure);
     auto* view = type ? create_widget(controller, type, failure, world) : nullptr;
     if (!view) return nullptr;
-    auto* image = object(view, STR("Image_0"));
-    if (!exact(image, STR("/Script/UMG.Image")) || !show(view, Visibility::hit_test_invisible))
+    if (opaque)
+    {
+        auto* canvas = root(view);
+        auto* notes = object(view, STR("TextBlock_Notes"));
+        auto* plate = construct_child(object(view, STR("WidgetTree")), border_class);
+        const auto size = viewport_size(world).size;
+        if (!size || !exact(canvas, canvas_class) || !exact(notes, text_class) || !plate ||
+            !show(notes, Visibility::collapsed) || !cover(plate, {0.f, 0.f, 0.f, 1.f}) ||
+            !place(attach(canvas, plate), {}, {size->x + 1, size->y + 1}, 0))
+        {
+            failure = "The replacement world cover is unavailable";
+            return nullptr;
+        }
+    }
+    else if (!exact(object(view, STR("Image_0")), STR("/Script/UMG.Image")))
     {
         failure = "The stock fade image is unavailable";
         return nullptr;
     }
+    if (!show(view, Visibility::hit_test_invisible)) return nullptr;
     if (!scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{15000}) ||
         !stock_travel_cover_mounted(view))
     {
@@ -1690,32 +1707,18 @@ U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* contr
         remove_stock_travel_cover(view);
         return nullptr;
     }
-    const auto opacity = [](U::UObject* widget) {
-        return scalar_set<U::FFloatProperty>(widget, STR("/Script/UMG.Widget:SetRenderOpacity"), STR("InOpacity"), 1.0f);
-    };
-    if (opaque && (!no_args(view, STR("/Script/UMG.UserWidget:StopAllAnimations")) || !opacity(view) || !opacity(image)))
-    {
-        failure = "The stock fade could not cover the replacement world";
-        remove_stock_travel_cover(view);
-        return nullptr;
-    }
-    // The fade can also key the image tint. Render opacity alone leaves
-    // that alpha untouched after StopAllAnimations restores the first key.
-    if (opaque)
-        (void)plain_struct_set(image, STR("/Script/UMG.Image:SetColorAndOpacity"),
-            STR("InColorAndOpacity"), linear_color, Color{0.f, 0.f, 0.f, 1.f});
     return view;
 }
 
 bool surface::stock_travel_cover_mounted(U::UObject* view)
 {
-    return ready_thread() && exact(view, travel_cover_class) &&
+    return ready_thread() && (exact(view, travel_cover_class) || exact(view, wrapper_class)) &&
         widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) == true;
 }
 
 void surface::remove_stock_travel_cover(U::UObject* view)
 {
-    if (ready_thread() && exact(view, travel_cover_class))
+    if (ready_thread() && (exact(view, travel_cover_class) || exact(view, wrapper_class)))
         no_args(view, STR("/Script/UMG.Widget:RemoveFromParent"));
 }
 
