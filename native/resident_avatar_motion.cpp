@@ -625,6 +625,16 @@ namespace
         if (!body_writer.ready()) return false;
         auto location = base.location;
         auto rotation = base.rotation;
+        if (stance > 0. && stance < 1.)
+        {
+            // The stock standing and kneeling clips are separate assets. Shift
+            // weight forward over the feet through the handoff, then settle
+            // back to the authored pose. Only the private mesh rotates.
+            const double shift = 4. * stance * (1. - stance);
+            const auto pitch = quaternion({-3.5 * shift * shift, 0., 0.});
+            rotation = multiply(multiply(multiply(conjugate(base.stock_rotation), pitch),
+                base.stock_rotation), rotation);
+        }
         if (roll != 0.)
         {
             // Express the standing/crouching capsule pivot and the roll in
@@ -647,7 +657,7 @@ namespace
     void restore_lean(Pose& pose)
     {
         auto* body = pose.body.Get();
-        if (pose.lean.base && pose.lean.roll != 0. && spatially_owned(pose.pawn.Get(), body))
+        if (pose.lean.base && spatially_owned(pose.pawn.Get(), body))
             write_lean(body, *pose.lean.base, 0., false);
         pose.lean = {};
     }
@@ -656,7 +666,8 @@ namespace
     {
         auto& lean = pose.lean;
         const double target = state.lean / 100.;
-        if (target == 0. && lean.roll == 0.) return;
+        const bool shifting = pose.stance > 0. && pose.stance < 1.;
+        if (!shifting && target == 0. && lean.roll == 0. && !lean.base) return;
         if (!lean.base) lean.base = lean_base(rig);
         if (!lean.base) return;
         const double interval = std::clamp(elapsed, 0., .25);
@@ -668,7 +679,7 @@ namespace
         lean.mesh = mesh;
         lean.roll = roll;
         lean.stance = pose.stance;
-        if (roll == 0.) lean = {};
+        if (roll == 0. && !shifting) lean = {};
     }
 
     bool absolute(U::UObject* head, bool enabled)
@@ -786,8 +797,7 @@ namespace
         const bool moving = state.flags & motion::moving;
         const bool on_ground = !down && (state.flags & motion::grounded);
         const double speed = !moving ? 0. : !low && (state.flags & motion::sprinting) ? 2. : 1.;
-        if (elapsed >= .25 || !on_ground || pose.airborne || (pose.stowed && pose.clip &&
-            (*pose.clip == Clip::climb || *pose.clip >= Clip::tread)))
+        if (elapsed >= .25 || !on_ground || pose.airborne || (pose.clip && *pose.clip >= Clip::climb))
         {
             pose.stance = low ? 1. : 0.;
             pose.gait = speed;
@@ -797,15 +807,20 @@ namespace
             return state;
         }
         const double dt = std::max(0., elapsed);
-        pose.stance += std::clamp(double(low) - pose.stance, -dt / .14, dt / .14);
+        pose.stance += std::clamp(double(low) - pose.stance, -dt / .18, dt / .18);
         if (pose.stance >= .55) pose.low = true;
         else if (pose.stance <= .45) pose.low = false;
         const double target = speed * (1. - .35 * 4. * pose.stance * (1. - pose.stance));
         pose.gait += (target - pose.gait) * -std::expm1(-dt / .055);
         if (std::abs(pose.gait - target) < .002) pose.gait = target;
         pose.stride_weight += std::clamp(double(moving) - pose.stride_weight, -dt / .12, dt / .12);
-        if (pose.stride_weight >= .55) pose.striding = true;
-        else if (pose.stride_weight <= .45) pose.striding = false;
+        // Finishing a crouched walk and standing together should change
+        // clips once, without playing a single intervening idle frame.
+        if (pose.low == low)
+        {
+            if (pose.stride_weight >= .55) pose.striding = true;
+            else if (pose.stride_weight <= .45) pose.striding = false;
+        }
         state.flags &= ~(motion::moving | motion::crouched);
         if (pose.low) state.flags |= motion::crouched;
         if (pose.striding) state.flags |= motion::moving;
