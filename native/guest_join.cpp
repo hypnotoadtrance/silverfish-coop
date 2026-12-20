@@ -253,14 +253,17 @@ namespace
         auto& cover = *travel_cover;
         if (cover.world.Get() == world &&
             silverfish::native_title_surface::stock_travel_cover_mounted(cover.widget.Get())) return true;
-        if (cover.world.Get() == world && Clock::now() < cover.retry) return false;
+        // A previously mounted widget can be torn down in the same
+        // world as the travel. Reattach it without waiting for a retry.
+        if (cover.world.Get() == world && !cover.widget.Get() && Clock::now() < cover.retry) return false;
         cover.world = world;
-        cover.retry = Clock::now() + std::chrono::milliseconds{250};
+        cover.retry = Clock::now() + std::chrono::milliseconds{16};
         const bool source = cover.source.Get() == world;
         auto* widget = silverfish::native_title_surface::show_stock_travel_cover(
             world, controller, !source || cover.shown, cover.failure);
         cover.widget = widget;
         if (!widget) return false;
+        cover.retry = {};
         if (!cover.shown) cover.cue = silverfish::native_title_surface::play_stock_travel_cue(world);
         cover.shown = true;
         return true;
@@ -602,6 +605,11 @@ save::TitleResult join::set_travel_cover(U::UWorld* world, U::UObject* controlle
         return refused(travel_cover->failure.empty() ? "The stock guest travel widget is unavailable" :
             travel_cover->failure);
     return {true, true, "Guest travel cover shown"};
+}
+
+bool join::travel_cover_pending()
+{
+    return U::IsInGameThreadRaw() && travel_cover.has_value();
 }
 
 void join::refresh_travel_cover(U::UWorld* world, U::UObject* controller)

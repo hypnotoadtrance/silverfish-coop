@@ -927,6 +927,8 @@ namespace
         unsigned number{};
         int corpse_bone{-1}, corpse_bone_scan{};
         U::FWeakObjectPtr shown_target{};
+        bool projecting_combat{};
+        std::array<bool, 3> prior_combat{};
     };
 
     struct IdentityScope
@@ -1053,11 +1055,13 @@ namespace
     // positive pitch outside the corpse range for a player target. The two
     // unused horizontal coordinates carry exact halves of the UE player ID.
     constexpr unsigned player_focus = 61;
-    static_assert(player_focus > corpse_anchor_limit / 2 && player_focus < 64);
+    constexpr unsigned player_aggressive = 62, player_aiming = 63;
+    static_assert(player_focus > corpse_anchor_limit / 2 && player_aiming < 64);
 
     std::optional<int> marker_focus(U::AActor* marker)
     {
-        if (angle_byte(marker->K2_GetActorRotation().GetPitch()) != player_focus) return {};
+        const auto pitch = angle_byte(marker->K2_GetActorRotation().GetPitch());
+        if (pitch < player_focus || pitch > player_aiming) return {};
         const auto point = marker->K2_GetActorLocation();
         const auto low = point.X(), high = point.Y();
         if (!(low >= 0 && low <= 65535 && high >= 0 && high <= 32767) ||
@@ -1069,7 +1073,7 @@ namespace
     {
         const auto facing = marker->K2_GetActorRotation();
         const auto pitch = angle_byte(facing.GetPitch());
-        if (pitch != 0 && pitch != player_focus) return 0;
+        if (pitch != 0 && (pitch < player_focus || pitch > player_aiming)) return 0;
         return angle_byte(facing.GetYaw()) | (angle_byte(facing.GetRoll()) << 8);
     }
 
@@ -1090,12 +1094,15 @@ namespace
         auto* target = U::Cast<U::AActor>(object(npc, STR("CombatTarget")));
         const auto focus = target ? silverfish::native_stock_footsteps::player_id(marker->GetWorld(), target)
                                   : std::optional<int>{};
-        if (live_marker_health(marker) == encoded && marker_focus(marker) == focus) return false;
+        const auto mode = !focus ? 0u : bool_field(npc, STR("Is_Aiming"), true) ? player_aiming :
+            bool_field(npc, STR("Agro"), true) ? player_aggressive : player_focus;
+        if (live_marker_health(marker) == encoded && marker_focus(marker) == focus &&
+            angle_byte(marker->K2_GetActorRotation().GetPitch()) == mode) return false;
         const auto point = marker->K2_GetActorLocation();
         const double x = focus ? (*focus & 65535) : point.X();
         const double y = focus ? (*focus >> 16) : point.Y();
         return silverfish::native_actor_pose::set_location_rotation(marker, {x, y, point.Z()},
-            {focus ? player_focus * corpse_byte_angle : 0., (encoded & 255u) * corpse_byte_angle,
+            {mode * corpse_byte_angle, (encoded & 255u) * corpse_byte_angle,
              (encoded >> 8) * corpse_byte_angle});
     }
 
@@ -1111,7 +1118,7 @@ namespace
         if (std::isfinite(current) && current > ceiling) health->SetPropertyValueInContainer(actor, double(ceiling));
 
         const auto focus = marker_focus(marker);
-        if (!focus && !binding.shown_target.Get()) return;
+        if (!focus && !binding.projecting_combat) return;
         auto* property = field<U::FObjectProperty>(actor, STR("CombatTarget"));
         if (!property || property->GetArrayDim() != 1) return;
         auto* slot = property->ContainerPtrToValuePtr<void>(actor);
@@ -1131,6 +1138,20 @@ namespace
         // the replica AI disabled and never start an attack on the client.
         if (previous != target && (target || previous == binding.shown_target.Get()))
             property->SetObjectPropertyValue(slot, target);
+        // Mirror combat presentation without running another damage simulation.
+        // Release only our projection when the party loses the NPC's attention.
+        const auto mode = angle_byte(marker->K2_GetActorRotation().GetPitch());
+        constexpr std::array names{STR("Agro"), STR("Alert"), STR("Is_Aiming")};
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            auto* flag = field<U::FBoolProperty>(actor, names[i]);
+            if (!flag || flag->GetArrayDim() != 1) continue;
+            if (!binding.projecting_combat) binding.prior_combat[i] = flag->GetPropertyValueInContainer(actor);
+            if (target || !previous || previous == binding.shown_target.Get())
+                flag->SetPropertyValueInContainer(actor, target ?
+                    mode >= (i == 2 ? player_aiming : player_aggressive) : binding.prior_combat[i]);
+        }
+        binding.projecting_combat = target != nullptr;
         binding.shown_target = U::FWeakObjectPtr{target};
     }
 

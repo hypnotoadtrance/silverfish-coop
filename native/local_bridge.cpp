@@ -3674,7 +3674,11 @@ namespace
         }
         if (now < native_resident_next_sample)
         {
-            if (!retiring && !reply_frame) dispatch_early_resident_stock(engine);
+            if (!retiring && !reply_frame)
+            {
+                interpolate_resident_avatar(engine);
+                dispatch_early_resident_stock(engine);
+            }
             return true;
         }
         native_resident_next_sample = now + resident_status_period;
@@ -4493,7 +4497,11 @@ namespace
             loot::clear_resident_junk();
             host_prop::clear();
         }
-        if (now < native_resident_next_sample) return true;
+        if (now < native_resident_next_sample)
+        {
+            if (!retiring && !reply_frame) interpolate_resident_avatar(engine);
+            return true;
+        }
         native_resident_next_sample = now + resident_status_period;
 
         const auto current = startup::command_context(engine);
@@ -8142,7 +8150,9 @@ namespace
         const auto first = body.find('|');
         const auto second = first == std::string_view::npos ? std::string_view::npos : body.find('|', first + 1);
         if (second == std::string_view::npos) return {"native_weapon_shot_payload"};
-        const auto shot = action == NativeCommand::resident_weapon_shot ? split_fixed_fields<3>(body, '|') : std::nullopt;
+        const auto keyed = action == NativeCommand::resident_weapon_shot ? split_fixed_fields<4>(body, '|') : std::nullopt;
+        const auto shot_body = keyed ? body.substr(0, body.rfind('|')) : body;
+        const auto shot = action == NativeCommand::resident_weapon_shot ? split_fixed_fields<3>(shot_body, '|') : std::nullopt;
         const auto reload = reloading ? split_fixed_fields<7>(body, '|') : std::nullopt;
         const auto switched = reloading && !reload ? split_fixed_fields<10>(body, '|') : std::nullopt;
         if (!contact && !shot && !reload && !switched) return {"native_weapon_shot_payload"};
@@ -8203,7 +8213,18 @@ namespace
             const auto before = title_number<int>((*shot)[1]), after = title_number<int>((*shot)[2]);
             if (!before || !after || *after < 0 || *before <= 0 || *before > 32768 || *after != *before - 1)
                 return {"native_weapon_shot_payload"};
-            const auto result = items::debit_detached_shot(guest.pawn, guest.save, guid, *before, *after);
+            const auto round_id = keyed ? title_number<int>((*keyed)[3]) : std::optional{0};
+            if (!round_id || (keyed && *round_id <= 0)) return {"native_weapon_shot_payload"};
+            auto result = items::debit_detached_shot(guest.pawn, guest.save, guid, *before, *after);
+            // An absent guest row cannot be debited. Retain a contact receipt
+            // for the actual fired round without touching an unrelated item.
+            if (keyed && !result.accepted && (result.status == "native_weapon_shot_item_unavailable" ||
+                result.status == "native_weapon_shot_round_unavailable" ||
+                result.status == "native_weapon_shot_receiver_unavailable"))
+            {
+                const auto reported = items::reported_direct_round(*round_id, *before, *after);
+                if (reported.accepted) result = reported;
+            }
             status = result.accepted ? "applied" : result.status;
             projectile = result.projectile;
             projectile_count = result.projectile_count;
@@ -9137,7 +9158,6 @@ namespace
                         }
                         if (played & equipment::use_visual)
                         {
-                            avatar_motion::signal(world, epoch, *player, avatar_motion::Action::use, .65);
                             if (!message.empty()) message.push_back(',');
                             message.append(std::format("{}:consume_visual", *serial));
                         }
@@ -12333,6 +12353,14 @@ namespace silverfish::local_bridge
             native_prop_settlement_hook = Hooks::RegisterEngineTickPostCallback(
                 [](auto&, RC::Unreal::UEngine* engine, float, bool) {
                     namespace props = silverfish::native_stock_prop_motion;
+                    // A client travel can replace the viewport between two
+                    // roster samples. Remount the opaque fade before drawing.
+                    if (silverfish::native_guest_join::travel_cover_pending())
+                    {
+                        const auto current = silverfish::native_title_startup::command_context(engine);
+                        silverfish::native_guest_join::refresh_travel_cover(current ? current->world :
+                            silverfish::native_title_startup::command_world(engine), current ? current->controller : nullptr);
+                    }
                     if (props::guest_rests_pending())
                         props::settle_guest_after_physics(silverfish::native_title_startup::command_world(engine));
                     if (silverfish::native_anomaly_fields::ordinary_throw_preview_pending())

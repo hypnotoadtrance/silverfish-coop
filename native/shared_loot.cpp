@@ -2217,6 +2217,12 @@ namespace silverfish::shared_loot
             static constexpr std::array families{
                 &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
                 &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
+                &authored_loot::trunk, &authored_loot::fridge, &authored_loot::wardrobe, &authored_loot::gun_wardrobe,
+                &authored_loot::artifact_chest, &authored_loot::large_crate, &authored_loot::cult_large_crate,
+                &authored_loot::weapon_crate, &authored_loot::cult_crate, &authored_loot::loot_stash,
+                &authored_loot::office_desk, &authored_loot::fancy_cabinet, &authored_loot::low_table,
+                &authored_loot::tool_cabinet, &authored_loot::medical_cabinet, &authored_loot::shelf_cabinet,
+                &authored_loot::armor_locker,
                 &authored_loot::small_locker, &authored_loot::secure_locker, &authored_loot::dumpster,
             };
             return std::ranges::find(families, family) != families.end();

@@ -6457,6 +6457,34 @@ Unreal::UClass* silverfish::native_guest_item::stock_resident_projectile(Unreal:
     return round->projectile;
 }
 
+// One-based index in the shared build's direct-ammunition table. Never
+// resolve a network-supplied class name or invent a missing inventory row.
+int silverfish::native_guest_item::direct_round_id(Unreal::UClass* projectile, int count)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(projectile)) return 0;
+    for (std::size_t i = 0; i < resident_direct_ammo.size(); ++i)
+    {
+        const auto* round = resident_direct_ammo[i];
+        if (round->projectile_count == count && find<Unreal::UClass>(round->projectile) == projectile)
+            return static_cast<int>(i + 1);
+    }
+    return 0;
+}
+
+silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::reported_direct_round(
+    int id, int before, int after)
+{
+    if (!Unreal::IsInGameThreadRaw() || id <= 0 || static_cast<std::size_t>(id) > resident_direct_ammo.size() ||
+        before < 1 || after != before - 1) return {};
+    const auto* round = resident_direct_ammo[id - 1];
+    auto* base = find<Unreal::UClass>(projectile_path);
+    auto* projectile = find<Unreal::UClass>(round->projectile);
+    if (!projectile && base)
+        projectile = load_inventory_class(RC::to_utf8_string(round->projectile), base);
+    if (!base || !live(projectile) || !projectile->IsChildOf(base)) return {};
+    return {true, "reported", before, after, projectile, round->projectile_count};
+}
+
 silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit_detached_shot(
     Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, int before, int after)
 {

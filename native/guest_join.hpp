@@ -50,6 +50,7 @@ namespace silverfish::native_guest_join
 
     native_save_scope::TitleResult set_travel_cover(RC::Unreal::UWorld*, RC::Unreal::UObject* controller,
         std::string_view scope, std::string_view session, std::string_view visit, std::string_view destination);
+    bool travel_cover_pending();
     void refresh_travel_cover(RC::Unreal::UWorld*, RC::Unreal::UObject* controller = nullptr);
     std::string travel_cover_rows(RC::Unreal::UWorld*);
 

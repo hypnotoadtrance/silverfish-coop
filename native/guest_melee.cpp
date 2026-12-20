@@ -3051,8 +3051,10 @@ melee::MeleeContactResult melee::apply_ordinary_contact(U::UObject* pawn, U::UOb
     {
         auto* weapon_class = guest_item::carried_item_class(detached, guid);
         auto* weapon_defaults = weapon_class ? weapon_class->GetClassDefaultObject().Get() : nullptr;
-        if (!ordinary_weapon_definition(weapon_defaults))
-            return {"reported_contact_carried_item"};
+        // The guest already resolved a stock swing. The host inventory may
+        // not yet contain this GUID. Only the optional impact sound needs
+        // weapon defaults. Target, visit and friendly-fire checks still apply.
+        if (!ordinary_weapon_definition(weapon_defaults)) weapon_defaults = nullptr;
         const auto result = apply_contact(pawn, detached, canonical, contact, guid, weapon_defaults);
         if (result.applied && (!std::isfinite(result.before) || !std::isfinite(result.after) || !std::isfinite(result.damage)))
             return {"mutation_unverified_guest_melee_contact_readback"};

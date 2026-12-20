@@ -87,9 +87,10 @@ namespace
     {
         U::FWeakObjectPtr pawn_class, movement_class, velocity, aim;
         U::FWeakObjectPtr arrow_class, capsule_class;
-        U::FBoolProperty *destroying{}, *aiming{}, *sprinting{}, *crouched{}, *dead{}, *blocked{}, *ladder{}, *interact{};
+        U::FBoolProperty *destroying{}, *aiming{}, *sprinting{}, *crouched{}, *dead{}, *blocked{}, *ladder{}, *interact{}, *using_item{};
         U::FObjectProperty* movement{};
         U::FObjectProperty *lean_pivot{}, *capsule{}, *attach_parent{};
+        U::FDoubleProperty* lean_angle{};
         U::FStructProperty* lean_rotation{};
         U::FProperty* mode{};
 
@@ -109,6 +110,7 @@ namespace
             velocity = axis_reader(STR("/Script/Engine.Actor:GetVelocity"), vector_type, vector_names);
             aim = axis_reader(STR("/Script/Engine.Pawn:GetBaseAimRotation"), rotator_type, rotation_names);
             destroying = field<U::FBoolProperty>(pawn, STR("bActorIsBeingDestroyed"));
+            using_item = field<U::FBoolProperty>(pawn, STR("UsingItem"));
             interact = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
             ladder = field<U::FBoolProperty>(pawn, STR("OnLadder"));
             aiming = field<U::FBoolProperty>(pawn, STR("Aiming"));
@@ -120,6 +122,7 @@ namespace
             auto* arrow = find<U::UClass>(STR("/Script/Engine.ArrowComponent"));
             arrow_class = arrow;
             capsule_class = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
+            lean_angle = field<U::FDoubleProperty>(pawn, STR("LeanAngle"));
             lean_pivot = field<U::FObjectProperty>(pawn, STR("LeanPivotArrow"));
             capsule = field<U::FObjectProperty>(pawn, STR("CapsuleComponent"));
             attach_parent = field<U::FObjectProperty>(arrow, STR("AttachParent"));
@@ -139,6 +142,14 @@ namespace
 
     std::int16_t lean_input(U::AActor* pawn)
     {
+        // ApplyLean writes the pawn angle even on rigs where the camera
+        // arrow is nested or has no relative roll of its own.
+        if (source.lean_angle)
+        {
+            const double angle = source.lean_angle->GetPropertyValueInContainer(pawn);
+            if (std::isfinite(angle) && std::abs(angle) > .01 && std::abs(angle) <= 40.)
+                return quantize(angle);
+        }
         if (!source.lean_pivot || !source.capsule || !source.attach_parent || !source.lean_rotation ||
             !source.arrow_class.Get() || !source.capsule_class.Get()) return 0;
         auto* arrow = read(source.lean_pivot, pawn);
@@ -179,7 +190,8 @@ namespace
         else if (mode == 4) result.flags |= motion::swimming;
         else if (mode == 1 || mode == 2)
         {
-            const bool reaching = source.interact && source.interact->GetPropertyValueInContainer(pawn);
+            const bool reaching = (source.interact && source.interact->GetPropertyValueInContainer(pawn)) ||
+                (source.using_item && source.using_item->GetPropertyValueInContainer(pawn));
             result.flags |= reaching ? motion::interacting : motion::grounded;
         }
         else if (mode == 3) result.flags |= motion::falling;

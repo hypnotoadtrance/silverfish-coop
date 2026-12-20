@@ -167,7 +167,15 @@
             return fraction <= .5 ? 2 * fraction * fraction : 1 - 2 * (1 - fraction) * (1 - fraction);
         };
         auto pose = use.authored;
-        if (elapsed < .3)
+        // The remote socket follows the animated hand. Camera-relative
+        // offsets (including the 100 cm hide move) belong to first person.
+        if (use.player_id >= 0)
+        {
+            const auto lift = ease(elapsed / .3) * (1. - ease((elapsed - .3 - use.duration) / .5));
+            pose.location = {0., 0., 4. * lift};
+            pose.rotation[0] += 18. * lift;
+        }
+        else if (elapsed < .3)
         {
             const auto lift = ease(elapsed / .3);
             for (auto& axis : pose.location) axis *= lift;
@@ -193,8 +201,9 @@
         double maximum_duration)
     {
         auto* time = property<U::FNumericProperty>(defaults, STR("UseTime"));
-        const auto duration = time && time->IsFloatingPoint()
+        auto duration = time && time->IsFloatingPoint()
             ? time->GetFloatingPointPropertyValue(time->ContainerPtrToValuePtr<void>(defaults)) : 0.;
+        if (id >= 0 && duration == 0.) duration = .5;
         auto pose = stock_use_pose(defaults);
         auto* authored = consumable_mesh(type, defaults);
         auto* display_mesh = object(authored, STR("StaticMesh"));

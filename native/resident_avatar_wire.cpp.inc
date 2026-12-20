@@ -211,6 +211,21 @@
         party_surface::show_party_hud(seat.controller, std::span{rows}.first(count));
     }
 
+    // Advance only the private display components between roster snapshots.
+    // No census, equipment discovery, packet publication or HUD rebuild here.
+    void interpolate_resident_avatar(RC::Unreal::UEngine* engine)
+    {
+        const auto& state = avatar_projection;
+        if (state.session.empty() || state.peers.empty() || !state.listener.Get()) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        if (!world || state.world.Get() != world) return;
+        render_resident_avatar_motion(world, state.session, state.visit, state.binding, state.peers, state.party);
+        avatar_equipment::advance_remote_uses(world, state.visit, state.peers);
+        for (const auto& peer : state.peers)
+            if (auto rig = avatar_view::components(world, peer.player_id))
+                avatar_equipment::sync(world, peer, *rig, true);
+    }
+
     void advance_resident_avatar(const observation::Snapshot& seat,
         std::string_view binding, std::string_view expected_visit, std::string& frame)
     {

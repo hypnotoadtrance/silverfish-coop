@@ -1029,17 +1029,21 @@ silverfish::resident_flashlight::State silverfish::resident_flashlight::capture(
 }
 
 void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
-    const resident_avatar_view::Components& avatar)
+    const resident_avatar_view::Components& avatar, bool between_samples)
 {
     if (!reflect::live(world) || !reflect::live_actor(avatar.pawn, world) || !reflect::live(avatar.body) ||
         reflect::owner(avatar.body) != avatar.pawn || descriptor.player_id < 0 || descriptor.visit.empty()) return;
-    project_visor(world, descriptor, avatar);
+    if (!between_samples) project_visor(world, descriptor, avatar);
+    else if (!views.contains(descriptor.player_id)) return;
     const auto empty = descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none ||
         silverfish::resident_avatar_motion::stowed(world, descriptor.visit, descriptor.player_id);
     if (empty && !views.contains(descriptor.player_id)) return;
     auto& view = views[descriptor.player_id];
     const bool same_peer = view.world.Get() == world && view.pawn.Get() == avatar.pawn &&
         view.body.Get() == avatar.body && view.session == descriptor.session && view.visit == descriptor.visit;
+    if (between_samples && (!same_peer || view.held.empty() ||
+        (empty && view.holstering == Clock::time_point{}) ||
+        (!empty && (view.held != descriptor.look.held_class || view.stance != descriptor.look.held_kind)))) return;
     if (empty)
     {
         if (same_peer && !view.held.empty() && track_sights(view, avatar.pawn, {}) &&
@@ -1115,6 +1119,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.next_check = now + std::chrono::milliseconds(500);
         return;
     }
+    if (between_samples) return;
     update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
     const auto light = descriptor.look.flashlight;
     if (now < view.next_check)
@@ -1196,6 +1201,12 @@ bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_v
     return true;
 }
 
+void equipment::advance_remote_uses(U::UWorld* world, std::string_view visit,
+    std::span<const appearance::Descriptor> peers)
+{
+    retain_consumables(world, visit, peers);
+}
+
 void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)
 {
     // Restore any consumable's temporary equipment visibility before removing the old mounts.
@@ -1255,7 +1266,8 @@ void equipment::observe_consumable_use(U::UObject* item, U::UFunction* function,
     const auto name = function->GetFName();
     if ((name != primary && name != effects) || function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) ||
         function->GetReturnProperty() || !reflect::live(pawn) || !reflect::live(item)) return;
-    if ((name == primary && (function->GetNumParms() != 2 || function != reflect::find<U::UFunction>(consumable_begin))) ||
+    if ((name == primary && (function->GetNumParms() != 2 || (function != reflect::find<U::UFunction>(consumable_begin) &&
+        item->GetFunctionByNameInChain(name) != function))) ||
         (name == effects && (function->GetNumParms() || item->GetFunctionByNameInChain(name) != function))) return;
     if (object(item, STR("Player_Ref")) != pawn || object(item, STR("Owner")) != pawn ||
         object(item, STR("Instigator")) != pawn || reflect::flag(item, STR("BeingUsed")) != true ||
@@ -1341,7 +1353,15 @@ unsigned equipment::play_consumable(U::UWorld* world, U::UObject* listener, std:
     auto* defaults = consumable_defaults(type);
     if (!defaults || RC::to_utf8_string(type->GetPathName()) != item) return 0;
     unsigned result = play_item_sound(listener, object(defaults, STR("UseSound")), location) ? use_audio : 0;
-    if (start_use_prop(world, visit, player_id, type, defaults, item)) result |= use_visual;
+    double seconds = .8;
+    if (start_use_prop(world, visit, player_id, type, defaults, item))
+    {
+        result |= use_visual;
+        const auto slot = std::ranges::find(consumables, player_id, &UseProp::player_id);
+        if (slot != consumables.end()) seconds = std::min(slot->duration + .8, 4.);
+    }
+    silverfish::resident_avatar_motion::signal(world, visit, player_id,
+        silverfish::resident_avatar_motion::Action::use, seconds);
     return result;
 }
 

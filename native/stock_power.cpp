@@ -39,7 +39,7 @@ namespace
     using Lamp = Power::LampCondition;
     using Clock = std::chrono::steady_clock;
 
-    enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch,
+    enum class Kind { lantern, gas_lamp, candle, radio, television, music_box, circuit, light_switch,
                       interlock, generator, branch, scripted_door, door_latch, alarm, container_alarm, point_light, spot_light };
     constexpr auto alarm_type = STR("/Game/Classes/DynamicLights/AlarmLight_BP.AlarmLight_BP_C");
     struct Profile
@@ -73,6 +73,7 @@ namespace
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_02.Prop_Candle_02_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_03.Prop_Candle_03_C"), STR("Lit"), Kind::candle},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/MusicBox_BP.MusicBox_BP_C"), STR("Running"), Kind::music_box},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Radio01.Prop_Radio01_C"), STR("Powered"), Kind::radio},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_01.Prop_TV_01_C"), STR("Power"), Kind::television},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_02.Prop_TV_02_C"), STR("Power"), Kind::television},
@@ -1319,6 +1320,12 @@ namespace
             return project_alarm(seat, device, expected) ? std::string_view{} : "stock_alarm_unverified";
         switch (device.profile->kind)
         {
+        case Kind::music_box:
+            // Its stock interaction winds the mechanism and starts/fades the
+            // embedded sound. Do not route through the TV media player.
+            return current.powered == expected.powered ||
+                (live(seat.pawn) && settle_stock_control(device, seat.pawn, expected.powered))
+                ? std::string_view{} : "stock_switch_toggle_unverified";
         case Kind::branch:
             device.power->SetPropertyValueInContainer(device.actor, expected.powered);
             return {};
@@ -1731,7 +1738,7 @@ namespace silverfish::native_stock_power
             return {{}, "stock_switch_requires_power"};
         const U::FWeakObjectPtr occurrence{device->actor};
         const bool applied = kind == Kind::door_latch ? settle_latch(seat.world, *device, guest_pawn, desired)
-            : (device->profile->circuit() || kind == Kind::generator || kind == Kind::television)
+            : (device->profile->circuit() || kind == Kind::generator || kind == Kind::television || kind == Kind::music_box)
                 ? settle_stock_control(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied || occurrence.Get() != device->actor) return {{}, "stock_switch_toggle_unverified"};

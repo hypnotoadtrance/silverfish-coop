@@ -2562,8 +2562,14 @@ namespace
         }
 
         const auto serial = ++resident_shot_sequence;
-        resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after),
-            WeaponRecordKind::shot, shot.births});
+        auto report = std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after);
+        if (shot.direct_contact)
+        {
+            const int round = silverfish::native_guest_item::direct_round_id(
+                U::Cast<U::UClass>(shot.projectile_class.Get()), shot.births);
+            if (round) report.append(std::format("|{}", round));
+        }
+        resident_shots.records.push_back({serial, std::move(report), WeaponRecordKind::shot, shot.births});
         if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == serial)
         {
             witness->projectile = shot.projectiles.front().actor;

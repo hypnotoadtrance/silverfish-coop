@@ -208,6 +208,8 @@ namespace silverfish::native_guest_item
         bool& direct_contact);
     RC::Unreal::UObject* resident_projectile_mesh(RC::Unreal::UObject* target);
     bool valid_resident_projectile_bone(std::string_view bone);
+    int direct_round_id(RC::Unreal::UClass* projectile, int count);
+    DetachedShot reported_direct_round(int id, int before, int after);
     DetachedShot debit_detached_shot(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view guid, int before, int after);
     std::string_view apply_detached_shot_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,

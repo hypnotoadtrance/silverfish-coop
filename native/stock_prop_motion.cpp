@@ -143,7 +143,7 @@ namespace
     U::FWeakObjectPtr pending_host_grip;
     unsigned latest_guest_grip{};
     constexpr std::size_t guest_placed_per_observation = 8;
-    constexpr auto guest_impact_window = std::chrono::milliseconds{250};
+    constexpr auto guest_impact_window = std::chrono::milliseconds{800};
     constexpr auto movement_notify = STR("/Script/Engine.Actor:OnRep_ReplicatedMovement");
     struct GuestRestWork
     {

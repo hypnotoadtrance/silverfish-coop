@@ -243,7 +243,9 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
     if action == RELOAD:
         return _parse_reload(body)
     if action == SHOT:
-        guid, before, after = body.split("|")
+        guid, before, after, *round_id = body.split("|")
+        if round_id and (len(round_id) != 1 or not re.fullmatch(r"(?:[1-9]|1[0-7])", round_id[0])):
+            raise ValueError("Invalid stock projectile index")
         if (not valid_guid(guid) or not all(_ROUNDS.fullmatch(value) for value in (before, after))
                 or not 0 <= int(after) == int(before) - 1 <= 32_767):
             raise ValueError("Invalid stock magazine debit")
