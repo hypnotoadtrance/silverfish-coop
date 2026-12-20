@@ -74,6 +74,9 @@ namespace silverfish::native_title_surface
     bool party_hud_wants_rows(RC::Unreal::UObject* controller);
     void show_party_hud(RC::Unreal::UObject* controller, std::span<const PartyRow> rows);
     void clear_party_hud();
+    // Local Interact only. Independent of the optional party roster.
+    bool show_revive_meter(RC::Unreal::UObject* controller, double fraction);
+    void clear_revive_meter();
     std::array<unsigned, 3> party_hud_counts();
 
     // Operations and destruction of the mounted view belong to the game thread.

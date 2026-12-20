@@ -22,11 +22,6 @@
     GuestMarkers guest_markers;
     U::FWeakObjectPtr marker_world, marker_viewer;
     std::array<Marker, party::marker_limit> markers;
-    struct ReviveProgress
-    {
-        U::FWeakObjectPtr world, viewer, target, alert, bar;
-    };
-    ReviveProgress revive_progress;
 
     void remove_marker_parts(Marker& marker)
     {

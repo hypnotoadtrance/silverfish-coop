@@ -4,7 +4,7 @@
 #include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
-#include "stock_alert.hpp"
+#include "title_surface.hpp"
 #include "stock_footsteps.hpp"
 #include "weather_reflection.hpp"
 
@@ -688,46 +688,18 @@ bool party::visible_casualty_marker(U::UWorld* world, const U::AActor* viewer, c
 
 void party::clear_revive_progress()
 {
-    if (!available()) return;
-    stock_alert::remove(revive_progress.alert.Get());
-    auto* bar = U::Cast<U::AActor>(revive_progress.bar.Get());
-    if (actor_here(bar, U::Cast<U::UWorld>(revive_progress.world.Get()))) bar->K2_DestroyActor();
-    revive_progress = {};
+    silverfish::native_title_surface::clear_revive_meter();
 }
 
 void party::show_revive_progress(U::UWorld* world, U::AActor* viewer, U::AActor* target, double progress)
 {
-    if (!available() || !actor_here(viewer, world) || !actor_here(target, world) || !(0. <= progress && progress <= 1.))
-        return;
-    const auto point = target->K2_GetActorLocation();
-    const auto eye = viewer->K2_GetActorLocation();
-    const double dx = eye.X() - point.X(), dy = eye.Y() - point.Y();
-    const double length = std::hypot(dx, dy);
-    if (!std::isfinite(length) || !std::isfinite(point.Z()) || length < 1.) return;
-    constexpr double width = 55., height = 151., radians_to_degrees = 57.29577951308232;
-    const double offset = width * (1. - progress) * .5;
-    const U::FVector position{point.X() + offset * dy / length, point.Y() - offset * dx / length, point.Z() + height};
-    const U::FVector scale{std::max(.01, progress * width / 100.), .035, .04};
-    if (revive_progress.world.Get() != world || revive_progress.viewer.Get() != viewer ||
-        revive_progress.target.Get() != target)
+    if (!available() || !actor_here(viewer, world) || !actor_here(target, world) ||
+        !local_owner(object_field(viewer, STR("Controller"))))
     {
         clear_revive_progress();
-        revive_progress.world = world;
-        revive_progress.viewer = viewer;
-        revive_progress.target = target;
-        revive_progress.alert = stock_alert::show(viewer, STR("Hold Interact to revive teammate."));
-        auto* mesh = loaded_marker_asset(STR("/Engine/BasicShapes/Cube.Cube"), STR("/Script/Engine.StaticMesh"));
-        auto* material = loaded_marker_asset(STR("/Game/Assets/Materials/M_Light_Yellow.M_Light_Yellow"),
-            STR("/Script/Engine.MaterialInterface"));
-        if (mesh) revive_progress.bar = spawn_marker(world, position, mesh, material, scale);
+        return;
     }
-    auto* bar = U::Cast<U::AActor>(revive_progress.bar.Get());
-    if (!actor_here(bar, world)) return;
-    U::FHitResult hit{};
-    bar->K2_SetActorLocation(position, false, hit, true);
-    bar->K2_SetActorRotation({0., std::atan2(dx, -dy) * radians_to_degrees, 0.}, true);
-    bar->SetActorScale3D(scale);
-    bar->SetActorHiddenInGame(false);
+    silverfish::native_title_surface::show_revive_meter(object_field(viewer, STR("Controller")), progress);
 }
 
 void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* const> admitted, std::string_view guest_visit)

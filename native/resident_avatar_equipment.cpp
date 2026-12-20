@@ -695,7 +695,16 @@ namespace
         if ((view.stance != appearance::Held::handgun && view.stance != appearance::Held::long_gun) ||
             !weapon_mounted(view, rig, pawn) || reflect::flag(pawn, STR("Dead")) != false) return false;
         auto& start = lowering ? view.holstering : view.drawing;
-        if (start == Clock::time_point{}) start = now;
+        if (start == Clock::time_point{})
+        {
+            // Reversing an unfinished draw starts at its current arc position.
+            auto& previous = lowering ? view.drawing : view.holstering;
+            const double reversed = previous == Clock::time_point{} ? 0. :
+                std::clamp(1. - std::chrono::duration<double>(now - previous).count() / (lowering ? .21 : .16), 0., 1.);
+            start = now - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>{
+                reversed * (lowering ? .16 : .21)});
+            previous = {};
+        }
         const double t = std::clamp(std::chrono::duration<double>(now - start).count() / (lowering ? .16 : .21), 0., 1.);
         const double ease = t * t * (3. - 2. * t);
         const double amount = lowering ? ease : 1. - ease;
@@ -1055,11 +1064,6 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         else if (Clock::now() >= view.next_check) view.next_check = Clock::now() + std::chrono::milliseconds(500);
         return;
     }
-    if (view.holstering != Clock::time_point{})
-    {
-        view.holstering = {};
-        view.drawing = Clock::now();
-    }
     if (!same_peer || view.held != descriptor.look.held_class || view.stance != descriptor.look.held_kind)
     {
         retire(view, same_peer);
@@ -1083,8 +1087,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.next_check = {};
     }
     advance_weapon_cycle(world, avatar.pawn, view.weapon_rig.Get(), view.cycle, now);
-    if (view.drawing != Clock::time_point{} &&
-        (view.recoil.recovery > 0. || !carry_arc(view, avatar.pawn, now, false))) view.drawing = {};
+    if ((view.drawing != Clock::time_point{} || view.holstering != Clock::time_point{}) &&
+        (view.recoil.recovery > 0. || !carry_arc(view, avatar.pawn, now, false))) view.drawing = view.holstering = {};
     if (view.recoil.recovery > 0.)
     {
         auto* rig = view.weapon_rig.Get();
@@ -1096,7 +1100,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
             const double elapsed = std::chrono::duration<double>(now - view.recoil.fired).count();
             const auto& first = elapsed < rise ? view.recoil.start : view.recoil.peak;
             const auto& last = elapsed < rise ? view.recoil.peak : view.weapon_rest;
-            const double blend = std::clamp(elapsed < rise ? elapsed / rise : (elapsed - rise) / view.recoil.recovery, 0., 1.);
+            const double t = std::clamp(elapsed < rise ? elapsed / rise : (elapsed - rise) / view.recoil.recovery, 0., 1.);
+            const double blend = t * t * (3. - 2. * t);
             Vector translation{}, rotation{};
             for (std::size_t axis = 0; axis < translation.size(); ++axis)
             {

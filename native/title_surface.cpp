@@ -1570,6 +1570,71 @@ void surface::remove_stock_notice(U::UObject* widget)
         no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
 }
 
+namespace
+{
+    struct ReviveMeter
+    {
+        U::FWeakObjectPtr owner, view, fill_slot;
+        Vec extent{};
+    };
+    thread_local ReviveMeter revive_meter;
+}
+
+void surface::clear_revive_meter()
+{
+    if (!ready_thread()) return;
+    remove_stock_notice(revive_meter.view.Get());
+    revive_meter = {};
+}
+
+bool surface::show_revive_meter(U::UObject* controller, double fraction)
+{
+    if (!ready_thread()) return false;
+    auto& meter = revive_meter;
+    const auto extent = live(controller) ? viewport_size(controller).size : std::nullopt;
+    if (!extent || !(fraction >= 0. && fraction <= 1.))
+    {
+        clear_revive_meter();
+        return false;
+    }
+    const double width = std::min(288., extent->x * .65);
+    const Vec size{width + 28., 53.};
+    if (meter.owner.Get() != controller || !live(meter.fill_slot.Get()) ||
+        meter.extent.x != extent->x || meter.extent.y != extent->y ||
+        widget_bit(meter.view.Get(), STR("/Script/UMG.Widget:IsInViewport")) != true)
+    {
+        clear_revive_meter();
+        std::string_view failure;
+        auto* view = create_widget(controller, load_wrapper(failure), failure);
+        if (!view) return false;
+        auto* notes = object(view, STR("TextBlock_Notes"));
+        auto* canvas = root(view);
+        auto* tree = object(view, STR("WidgetTree"));
+        if (!exact(canvas, canvas_class) || !exact(notes, text_class) ||
+            !show(notes, Visibility::collapsed)) return false;
+        const auto strip = [&](Color tint, Vec at, Vec dimensions, int z) -> U::UObject* {
+            auto* border = construct_child(tree, border_class);
+            if (!border || !cover(border, tint)) return nullptr;
+            auto* slot = attach(canvas, border);
+            return slot && place(slot, at, dimensions, z) ? slot : nullptr;
+        };
+        if (!strip({.010f, .007f, .004f, .92f}, {}, size, 0) ||
+            !strip({.22f, .14f, .055f, 1.f}, {14., 34.}, {width, 7.}, 1)) return false;
+        auto* fill = strip({.95f, .57f, .10f, 1.f}, {14., 34.}, {0., 7.}, 2);
+        if (!fill || !label(tree, canvas, notes, "REVIVING", 16.f, 5., 26., menu_note).empty() ||
+            !show(view, Visibility::hit_test_invisible) ||
+            !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"), vector_struct, size) ||
+            !position_in_viewport(view, {(extent->x - size.x) * .5, extent->y * .64}) ||
+            !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{37}))
+            return false;
+        meter = {controller, view, fill, *extent};
+    }
+    if (plain_struct_set(meter.fill_slot.Get(), STR("/Script/UMG.CanvasPanelSlot:SetSize"), STR("InSize"),
+        vector_struct, Vec{width * fraction, 7.})) return true;
+    clear_revive_meter();
+    return false;
+}
+
 void surface::clear_party_hud()
 {
     if (!ready_thread()) return;

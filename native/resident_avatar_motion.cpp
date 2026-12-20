@@ -262,7 +262,7 @@ namespace
         std::optional<LeanBase> base;
         U::FWeakObjectPtr mesh;
         double roll{};
-        bool crouched{};
+        double stance{};
     };
 
     struct Gesture
@@ -299,6 +299,9 @@ namespace
         int health{-1};
         bool airborne{}, incapacitated{}, ladder_paused{}, interacting{}, stowed{}, aiming{};
         double lateral{};
+        double stance{}, gait{};
+        bool low{}, striding{};
+        double stride_weight{};
         std::optional<Axes> position;
         double forward{1.}, side{};
     };
@@ -616,7 +619,7 @@ namespace
         return LeanBase{*location, *scale, *stock_offset, *anchor_scale, quaternion(*rotation), basis};
     }
 
-    bool write_lean(U::UObject* body, const LeanBase& base, double roll, bool crouched)
+    bool write_lean(U::UObject* body, const LeanBase& base, double roll, double stance)
     {
         if (!body_writer.ready()) body_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetRelativeTransform"), true);
         if (!body_writer.ready()) return false;
@@ -629,7 +632,7 @@ namespace
             // keeps its existing centering correction relative to the pivot.
             const auto basis_inverse = conjugate(base.stock_rotation);
             auto pivot = rotate(basis_inverse, {-base.stock_offset[0], -base.stock_offset[1],
-                (crouched ? -20. : 0.) - base.stock_offset[2]});
+                -20. * stance - base.stock_offset[2]});
             for (std::size_t i = 0; i < pivot.size(); ++i) pivot[i] /= base.anchor_scale[i];
             const auto roll_local = multiply(multiply(basis_inverse, quaternion({0., 0., roll})), base.stock_rotation);
             const auto radial = rotate(roll_local, {location[0] - pivot[0], location[1] - pivot[1], location[2] - pivot[2]});
@@ -656,16 +659,15 @@ namespace
         if (target == 0. && lean.roll == 0.) return;
         if (!lean.base) lean.base = lean_base(rig);
         if (!lean.base) return;
-        const double interval = elapsed > 0. && elapsed < .25 ? elapsed : .025;
+        const double interval = std::clamp(elapsed, 0., .25);
         double roll = target + (lean.roll - target) * std::exp(-interval / .045);
         if (std::abs(roll - target) < .05) roll = target;
-        const bool crouched = state.flags & motion::crouched;
         auto* mesh = read(player.skin, rig.body);
-        if (roll == lean.roll && crouched == lean.crouched && lean.mesh.Get() == mesh) return;
-        if (!write_lean(rig.body, *lean.base, roll, crouched)) return;
+        if (roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
+        if (!write_lean(rig.body, *lean.base, roll, pose.stance)) return;
         lean.mesh = mesh;
         lean.roll = roll;
-        lean.crouched = crouched;
+        lean.stance = pose.stance;
         if (roll == 0.) lean = {};
     }
 
@@ -707,6 +709,7 @@ namespace
         pose.pending.reset();
         pose.clip.reset();
         pose.position.reset();
+        pose.last = {};
         pose.interacting = pose.airborne = pose.ladder_paused = false;
     }
 
@@ -731,7 +734,7 @@ namespace
         }
         Axes target{std::clamp(wanted->pitch / 100., -45., 45.), wanted->yaw / 100., pose.lean.roll};
         bool rotate = true;
-        if (pose.angles && elapsed > 0. && elapsed < .25)
+        if (pose.angles && elapsed >= 0. && elapsed < .25)
         {
             const double fraction = 1. - std::exp(-elapsed / .055);
             target[0] = (*pose.angles)[0] + (target[0] - (*pose.angles)[0]) * fraction;
@@ -774,12 +777,49 @@ namespace
         return true;
     }
 
+    // Filter presentation only. Use hysteresis for the discrete stock clips
+    // and continuous speed for the blend spaces. A single 50 ms correction
+    // should not restart a stride or change which set of knees is playing.
+    motion::Sample locomotion(Pose& pose, motion::Sample state, double elapsed, bool down)
+    {
+        const bool low = state.flags & motion::crouched;
+        const bool moving = state.flags & motion::moving;
+        const bool on_ground = !down && (state.flags & motion::grounded);
+        const double speed = !moving ? 0. : !low && (state.flags & motion::sprinting) ? 2. : 1.;
+        if (elapsed >= .25 || !on_ground || pose.airborne || (pose.stowed && pose.clip &&
+            (*pose.clip == Clip::climb || *pose.clip >= Clip::tread)))
+        {
+            pose.stance = low ? 1. : 0.;
+            pose.gait = speed;
+            pose.low = low;
+            pose.striding = moving;
+            pose.stride_weight = moving ? 1. : 0.;
+            return state;
+        }
+        const double dt = std::max(0., elapsed);
+        pose.stance += std::clamp(double(low) - pose.stance, -dt / .14, dt / .14);
+        if (pose.stance >= .55) pose.low = true;
+        else if (pose.stance <= .45) pose.low = false;
+        const double target = speed * (1. - .35 * 4. * pose.stance * (1. - pose.stance));
+        pose.gait += (target - pose.gait) * -std::expm1(-dt / .055);
+        if (std::abs(pose.gait - target) < .002) pose.gait = target;
+        pose.stride_weight += std::clamp(double(moving) - pose.stride_weight, -dt / .12, dt / .12);
+        if (pose.stride_weight >= .55) pose.striding = true;
+        else if (pose.stride_weight <= .45) pose.striding = false;
+        state.flags &= ~(motion::moving | motion::crouched);
+        if (pose.low) state.flags |= motion::crouched;
+        if (pose.striding) state.flags |= motion::moving;
+        return state;
+    }
+
     void animate(Pose& pose, const view::Components& rig, const motion::Peer& peer, Clock::time_point now)
     {
         if (!rig.owns_body || !spatially_owned(rig.pawn, rig.body)) return;
-        const auto state = peer.sample && motion::valid(*peer.sample) ? peer.sample : observe(rig.pawn, rig.pawn->GetWorld());
+        auto state = peer.sample && motion::valid(*peer.sample) ? peer.sample : observe(rig.pawn, rig.pawn->GetWorld());
         const bool down = peer.incapacitated || (state && (state->flags & motion::downed));
         const bool rising = pose.incapacitated && !down;
+        const double elapsed = pose.last == Clock::time_point{} ? 1. : std::chrono::duration<double>(now - pose.last).count();
+        if (state) *state = locomotion(pose, *state, elapsed, down);
         const bool hurt = peer.health > 0 && peer.health < pose.health;
         pose.incapacitated = down;
         pose.aiming = state && state->aim && (state->flags & motion::aiming) && !(state->flags & motion::sprinting);
@@ -797,7 +837,6 @@ namespace
             restore(pose);
             return;
         }
-        const double elapsed = pose.last == Clock::time_point{} ? 1. : std::chrono::duration<double>(now - pose.last).count();
         pose.last = now;
         if (down)
         {
@@ -874,24 +913,28 @@ namespace
             pose.active.reset();
         }
         const bool blend = *requested <= Clip::crouch_armed;
-        const double speed = (state->flags & motion::moving) ? (state->flags & motion::sprinting ? 2. : 1.) : 0.;
+        const double speed = pose.gait;
         // Use replicated displacement in the pawn's facing frame. A simulated
         // proxy can have zero GetVelocity between network samples.
         if ((*requested == Clip::aimed || *requested == Clip::crouch_armed) && speed > 0.)
         {
             const auto point = rig.pawn->K2_GetActorLocation();
-            if (pose.position && elapsed < .25)
+            // Accumulate short movements. At high frame rates a slow strafe
+            // can be less than the dead zone on every individual frame.
+            bool advance = !pose.position || elapsed >= .25;
+            if (!advance)
             {
                 const double dx = point.X() - (*pose.position)[0], dy = point.Y() - (*pose.position)[1];
                 const auto distance = std::hypot(dx, dy);
                 const double yaw = rig.pawn->K2_GetActorRotation().GetYaw() * .017453292519943295;
-                if (distance > .2 && distance < 200. && std::isfinite(yaw))
+                advance = !std::isfinite(distance) || distance >= 1.;
+                if (advance && distance < 200. && std::isfinite(yaw))
                 {
                     pose.forward = (dx * std::cos(yaw) + dy * std::sin(yaw)) / distance;
                     pose.side = (dy * std::cos(yaw) - dx * std::sin(yaw)) / distance;
                 }
             }
-            pose.position = Axes{point.X(), point.Y(), point.Z()};
+            if (advance) pose.position = Axes{point.X(), point.Y(), point.Z()};
         }
         else
         {
@@ -900,9 +943,9 @@ namespace
             pose.side = 0.;
         }
         const double goal = speed * pose.forward;
-        const bool pause = *requested == Clip::climb && !speed;
+        const bool pause = *requested == Clip::climb && !(state->flags & motion::moving);
         const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
-        const bool resolve = swapped_rig || pose.clip != requested || pause != pose.ladder_paused;
+        const bool resolve = swapped_rig || pose.clip != requested;
         auto* chosen = playing.assets[static_cast<std::size_t>(*requested)].Get();
         const bool changed = resolve || (chosen && read(player.current, node) != chosen);
         if (changed)
@@ -919,15 +962,33 @@ namespace
             else player.start_loop(rig.body);
             pose.ladder_paused = pause;
             if (!playback.playing(chosen)) return;
-            if (swapped_rig || !pose.clip || *pose.clip > Clip::crouch_armed || elapsed >= .25) pose.axis = goal;
+            if (swapped_rig || !pose.clip || *pose.clip > Clip::crouch_armed || elapsed >= .25)
+            {
+                pose.axis = goal;
+                pose.lateral = speed * pose.side;
+            }
             pose.mesh = mesh;
             pose.instance = node;
             pose.clip = requested;
         }
+        else if (chosen && pause != pose.ladder_paused && binding().prepare_pose_write(chosen))
+        {
+            // SetAnimation resets the playback cursor. A stationary climber
+            // should keep the rung they were on, including on resume.
+            if (pause)
+            {
+                if (!reflect::invoke_empty(rig.body, STR("/Script/Engine.SkeletalMeshComponent:Stop"))) return;
+            }
+            else player.start_loop(rig.body);
+            pose.ladder_paused = pause;
+        }
         if (!chosen || !blend) return;
-        const double travel = std::clamp(elapsed, 0., .2) * 10.;
-        const double next = pose.axis + std::clamp(goal - pose.axis, -travel, travel);
-        const double side = pose.lateral + std::clamp(speed * pose.side - pose.lateral, -travel, travel);
+        const double weight = elapsed >= .25 ? 1. : -std::expm1(-std::max(0., elapsed) / .032);
+        const auto ease = [weight](double current, double target) {
+            return std::abs(current - target) < .002 ? target : std::lerp(current, target, weight);
+        };
+        const double next = ease(pose.axis, goal);
+        const double side = ease(pose.lateral, speed * pose.side);
         if ((changed || next != pose.axis || side != pose.lateral) && binding().blend(chosen, *requested, next, side))
         {
             pose.axis = next;
