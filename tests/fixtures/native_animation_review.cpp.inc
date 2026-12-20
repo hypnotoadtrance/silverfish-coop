@@ -4,6 +4,9 @@ namespace
 {
     std::string review_step, observed_clip;
     bool review_first{};
+    bool lean_base_seen{}, lean_setter_seen{};
+    int samples{};
+    Clock::time_point first_sample{};
     void review_pose(Pose& pose, const view::Components& rig, motion::Peer peer, Clock::time_point now)
     {
         const auto& step = review_step;
@@ -42,6 +45,15 @@ namespace
             }
         }
         animate(pose, rig, peer, now);
+        if (step == "lean-aim")
+        {
+            lean_base_seen |= pose.lean.base.has_value();
+            lean_setter_seen |= body_writer.ready();
+            const auto* angles = structure<Axes>(rig.body, STR("RelativeRotation"), rotator_type);
+            if (std::abs(pose.lean.roll) < 5. || !angles ||
+                std::hypot((*angles)[0], (*angles)[2]) < 5.) return;
+        }
+        if (!step.empty() && !samples++) first_sample = now;
         if (step == "unarmed" || step.starts_with("crouch-empty")) pose.stowed = true;
         if (step.empty() || !player.ready() || !live(rig.body)) return;
         auto* node = player.single_node(rig.body);
@@ -58,7 +70,17 @@ namespace
 
 std::string pair_animation(std::string_view step)
 {
-    if (step == "read") return observed_clip.empty() ? "missing" : observed_clip;
+    if (step == "read")
+    {
+        if (review_step == "lean-aim" && observed_clip.empty())
+            return !lean_base_seen ? "missing-base" : !lean_setter_seen ? "missing-setter" : "missing-tilt";
+        if (review_step == "walk" && samples > 1)
+            return observed_clip + std::format(",updates-{}", int((samples - 1) /
+                std::max(.01, std::chrono::duration<double>(Clock::now() - first_sample).count())));
+        return observed_clip.empty() ? "missing" : observed_clip;
+    }
+    lean_base_seen = lean_setter_seen = false;
+    samples = 0;
     review_step = step == "end" ? "" : std::string(step);
     review_first = true;
     observed_clip.clear();

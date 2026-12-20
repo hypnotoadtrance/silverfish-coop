@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "723450ee28f4daf315fcab9d0df9045faf28bf48"
+RELEASE = "a6129d038b20d730fcf91d3988f34286fea6e1c3"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -283,6 +283,8 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
         "native/resident_avatar_motion.cpp", "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
+        "native/guest_melee.cpp", "native/stock_power.cpp", "native/shared_loot.cpp",
+        "native/guest_join.cpp", "native/stock_prop_motion.cpp",
         "native/guest_item.cpp", "native/guest_primary_input.cpp", "native/guest_clock.cpp",
     )
     if "native/resident_avatar_motion.hpp" in changed:
@@ -293,6 +295,7 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
                   "native/resident_avatar_weapon_cycle.inc", "native/resident_avatar_wire.cpp.inc", "native/anomaly_stock_explosion.inc", "native/local_bridge.cpp",
                   "native/native_crossroads.cpp.inc", "native/native_fresh_host_avatar.cpp.inc",
                   "native/native_campaign_route.cpp.inc", "native/native_campaign_board.cpp.inc", "native/campaign_escape.hpp",
+                  "native/resident_wipe_bridge.cpp.inc", "native/guest_join.hpp", "native/resident_avatar_equipment.hpp", "native/resident_avatar_consumable.inc",
                   "native/guest_item.hpp", "native/native_review_capture.cpp.inc",
                   "native/embedded_runtime/embedded_runtime.cpp"}:
         raise ValueError("Native sources diverged from the pinned object cache")

@@ -177,6 +177,21 @@ async def run_crossroads(seats, shared, proof, review):
         await asyncio.sleep(4.5)
         await read("tv-read", ["0"])
 
+    async def music_box():
+        await command("music-approach")
+        await asyncio.sleep(1)
+        baseline = await command("music-read")
+        assert baseline[0] == baseline[1] and baseline[0].endswith("|0"), baseline
+        for desired in ("1", "0"):
+            await command("music-toggle", ("host",))
+            for _ in range(10):
+                await asyncio.sleep(.35)
+                pair = await command("music-read")
+                if pair[0] == pair[1] and pair[0].endswith("|" + desired):
+                    break
+            else:
+                raise AssertionError(f"expected music box {desired}, observed {pair}")
+
     async def population():
         # Defer spawning missing targets until both players can approach.
         # The ambient population can otherwise kill them during the door test.
@@ -209,6 +224,13 @@ async def run_crossroads(seats, shared, proof, review):
         host, guest = (row.split("|") for row in after)
         assert host[10] != "-1" and host[9] == guest[9] == host[10], after
         assert abs(float(host[1]) - float(guest[1])) < 1., after
+        for _ in range(8):
+            threat = await command("npc-threat")
+            if threat[0].endswith("|1") and all(row.startswith("1|") for row in threat):
+                break
+            await asyncio.sleep(.25)
+        else:
+            raise AssertionError(f"host target list or party hostility disagrees {threat}")
 
     async def combat(target):
         if target == "boar":
@@ -254,6 +276,8 @@ async def run_crossroads(seats, shared, proof, review):
                 except RuntimeError as exc:
                     if attempt == 7 or not str(exc).endswith("native_resident_shot_fixture_input_busy"):
                         raise
+                    if target == "jammer":
+                        await command("jammer-approach")
                     await asyncio.sleep(.45)
             label, _, loaded, remaining, births = value.split("|")
             assert label == "input" and int(loaded) == int(remaining) + 1 and int(births) == 1, value
@@ -309,9 +333,13 @@ async def run_crossroads(seats, shared, proof, review):
             assert sent.startswith("sent-") and int(sent[5:]) > 0, steps[-1]
             selections[role] = int(sent[5:])
             if role == order[0]:
-                await asyncio.sleep(1)
                 expected = ["confirmed" if seat == role else "open" for seat in both]
-                assert await command("wipe-read") == expected, steps[-1]
+                for _ in range(12):
+                    await asyncio.sleep(.25)
+                    if await command("wipe-read") == expected:
+                        break
+                else:
+                    raise AssertionError(steps[-1])
         for _ in range(40):
             await asyncio.sleep(.75)
             await command("wipe-status")
@@ -366,12 +394,16 @@ async def run_crossroads(seats, shared, proof, review):
                            ("loadout", lambda: command("prepare")),
                            ("ranged friendly fire", ranged_friendly_fire),
                            ("jammer", lambda: combat("jammer")),
-                           ("office", latch), ("TV", television),
+                           ("office", latch), ("TV", television), ("music box", music_box),
+                           ("container observers", lambda: command("cabinet-observer")),
                            ("reequip melee", lambda: command("pipe")),
                            ("prop impact", lambda: melee("glass")),
                            ("reequip rifle", lambda: command("prepare")),
                            ("population", population), ("hostility", hostility),
                            ("moving NPC", lambda: combat("boar")), ("wipe", wipe)):
+        if proof.get("recovery_pair") and name not in (
+                "equip melee", "friendly fire", "loadout", "ranged friendly fire", "wipe"):
+            continue
         if name == "wipe" and not proof.get("wipe_check"):
             continue
         observatory = proof.get("map") == OBSERVATORY

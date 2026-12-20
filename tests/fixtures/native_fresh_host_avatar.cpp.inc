@@ -274,7 +274,8 @@ namespace fresh_host_avatar
     constexpr auto encounter_path = pistol_path;
     constexpr int encounter_rounds = 8;
 #endif
-    TitleResult encounter_slot(U::AActor* pawn, U::UObject* save, bool setup, bool host, int* rounds = nullptr, bool melee_slot = false)
+    TitleResult encounter_slot(U::AActor* pawn, U::UObject* save, bool setup, bool host, int* rounds = nullptr, bool melee_slot = false,
+        bool divergent_id = false)
     {
         auto* equipment = reflection::member<U::FArrayProperty>(save, STR("PlayerEquipment"));
         auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
@@ -287,6 +288,8 @@ namespace fresh_host_avatar
         auto* slot = slots.GetRawPtr(melee_slot ? 0 : 1);
         std::array<std::uint32_t, 4> key{0x186ccc71, 0x14a04063, 0x818ac0e7, 0xf2bc6003};
         if (melee_slot) key = {0xebd502c9, 0x01224172, 0xb283c30a, 0xf740991e};
+        // Real guest-created items need not share the detached host inventory key.
+        if (divergent_id && host) key[0] ^= 0x10000000;
         if (setup)
         {
             auto* item = stock_class(melee_slot ?

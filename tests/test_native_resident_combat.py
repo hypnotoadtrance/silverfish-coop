@@ -483,6 +483,11 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             fields = action, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, str(sequence), payload
             return "\t".join(fields).encode("ascii")
 
+        for index in range(1, 18):
+            keyed = combat.parse_input(wire(combat.SHOT, 1, f"{SHOT}|{index}"))
+            self.assertEqual(keyed.target, f"{SESSION}@{EPOCH}@1@{SHOT}|{index}")
+        for invalid in ("", "0", "01", "-1", "18", "999", "1|2", "/Game/Weapon"):
+            self.assertIsNone(combat.parse_input(wire(combat.SHOT, 1, f"{SHOT}|{invalid}")))
         shot = combat.parse_input(wire(combat.SHOT, 1, SHOT))
         contact = combat.parse_input(wire(combat.CONTACT, 2, CONTACT))
         self.assertEqual(shot.target, f"{SESSION}@{EPOCH}@1@{SHOT}")

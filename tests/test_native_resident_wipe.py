@@ -24,6 +24,26 @@ ANCHOR = ["rest", f"SavePoint_BP_C {AREA}.Observitory_P:PersistentLevel.SavePoin
 POSITIONS = {"host": (HOST_PAWN, ["1", "2", "3", "100"]), NEAR: (NEAR_PAWN, ["116", "2", "3", "100"])}
 
 
+class WipeIdentityTests(unittest.TestCase):
+    @staticmethod
+    def captured(guid, slot=1, item="/Game/Weapons/Rifle", quantity=1, policy="selectable"):
+        request = ("probe", wipe.GUEST, "", "", "", "", "", IDENTIFIER, "capture")
+        raw = (f"{wipe.REPLY}\t1\tprobe\t{wipe.GUEST}\t{IDENTIFIER}\tcapture\tcaptured\t-\n"
+               f"{guid}\t{policy}\tequipment\t{slot}\t{item}\t{quantity}\n{LOCKED}\tselectable\n")
+        return wipe.parse_reply(raw, request)
+
+    def test_translate_only_matching_frozen_equipment(self):
+        local = self.captured(GUEST_ITEM)
+        remote = self.captured(HOST_ITEM)
+        self.assertEqual(local.aliases(remote.slots), {GUEST_ITEM: HOST_ITEM})
+        self.assertEqual(local.aliases(local.slots), {})
+        self.assertEqual(local, {GUEST_ITEM: "selectable", LOCKED: "selectable"})
+        for change in (dict(slot=2), dict(item="/Game/Weapons/Pipe"), dict(quantity=2), dict(policy="excluded")):
+            self.assertEqual(local.aliases(self.captured(HOST_ITEM, **change).slots), {})
+        with self.assertRaises(RuntimeError):
+            local.aliases({next(iter(remote.slots)): LOCKED})
+
+
 class WipeDraftTests(unittest.TestCase):
     def setUp(self):
         self.draft = wipe.Draft(IDENTIFIER, (AREA, SAVE, HOST_VISIT), EPOCH,

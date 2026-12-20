@@ -1,5 +1,17 @@
 # Multiplayer regression record
 
+## December 20, 2026 · Guest combat and travel
+
+**rc-a6129d0** follows a Steam Public playtest of rc-723450e. The host report showed missing weapon and shot records. The earlier test had used identical inventory identifiers on both sides. The revised [Crossroads run](VIDEO-REVIEW.md) deliberately uses different weapon identifiers and a different starting round count on the host's copy.
+
+- The host lost health to guest melee and rifle hits with Friendly Fire enabled. With it disabled, the host stayed at 250 health and the guest recorded contact. The guest broke a glass acid bottle, killed a worker robot and destroyed a jammer. Both games agreed on each outcome. The test did not check quest credit or a loose object's full trajectory.
+- Both games reported the music box starting and stopping. A damaged NPC showed aggression on both sides and included the guest on the host's target list. The harness used direct stock damage. A thrown object at the Observatory still needs a field check.
+- Host adoption and guest projection both set the stock open state on a fridge, trunk, regular wardrobe, gun wardrobe and large crate. The fixture checks the observer path independently on each side. It does not prove physical looting, lid timing or artifact chest behavior.
+- Each observer passed 31 animation checks. Clip selection alone missed a neutral lean earlier. The new test reads the body transform and the recording shows both actors tilt. The walk sample recorded about 88 and 122 local updates per second against a 20 Hz network tick.
+- A robot downed a player before the planned wipe in a combined run. A separate pair tested recovery before ambient combat. Both confirmation orders returned the party to the Observatory. Reviewing the recording caught the title showing despite a successful rejoin. The final host-first sample showed black through the handoff and then the destination on both sides.
+
+The pass used 450 focused automated tests, nine isolated pairs (18 game launches including diagnosis) and a cold start using the public build's gameplay, embedded and worker files. The clean install check passed and startup rejected the old descriptor. These are isolated Direct IP results with muted recordings. See the [Steam checks](KNOWN-ISSUES.md#current-playtest-checks) for remaining field coverage.
+
 ## December 19, 2026 · Host and guest animations
 
 **rc-723450e** passed [31 controlled animation checks](VIDEO-REVIEW.md#review-host-and-guest-animations) on each observer in an isolated Direct IP pair. The test read the asset the game bound to each remote character. It covered rifle and pistol holds, offhand light, walk and run, aim and lean, crouching, landing, climbing, swimming, reload, throw, interaction, item use, hit reaction, downing, crawl and recovery. Holding Interact produced one reach.

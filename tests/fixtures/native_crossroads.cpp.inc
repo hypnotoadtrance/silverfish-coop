@@ -1,17 +1,19 @@
 // Compiled only into the private Crossroads fixture, inside fresh_host_avatar.
 struct CrossroadsScene
 {
-    U::FWeakObjectPtr world, latch, tv, jammer, bottle, boar, partner, glass, stranger;
+    U::FWeakObjectPtr world, latch, tv, music, jammer, bottle, boar, partner, glass, stranger;
     std::vector<std::string> rows;
-    unsigned sequence{820};
+    std::vector<U::FWeakObjectPtr> cabinets;
+    unsigned sequence{820}, jammer_lane{};
 
     void refresh(U::UWorld* current, U::AActor* local)
     {
         world = current;
         latch = U::FWeakObjectPtr{};
-        tv = U::FWeakObjectPtr{};
+        tv = music = U::FWeakObjectPtr{};
         stranger = partner = glass = jammer = bottle = boar = U::FWeakObjectPtr{};
         rows.clear();
+        cabinets.clear();
         auto* type = reflection::find<U::UClass>(STR("/Script/Engine.Actor"));
         if (!type) return;
         U::UObjectGlobals::ForEachUObject([&](U::UObject* value, int, int) {
@@ -37,6 +39,17 @@ struct CrossroadsScene
             else if (has("SignalJammer_BP")) jammer = actor;
             else if (name == "Prop_AcidBottle_C_17") bottle = actor;
             else if (has("NPC_WildBoar")) boar = actor;
+            // Placed actors keep their old names after an editor class change.
+            // On Crossroads two wardrobes are named LootCabnet_Large.
+            else if (const auto kind = RC::to_utf8_string(actor->GetClassPrivate()->GetName());
+                     kind.starts_with("Loot_Wardrobe_") || kind.starts_with("Loot_Fridge_") ||
+                     kind.starts_with("Loot_Trunk_") || kind.starts_with("Loot_ArtifactChest_") ||
+                     kind.starts_with("LootCrate_Large_"))
+                cabinets.emplace_back(actor);
+            else if (has("MusicBox_BP"))
+            {
+                if (!music.Get() || actor->GetName() < music.Get()->GetName()) music = actor;
+            }
             else if (has("Prop_TV_"))
             {
                 if (!tv.Get() || actor->GetName() < tv.Get()->GetName()) tv = actor;
@@ -84,6 +97,37 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         else review_video::framing_until = {};
         result = pair_animation(action.substr(5));
         return {true, false, result};
+    }
+    if (action == "cabinet-observer")
+    {
+        // Exercise each observer path on a disposable, previously unopened
+        // stock actor. Do not spawn new loot or change a campaign save.
+        namespace crates = silverfish::shared_loot;
+        result.clear();
+        std::vector<std::string> inspected;
+        for (const auto& handle : scene.cabinets)
+        {
+            auto* cabinet = handle.Get();
+            if (!reflection::live_actor(cabinet, world) || reflection::flag(cabinet, STR("Looted")) != false ||
+                reflection::flag(cabinet, STR("Locked")) == true) continue;
+            const auto name = crates::resident_crate_identity(world, cabinet);
+            const auto type = RC::to_utf8_string(cabinet->GetClassPrivate()->GetName());
+            if (name.empty() || std::ranges::find(inspected, type) != inspected.end()) continue;
+            if (host)
+            {
+                auto error = crates::adopt_resident_crate(world, cabinet, local.actor);
+                if (!error.empty()) return reject(error);
+            }
+            else if (!crates::project_resident_crate(world, local.actor, name))
+                return reject("cabinet_projection_failed");
+            if (!handle.Get() || reflection::flag(cabinet, STR("Looted")) != true)
+                return reject("cabinet_not_open");
+            inspected.push_back(type);
+            if (!result.empty()) result += ",";
+            result += type;
+        }
+        if (result.empty()) return reject("no_cabinet_available");
+        return {true, true, result};
     }
     if (host && action == "populate")
     {
@@ -154,11 +198,12 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         if (!reflection::live_actor(pawn, world)) return reject("crossroads_peer_unavailable");
         auto* save = host ? peer_save : visit->save;
         if (!reflection::live(save) || (host && save == seat.save)) return reject("crossroads_peer_save");
-        return encounter_slot(pawn, save, true, host, nullptr, action == "pipe");
+        return encounter_slot(pawn, save, true, host, nullptr, action == "pipe", true);
     }
     auto* latch = scene.latch.Get();
     auto* linked = reflection::live_actor(latch, world) ? object_field(latch, STR("Door")) : nullptr;
     auto* tv = scene.tv.Get();
+    const bool music = action.starts_with("music-");
     const bool television = action.starts_with("tv-");
     const bool jammer = action.starts_with("jammer-");
     const bool boar = action.starts_with("boar-");
@@ -176,7 +221,7 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
     }
     auto* target = npc ? scene.stranger.Get() :
         player ? (host ? local.actor : scene.partner.Get()) : glass ? scene.glass.Get() : jammer ? scene.jammer.Get() : bottle ? scene.bottle.Get() :
-        boar ? scene.boar.Get() : television ? tv : linked;
+        boar ? scene.boar.Get() : music ? scene.music.Get() : television ? tv : linked;
     if ((jammer || boar || npc || bottle || player || glass) && !reflection::live_actor(target, world))
         return {true, false, "absent"};
     if (!reflection::live_actor(target, world)) return reject(television ? "crossroads_no_tv" : "crossroads_no_door");
@@ -201,13 +246,43 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
                 }
             return false;
         };
-        // A randomized rooftop jammer can be just above the water. Start
-        // closer to its platform to reduce the chance of missing the edge.
-        const double observer = boar || npc ? 510. : jammer ? 125. : 220.;
+        // Give the rifle enough clearance for the stock obstruction check.
+        // Rotate around the platform if a beam still blocks the muzzle.
+        const int lane = jammer ? int(scene.jammer_lane++ % 8) : 0;
+        const double observer = boar || npc ? 510. : jammer ? 400. : 220.;
         if (!player && host && !place(local.actor, observer, television ? 3 : 4)) return reject("crossroads_host_position");
-        const double spacing = boar || npc ? 405. : action == "player-ranged-approach" ? 290. : jammer ? 125. : glass ? 65. : 110.;
-        if (!place(pawn, spacing, television ? 4 : 0)) return reject("crossroads_guest_position");
+        const double spacing = boar || npc ? 405. : action == "player-ranged-approach" ? 290. : jammer ? 290. : glass ? 65. : 110.;
+        if (!place(pawn, spacing, television ? 4 : lane)) return reject("crossroads_guest_position");
         return {true, true, "positioned"};
+    }
+    if (music)
+    {
+        if (host && action == "music-toggle")
+        {
+            auto* hit = object_field(actor, STR("Box"));
+            auto* call = actor->GetFunctionByNameInChain(STR("SendInteractionToActor"));
+            if (!reflection::live(hit) || !call || call->GetNumParms() != 2 || call->GetParmsSize() != 16)
+                return reject("music_box_schema");
+            std::array<U::UObject*, 2> args{local.actor, hit};
+            actor->ProcessEvent(call, args.data());
+        }
+        if (host) review_video::face_peer(local, actor);
+        result = std::format("{}|{}", RC::to_utf8_string(actor->GetName()), bit(STR("Running")));
+        return {true, action == "music-toggle", result};
+    }
+    if (npc && action == "npc-threat")
+    {
+        auto* list = reflection::member<U::FArrayProperty>(actor, STR("TargetList"));
+        auto* row = list ? U::CastField<U::FStructProperty>(list->GetInner()) : nullptr;
+        auto* remembered = row ? reflection::field<U::FObjectProperty>(row->GetStruct().Get(),
+            STR("CombatTarget_7_5EB8D2544EEE9E5E6FB88485135FB2B4")) : nullptr;
+        if (!remembered) return reject("threat_list_schema");
+        U::FScriptArrayHelper targets(list, list->ContainerPtrToValuePtr<void>(actor));
+        bool seen{};
+        for (int i = 0; i < targets.Num(); ++i)
+            seen |= remembered->GetObjectPropertyValue(remembered->ContainerPtrToValuePtr<void>(targets.GetRawPtr(i))) == scene.partner.Get();
+        result = std::format("{}|{}|{}", bit(STR("Agro")), bit(STR("Is_Aiming")), int(seen));
+        return {true, false, result};
     }
     if (jammer || boar || npc || bottle || player || glass)
     {

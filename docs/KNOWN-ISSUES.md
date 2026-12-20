@@ -4,21 +4,19 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-723450e
+## Retest on rc-a6129d0
 
-In isolated Direct IP testing on rc-5158598, a guest could still see blood effects from hitting a teammate with Friendly Fire off. Neither player lost health. A guest also briefly saw the title during cross-map wipe recovery.
-
-The last separate-PC playtest confirmed that appearance, equipment and the Crossroads office latch worked. Use a disposable campaign for the wipe check.
+Use a fresh Steam Public campaign with the same build on both PCs. We saw the failures below in rc-723450e. The [regression record](MULTIPLAYER-REGRESSION.md) explains which checks we could reproduce locally.
 
 | Area | What to check |
 | --- | --- |
-| Escape | Try rejoining at River Dock while the host speaks to the Boatman. Both players should reach the results and return to the multiplayer menu. Drop spare gear first for matching totals. The stock screen values remaining gear separately for each player. |
-| Guest combat | With Friendly Fire enabled, watch the host’s health after guest hits. On Crossroads, both players should see the same dead robot, broken office bottle and destroyed jammer. These actions disagreed in rc-15f71b7. |
-| Lost to the Zone | Select different items, then have the host confirm first. Both players should return to play after the guest confirms. Both confirmation orders passed over local Direct IP. Please check the original stall over Steam. |
-| Observatory | Check that both players see the same NPCs become hostile after a thrown object hits one of them. The test covers one NPC’s response to damage. |
-| Animation | Take turns watching each other switch from lockpicks to a pistol and rifle, aim from a crouch, reload and throw a flare. Report any lingering item, raised muzzle during level aim, missing gesture or awkward grip with the item name and which player was watching. |
-| Recovery | Watch a teammate crawl, revive them, then check that their weapon comes back after they stand. |
-| Effects | Check that an airborne propane explosion has sound and a visible blast for the guest. |
+| Guest combat | With Friendly Fire on, hit the host with a melee weapon and a gun. Check health on the host. With it off, health should stay unchanged. A guest may still see a blood effect. |
+| Crossroads | Have the guest hit a loose prop, break an acid bottle, kill a robot and destroy the jammer. Check for snapback, continued attacks and journal credit on both PCs. |
+| World | Alternate who opens wardrobes, chests, fridges, double-wide crates and trunks. Both players should see the open container and share the contents. Try the Farm House music box and compare sound. |
+| Hostility | At the Observatory, have the host provoke an NPC with a thrown object. Check that the guest sees the attack and that the NPC can target either player. |
+| Animation | Watch each other lean left and right, eat, use medicine, and switch from lockpicks to a gun. Report the item and which view shows any missing or lingering model. Check the sound and blast from a propane explosion. |
+| Travel and recovery | Watch for a title flash on normal travel. In a disposable campaign try Lost to the Zone with different selections. Both players should return to play after the second confirmation. |
+| Escape | Try rejoining at River Dock while the host speaks to the Boatman. Both players should reach the results and return to the multiplayer menu. The stock screen values each player's remaining gear separately. |
 
 An earlier three-player crash while trading remains unconfirmed. Please report another occurrence with the trader name and number of players nearby.
 
