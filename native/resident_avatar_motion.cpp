@@ -40,7 +40,6 @@ namespace
     constexpr auto clip_root = STR("/Game/Classes/NPCs/NPC_Assets/Animations/");
     constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
     constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
-    constexpr auto quat_type = STR("/Script/CoreUObject.Quat");
     constexpr auto transform_type = STR("/Script/CoreUObject.Transform");
     constexpr auto anim_asset_type = STR("/Script/Engine.AnimationAsset");
     constexpr auto single_node_type = STR("/Script/Engine.AnimSingleNodeInstance");
@@ -474,7 +473,8 @@ namespace
                 const int size = prop->GetSize();
                 if (offset < 0 || size <= 0 || size > fn->GetParmsSize() - offset ||
                     !prop->HasAnyPropertyFlags(U::CPF_Parm) ||
-                    prop->HasAnyPropertyFlags(U::CPF_OutParm) != (prop == hit)) return;
+                    (prop->HasAnyPropertyFlags(U::CPF_OutParm) != (prop == hit) &&
+                     !(prop == input && prop->HasAnyPropertyFlags(U::CPF_ConstParm)))) return;
                 for (std::size_t previous = 0; previous < i; ++previous)
                 {
                     auto* other = parameters[previous];
@@ -600,7 +600,9 @@ namespace
         const auto* rotation = structure<Axes>(rig.body, STR("RelativeRotation"), rotator_type);
         const auto* scale = structure<Axes>(rig.body, STR("RelativeScale3D"), vector_type);
         const auto* stock_offset = structure<Axes>(rig.pawn, STR("BaseTranslationOffset"), vector_type);
-        const auto* stock_rotation = structure<Quat>(rig.pawn, STR("BaseRotationOffset"), quat_type);
+        // Use the same attached movement mesh basis as center_body, even
+        // when the pawn has not initialized its cached rotation offset yet.
+        const auto* stock_rotation = structure<Axes>(anchor, STR("RelativeRotation"), rotator_type);
         const auto* anchor_scale = structure<Axes>(anchor, STR("RelativeScale3D"), vector_type);
         if (!location || !rotation || !scale || !stock_offset || !stock_rotation || !anchor_scale) return {};
         const auto bounded = [](const Axes& value, double limit) {
@@ -609,12 +611,8 @@ namespace
         if (!bounded(*location, 250.) || !bounded(*stock_offset, 250.) || !bounded(*rotation, 360.) || !bounded(*scale, 4.) ||
             !std::ranges::all_of(*anchor_scale, [](double axis) { return std::isfinite(axis) && axis >= .01 && axis <= 4.; }))
             return {};
-        double magnitude{};
-        for (const auto value : *stock_rotation) magnitude += value * value;
-        if (!std::isfinite(magnitude) || magnitude < .99 || magnitude > 1.01) return {};
-        auto basis = *stock_rotation;
-        const double norm = std::sqrt(magnitude);
-        for (auto& value : basis) value /= norm;
+        if (!bounded(*stock_rotation, 360.)) return {};
+        const auto basis = quaternion(*stock_rotation);
         return LeanBase{*location, *scale, *stock_offset, *anchor_scale, quaternion(*rotation), basis};
     }
 

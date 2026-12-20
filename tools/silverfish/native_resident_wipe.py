@@ -58,6 +58,29 @@ def parse_choice(target):
     return fields[0], fields[1], selected_guids(fields[2])
 
 
+class CaptureManifest(dict):
+    """The native chooser and its detached mirror can assign different IDs to starting gear."""
+
+    def __init__(self):
+        super().__init__()
+        self.slots = {}
+
+    def aliases(self, remote):
+        # Translate only within this frozen wipe. Never rewrite inventory IDs
+        # or infer a match from a display name or backpack position.
+        if not isinstance(remote, dict) or len(remote) > 32:
+            raise RuntimeError("Invalid wipe equipment manifest")
+        result = {}
+        for key, local in self.slots.items():
+            other = remote.get(key)
+            if other is None or local == other:
+                continue
+            if not isinstance(other, str) or not valid_guid(other) or other in self or other in result.values():
+                raise RuntimeError("Ambiguous wipe equipment identity")
+            result[local] = other
+        return result
+
+
 def parse_reply(raw, request):
     lines = raw[:-1].split("\n") if raw.endswith("\n") else []
     header = lines[0].split("\t") if lines else []
@@ -92,11 +115,19 @@ def parse_reply(raw, request):
         if valid_position(values):
             return values
     if verb == "capture" and outcome == "captured" and len(lines) <= native_inventory_wipe.MAX_ITEMS + 1:
-        manifest = {}
+        manifest = CaptureManifest()
         for line in lines[1:]:
             row = line.split("\t")
-            if len(row) != 2 or not valid_guid(row[0]) or row[0] in manifest or row[1] not in POLICIES:
+            if len(row) not in (2, 6) or not valid_guid(row[0]) or row[0] in manifest or row[1] not in POLICIES:
                 raise RuntimeError("The stock wipe receipt contained an ambiguous item")
+            if len(row) == 6:
+                if (row[2] not in ("equipment", "helmet", "armor") or not re.fullmatch(r"[0-9]{1,2}", row[3])
+                        or not row[4].startswith("/") or not re.fullmatch(r"[1-9][0-9]{0,9}", row[5])):
+                    raise RuntimeError("Invalid wipe equipment descriptor")
+                key = sha256(line.partition("\t")[2].encode("utf-8")).hexdigest()[:32]
+                if key in manifest.slots:
+                    raise RuntimeError("Duplicate wipe equipment descriptor")
+                manifest.slots[key] = row[0]
             manifest[row[0]] = row[1]
         return manifest
     if verb == "poll" and outcome == "waiting" and len(lines) == 1:
@@ -288,6 +319,7 @@ class Draft:
     members: dict[str, Binding]
     rules: Rules
     manifests: dict = field(default_factory=dict, init=False)
+    slots: dict = field(default_factory=dict, init=False)
     choices: dict = field(default_factory=dict, init=False)
     prepared: set = field(default_factory=set, init=False)
     plans: dict[str, PreparedPartition] = field(default_factory=dict, init=False)
@@ -306,6 +338,7 @@ class Draft:
             raise party.RuleError("native_wipe_roster_locked")
         self.members = MappingProxyType({key: binding for key, binding in self.members.items() if key != owner})
         self.manifests.pop(owner, None)
+        self.slots.pop(owner, None)
         self.choices.pop(owner, None)
         self.discard_partition(owner)
 
@@ -319,7 +352,9 @@ class Draft:
     def capture(self, actor, manifest):
         if actor not in self.members:
             raise party.RuleError("native_wipe_actor_unavailable")
-        if self.manifests.setdefault(actor, self.checked_manifest(manifest)) != manifest:
+        slots = dict(manifest.slots) if isinstance(manifest, CaptureManifest) else {}
+        if (self.manifests.setdefault(actor, self.checked_manifest(manifest)) != manifest or
+                self.slots.setdefault(actor, slots) != slots):
             raise party.RuleError("native_wipe_inventory_changed")
 
     def rebind(self, owner, binding, manifest):
@@ -328,10 +363,12 @@ class Draft:
         if binding.pawn in (member.pawn for actor, member in self.members.items() if actor != owner):
             raise party.RuleError("native_wipe_invalid_roster")
         if manifest is not None:
+            slots = dict(manifest.slots) if isinstance(manifest, CaptureManifest) else {}
             manifest = self.checked_manifest(manifest)
             if self.manifests.get(owner) != manifest:
                 self.choices.pop(owner, None)
             self.manifests[owner] = manifest
+            self.slots[owner] = slots
         self.members = MappingProxyType({**self.members, owner: binding})
 
     def discard_partition(self, owner):
@@ -496,6 +533,8 @@ class HostWipe:
                     "settled": [pawn, anchor, placements[owner][1]]}
         view = draft.view(owner)
         if view is not None:
+            if draft.slots.get(owner):
+                view["slots"] = draft.slots[owner]
             view.update(session=host.control.generation, epoch=draft.epoch, map=draft.visit[0],
                         drop=draft.rules.drop_bone_pile, lose=draft.rules.lose_slot_per_death)
             if owner in draft.plans:
@@ -870,6 +909,7 @@ class HostWipe:
 
 class GuestWipe:
     def __init__(self):
+        self.to_host = {}
         self.key = None
         self.settled_key = None
         self.travel_origin = None
@@ -932,24 +972,30 @@ class GuestWipe:
             self.recovered = self.closed = self.arrived = self.departed = False
         try:
             if not self.captured:
-                await self.command(client, key, "capture")
+                capture = await self.command(client, key, "capture")
+                slots = client.gameplay[FRAME].get("slots", {})
+                self.to_host = capture.aliases(slots) if isinstance(capture, CaptureManifest) else {}
                 self.captured = True
+            to_local = {remote: local for local, remote in self.to_host.items()}
+            local_choices = None if choices is None else sorted(to_local.get(g, g) for g in choices)
             if not self.shown:
-                chosen = "pending" if choices is None else encode_selection(choices)
+                chosen = "pending" if choices is None else encode_selection(local_choices)
                 await self.command(client, key, "show", f"{rules.keep_slots or 0}|{chosen}")
                 self.shown = True
             if choices is None or self.ack_pending:
                 await self._poll(client, key)
             digest = client.gameplay.get(FRAME, {}).get("partition")
             if not awaiting and not self.prepared and isinstance(digest, str) and PARTITION_DIGEST.fullmatch(digest):
-                plan = await self.command(client, key, "prepare", rules.argument(choices))
+                plan = await self.command(client, key, "prepare", rules.argument(local_choices))
                 if not isinstance(plan, PreparedPartition):
                     raise party.RuleError("native_wipe_guest_partition_mismatch")
                 if rules.keep_slots is None:
                     # Preserve leaves each seat's live inventory intact, so its retained GUIDs may differ.
                     valid_plan = not (choices or plan.dropped or plan.discarded or plan.bag is not None)
                 else:
-                    valid_plan = plan.digest == digest
+                    translated = PreparedPartition(*(tuple(self.to_host.get(g, g) for g in getattr(plan, name))
+                                                      for name in DISPOSITIONS))
+                    valid_plan = translated.digest == digest
                 if not valid_plan:
                     raise party.RuleError("native_wipe_guest_partition_mismatch")
                 await self._send(client, key, PREPARED, "prepared", choices)
@@ -1106,7 +1152,7 @@ class GuestWipe:
         sequence, guids = selected
         self.ack_pending = True
         try:
-            await self._send(client, key, CHOOSE, sequence, guids)
+            await self._send(client, key, CHOOSE, sequence, sorted(self.to_host.get(g, g) for g in guids))
         except ValueError as error:
             if str(error) in {"native_wipe_invalid_selection", "native_wipe_selection_refused"}:
                 await self.command(client, key, "ack", f"{sequence}|0")

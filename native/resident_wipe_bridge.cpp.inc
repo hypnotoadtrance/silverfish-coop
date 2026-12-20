@@ -684,7 +684,12 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             }
             std::string rows;
             for (const auto& item : seat->capture.items)
-                append_loot_columns(rows, {item.guid, wipe_inventory::selection_policy(item)});
+            {
+                const auto policy = wipe_inventory::selection_policy(item);
+                if (item.source == "backpack") append_loot_columns(rows, {item.guid, policy});
+                else append_loot_columns(rows, {item.guid, policy, item.source, std::to_string(item.index),
+                    item.class_path, std::to_string(item.quantity)});
+            }
             return {"captured", "-", std::move(rows)};
         }
         if (seat == seats.end()) return wipe_error("native_wipe_owner_unavailable");
