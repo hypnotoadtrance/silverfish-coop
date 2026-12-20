@@ -412,6 +412,11 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
                 return wipe_error("mutation_unverified_native_wipe_retention");
             wipe.route->rules = wipe.route->rules.after_wipe();
         }
+        // A committed wipe can tear down the guest connection before the
+        // ordinary zone notice arrives. The cover is presentation only.
+        if (guest_visit)
+            (void)guest::set_travel_cover(target.world, target.controller, target.scope, session,
+                target.visit, supplied_route->destination);
         wipe.departure_vitals = std::move(vitals);
         wipe.departure_argument = argument;
         return wipe_departure_receipt(wipe);

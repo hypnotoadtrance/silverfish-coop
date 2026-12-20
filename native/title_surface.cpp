@@ -1699,6 +1699,11 @@ U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* contr
         remove_stock_travel_cover(view);
         return nullptr;
     }
+    // The fade can also key the image tint. Render opacity alone leaves
+    // that alpha untouched after StopAllAnimations restores the first key.
+    if (opaque)
+        (void)plain_struct_set(image, STR("/Script/UMG.Image:SetColorAndOpacity"),
+            STR("InColorAndOpacity"), linear_color, Color{0.f, 0.f, 0.f, 1.f});
     return view;
 }
 
