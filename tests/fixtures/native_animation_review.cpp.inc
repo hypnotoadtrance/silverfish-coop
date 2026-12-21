@@ -39,6 +39,16 @@ namespace
             else if (step == "pistol" || step == "offhand") peer.held = avatar::Held::handgun;
             else if (step == "unarmed" || step == "rise-empty" || step.starts_with("crouch-empty")) peer.held = avatar::Held::none;
             else peer.held = avatar::Held::long_gun;
+            if (step.starts_with("binoc"))
+            {
+                peer.held = avatar::Held::optic;
+                peer.equipment = motion::binoculars;
+                if (step == "binoc-up-aim") sample.aim->pitch = 2300;
+                if (step == "binoc-scan-aim") sample.aim->yaw = quantize(rig.pawn->K2_GetActorRotation().GetYaw() + 35.);
+                if (step == "binoc-down-aim") sample.aim->pitch = -2200;
+                if (step == "binoc-walk-aim") sample.flags |= motion::moving;
+                if (step == "binoc-low-aim") sample.flags |= motion::crouched;
+            }
             peer.offhand_light = step == "offhand";
             peer.sample = sample;
             if (review_first)
@@ -56,6 +66,9 @@ namespace
             }
         }
         animate(pose, rig, peer, now);
+        if (step == "binoc-aim" && pose.lean.forward > 10.3) ++intermediate;
+        if (step == "binoc-scan-aim" && std::abs(pose.lean.roll) > 2.) ++intermediate;
+        if (step == "binoc-lower" && pose.lean.forward > .1) return;
         if (step == "lean-aim")
         {
             lean_base_seen |= pose.lean.base.has_value();
@@ -98,10 +111,14 @@ namespace
     }
 }
 
+bool pair_binoculars() { return review_step.starts_with("binoc"); }
+bool pair_lenses_settled(bool raised);
+
 std::string pair_animation(std::string_view step)
 {
     if (step == "read")
     {
+        if (pair_binoculars() && !pair_lenses_settled(review_step.ends_with("aim"))) return "missing-lenses";
         if (review_step == "lean-aim" && observed_clip.empty())
             return !lean_base_seen ? "missing-base" : !lean_setter_seen ? "missing-setter" : "missing-tilt";
         if (!observed_clip.empty() && !gaps.empty())

@@ -1,5 +1,11 @@
 # Multiplayer regression record
 
+## December 21, 2026 · Binoculars
+
+**rc-7ccc72d** adds a two-handed binocular pose for remote players. The first recording showed the lenses following the head while the hands stayed low. The revised Direct IP pair at 2474c2c passed 47 animation checks per observer, including eight binocular cases. The recording showed the two hands rising with the lenses, tracking a sideways scan and an upward look, and returning to the lowered pose. The final change guards visual cleanup during pawn teardown.
+
+The private test supplies equipment and motion cues directly to the observers. It checks the live mesh attachment, arm pose, lean and stock animation clips. It does not exercise a physical aim button over Steam. Check rapid aim reversals and equipment swaps on separate PCs. Rigs without the required arm joints retain the stock pose.
+
 ## December 20, 2026 · Recovery after exchanging items
 
 **rc-a07ec7f** follows a two-player session that stalled on the keep-items screen. The startup report did not contain the rejected selections. The native path now tries to match unique, equivalent backpack rows when internal IDs differ. The regression covers different IDs, altered payloads and ambiguous duplicates.

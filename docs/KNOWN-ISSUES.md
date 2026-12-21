@@ -4,7 +4,9 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-a07ec7f
+## Retest on rc-7ccc72d
+
+Try binoculars while standing, walking and crouching. Watch the hands as the other player sweeps their gaze sideways, looks up and switches equipment.
 
 The previous Steam playtest ended at **Lost to the Zone**. Use a disposable campaign to check recovery. [See the local regression results](MULTIPLAYER-REGRESSION.md).
 

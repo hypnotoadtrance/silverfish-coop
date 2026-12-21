@@ -358,6 +358,10 @@ async def run_crossroads(seats, shared, proof, review):
         clips = proof["observer_clips"] = {}
         await command("player-ranged-approach")
         for step, expected in (
+                ("binoc", "Rifle_Lowered_BlendSpace"), ("binoc-aim", "Rifle_Aiming_Idle"),
+                ("binoc-up-aim", "Rifle_Aiming_Idle"), ("binoc-scan-aim", "Rifle_Aiming_Idle"),
+                ("binoc-down-aim", "Rifle_Aiming_Idle"), ("binoc-walk-aim", "RifleWalk_BlendSpace"),
+                ("binoc-low-aim", "RifleCrouch_BlendSpace"), ("binoc-lower", "Rifle_Lowered_BlendSpace"),
                 ("pistol", "HandGun_Lowered_BlendSpace"), ("offhand", "HandGun_Lowered_OneHand_BlendSpace"),
                 ("unarmed", "Unarmed_Walk_Blendspace"), ("idle", "Rifle_Lowered_BlendSpace"),
                 ("walk", "Rifle_Lowered_BlendSpace"), ("run", "Rifle_Lowered_BlendSpace"),
@@ -383,7 +387,7 @@ async def run_crossroads(seats, shared, proof, review):
                 await asyncio.sleep(.8)
             review.mark("Animation / " + step)
             assert await command("anim-" + step) == ["queued", "queued"]
-            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9, "pace": 2.}.get(step, .64))
+            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9, "pace": 2., "binoc": 1.3, "binoc-aim": 1.2, "binoc-lower": 1.}.get(step, .64))
             values = clips[step] = await command("anim-read")
             for role, value in zip(both, values):
                 fields = value.split(",")
@@ -391,7 +395,7 @@ async def run_crossroads(seats, shared, proof, review):
                 if expected not in fields or (step in ("hold", "pulse") and any(
                         field != expected and "-" not in field for field in fields)):
                     issues.append(f"{role} {step} expected {expected}, got {value}")
-                if step in ("walk", "run", "crouch", "rise-empty") and stats.get("mid", 0) < 2:
+                if step in ("walk", "run", "crouch", "rise-empty", "binoc-aim", "binoc-scan-aim") and stats.get("mid", 0) < 2:
                     issues.append(f"{role} {step} missing intermediate poses {value}")
                 if step in ("rise-empty", "crouch") and stats.get("changes", 0) > 1:
                     issues.append(f"{role} extra stance change {step} {value}")

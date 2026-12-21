@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "a07ec7f2f55de09cb393c1c47a4d542f82a54ade"
+RELEASE = "7ccc72dbd35d9bf4f2c47d2c65a82bce1f88231c"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -142,6 +142,37 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
         unit = "native/interaction_input.cpp"
         files[unit] = b"#define SILVERFISH_PRIVATE_CRATE_INPUT_TIMING 1\n" + subprocess.check_output(
             ["git", "show", f"{RELEASE}:{unit}"], cwd=REPO)
+        # Exercise the real observer mesh as well as the stock clip. Override
+        # the presentation descriptor only in this isolated fixture.
+        equipment = "native/resident_avatar_equipment.cpp"
+        model = subprocess.check_output(["git", "show", f"{RELEASE}:{equipment}"], cwd=REPO).decode()
+        model = replace(model, "void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,",
+                        """bool pair_binoculars();
+bool pair_lenses_settled(bool raised)
+{
+    for (const auto& [id, view] : views)
+    {
+        const auto& lens = view.lenses;
+        auto* mesh = lens.mesh.Get();
+        const auto avatar = silverfish::resident_avatar_view::components(U::Cast<U::UWorld>(view.world.Get()), id);
+        if (mesh && avatar && lens.raised == raised && lens.covered == raised && lens.start == Clock::time_point{} &&
+            object(mesh, STR("AttachParent")) == (raised ? avatar->head_pivot : lens.grip.Get()) &&
+            reflect::flag(mesh, STR("bVisible")) == true) return true;
+    }
+    return false;
+}
+
+void equipment::sync(U::UWorld* world, const appearance::Descriptor& original,""")
+        model = replace(model, "    const resident_avatar_view::Components& avatar, bool between_samples)\n{",
+                        """    const resident_avatar_view::Components& avatar, bool between_samples)
+{
+    auto descriptor = original;
+    if (pair_binoculars())
+    {
+        descriptor.look.held_class = silverfish::resident_avatar_motion::binoculars;
+        descriptor.look.held_kind = appearance::Held::optic;
+    }""")
+        files[equipment] = model.encode()
         motion = "native/resident_avatar_motion.cpp"
         code = subprocess.check_output(["git", "show", f"{RELEASE}:{motion}"], cwd=REPO).decode()
         fixture = (REPO / "tests/fixtures/native_animation_review.cpp.inc").read_text(encoding="utf-8-sig")

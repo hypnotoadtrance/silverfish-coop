@@ -24,6 +24,8 @@ Omit `--review-video` for the normal test. With it, only the private fixture iss
 
 Build once with `--crossroads` in the builder command above. Use `--animation-pass --review-video` on the live command. Omit `--animation-pass` for the separate gameplay run with real contact, damage and weapon changes. Add `--wipe` to that gameplay run to check recovery.
 
+For the binocular sequence, compare the hand and lens positions at rest, during the raise, across the scan, looking up and down, walking, crouching and lowering. The fixture overrides the observed equipment for these steps and checks the visible mesh changes parent.
+
 The animation run feeds controlled motion samples and one-shot cues to both remote displays. The two cameras use the line between the players so each view stays centered while the other turns. Compare the **Animation** markers with `observer_clips` in the result. Each value comes from the current asset on the live animation instance. A missing clip or a held interaction playing twice fails the check. Each sample records observer updates per second, the 95th percentile interval in milliseconds, playback cursor advances per second, intermediate transition samples and asset changes. The two-second **pace** sample pauses both screenshot requests. Expect a repeated frame in the recording during that interval. Use the cursor and timing results to assess cadence. The video itself is sampled at five frames per second.
 
 At the end of the run, the guest and then the host use Interact to revive a downed teammate. Verify that the rescuer alone sees the meter, that releasing early clears it without reviving, and that a fresh five-second hold fills the bar and brings the teammate back.
