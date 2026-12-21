@@ -262,7 +262,7 @@ namespace
         std::optional<LeanBase> base;
         U::FWeakObjectPtr mesh;
         double roll{};
-        double stance{}, peer_forward{};
+        double stance{}, forward{}, forward_speed{};
     };
 
     struct Gesture
@@ -666,7 +666,11 @@ namespace
     {
         auto& lean = pose.lean;
         // The camera can roll farther than the whole body without lifting a foot.
-        const double target = std::clamp(state.lean / 100., -16., 16.);
+        // The face leads a scan. Bank toward the turn and settle at the
+        // normal lean angle once the player's gaze stops moving.
+        const double turn = peering && state.aim && pose.angles && elapsed < .25 ?
+            std::remainder(state.aim->yaw / 100. - (*pose.angles)[1], 360.) : 0.;
+        const double target = std::clamp(state.lean / 100. + std::clamp(turn * .65, -8., 8.), -16., 16.);
         const bool shifting = pose.stance > 0. && pose.stance < 1.;
         if (!peering && !shifting && target == 0. && lean.roll == 0. && !lean.base) return;
         if (!lean.base) lean.base = lean_base(rig);
@@ -677,16 +681,34 @@ namespace
         auto* mesh = read(player.skin, rig.body);
         // Tip the private body toward the lenses about the feet. Let the head
         // keep following the observer's smoothed view, including when crouched.
-        const double goal = !peering ? 0. : (state.flags & motion::moving) ? 2. : 5.5 - 2. * pose.stance;
-        double forward = goal + (lean.peer_forward - goal) * std::exp(-interval / .105);
-        if (std::abs(forward - goal) < .02) forward = goal;
-        if (forward == lean.peer_forward && roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
-        if (!write_lean(rig.body, *lean.base, roll, pose.stance, forward)) return;
+        const double pitch = state.aim ? std::clamp(state.aim->pitch / 100., -40., 40.) : 0.;
+        const double goal = peering ? (10. - .20 * pitch) * (1. - .35 * pose.stance) *
+            ((state.flags & motion::moving) ? .55 : 1.) : 0.;
+        if (lean.forward != goal || lean.forward_speed != 0.)
+        {
+            // Exact damped step. Peak just as the lenses reach the eyes.
+            // Retain velocity on a reversal without restarting a timer.
+            constexpr double decay = 9., frequency = 12.;
+            const double offset = lean.forward - goal;
+            const double sine = std::sin(frequency * interval) / frequency;
+            const double cosine = std::cos(frequency * interval);
+            const double falloff = std::exp(-decay * interval);
+            const double next = goal + falloff * (offset * cosine + (lean.forward_speed + decay * offset) * sine);
+            lean.forward_speed = falloff * (lean.forward_speed * cosine -
+                (decay * lean.forward_speed + (decay * decay + frequency * frequency) * offset) * sine);
+            if (elapsed >= .25 || (std::abs(next - goal) < .03 && std::abs(lean.forward_speed) < .5))
+            {
+                lean.forward = goal;
+                lean.forward_speed = 0.;
+            }
+            else lean.forward = next;
+        }
+        else if (roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
+        if (!write_lean(rig.body, *lean.base, roll, pose.stance, lean.forward)) return;
         lean.mesh = mesh;
         lean.roll = roll;
         lean.stance = pose.stance;
-        lean.peer_forward = forward;
-        if (forward == 0. && roll == 0. && !shifting) lean = {};
+        if (lean.forward == 0. && roll == 0. && !shifting) lean = {};
     }
 
     bool absolute(U::UObject* head, bool enabled)
