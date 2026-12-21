@@ -510,7 +510,7 @@ namespace
         return exterior->component;
     }
 
-    Nodes authored_model(U::UClass* type)
+    Nodes authored_model(U::UClass* type, bool binoculars)
     {
         auto nodes = authored_nodes(type, reflect::find<U::UClass>(equipment_class));
         const auto rig_name = literal(STR("Wep_Skeli"));
@@ -542,7 +542,13 @@ namespace
             if (ancestry.empty()) continue;
             auto* hidden = property<U::FBoolProperty>(node.component, STR("bHiddenInGame"));
             auto* visible = property<U::FBoolProperty>(node.component, STR("bVisible"));
-            if (!hidden || !visible || !visible->GetPropertyValueInContainer(node.component) ||
+            if (binoculars)
+            {
+                // The first-person viewport can hide this mesh while zoomed.
+                auto* asset = !node.skeletal ? object(node.component, STR("StaticMesh")) : nullptr;
+                if (!asset || asset->GetFName() != literal(STR("SM_Item_Binoculars_01"))) continue;
+            }
+            else if (!hidden || !visible || !visible->GetPropertyValueInContainer(node.component) ||
                 (hidden->GetPropertyValueInContainer(node.component) && node.socket != melee_socket)) continue;
             node.visible = true;
             for (auto* ancestor : ancestry) ancestor->needed = true;
@@ -618,6 +624,14 @@ namespace
             Clock::time_point fired;
             double recovery{};
         } recoil;
+        struct Lenses
+        {
+            U::FWeakObjectPtr mesh, grip;
+            U::FName socket{};
+            Pose rest{}, origin{};
+            Clock::time_point start{};
+            bool raised{};
+        } lenses;
         Pose weapon_rest;
         std::optional<Vector> sight;
         Clock::time_point sight_start{};
@@ -718,6 +732,47 @@ namespace
         return move(rig, rendered);
     }
 
+    // Transfer only the observer's display mesh. Keep its world pose across
+    // the socket change, including if aim reverses partway through the arc.
+    bool look_through(View::Lenses& lens, U::AActor* pawn, U::UObject* head, bool raise, Clock::time_point now)
+    {
+        auto* mesh = lens.mesh.Get();
+        auto* grip = lens.grip.Get();
+        if (!reflect::live(mesh) || !reflect::live(grip) || reflect::owner(mesh) != pawn) return false;
+        raise = raise && reflect::live(head) && reflect::owner(head) == pawn;
+        auto* parent = raise ? head : grip;
+        ComponentMount mount{pawn, parent};
+        mount.component = mesh;
+        if (raise != lens.raised || !mount.attached_current())
+        {
+            const auto socket = raise ? U::FName{} : lens.socket;
+            Call link{mesh, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
+            if (!mount.current() || !link.reference(STR("Parent"), parent) || !link.fname(STR("SocketName"), socket) ||
+                !link.byte(STR("LocationRule"), 1) || !link.byte(STR("RotationRule"), 1) ||
+                !link.byte(STR("ScaleRule"), 0) || !link.boolean(STR("bWeldSimulatedBodies"), false) ||
+                !link.bool_result() || !mount.attached_current()) return false;
+            const auto relative = template_pose(mesh);
+            if (!relative) return false;
+            lens.origin = *relative;
+            lens.raised = raise;
+            lens.start = now;
+        }
+        if (lens.start == Clock::time_point{}) return true;
+        const double t = std::clamp(std::chrono::duration<double>(now - lens.start).count() /
+            (raise ? .30 : .24), 0., 1.);
+        const double blend = t * t * (3. - 2. * t);
+        // Stock binocular Aim_Arrow to mesh origin in centimetres.
+        Pose target = raise ? Pose{{34.76, 0., -5.63}, {}, lens.rest.scale} : lens.rest;
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            target.location[i] = std::lerp(lens.origin.location[i], target.location[i], blend);
+            target.rotation[i] = lens.origin.rotation[i] +
+                blend * std::remainder(target.rotation[i] - lens.origin.rotation[i], 360.);
+        }
+        if (t >= 1.) lens.start = {};
+        return move(mesh, target, &mount);
+    }
+
     // A short hand-space arc for guns with no third-person equip sequence.
     // Never move the stock actor or its collision. The last draw frame is the
     // exact authored socket transform, even after a long frame.
@@ -797,6 +852,7 @@ namespace
         // restoring visibility or changing animation ticks on that pawn.
         view.cycle = {};
         view.weapon_rig.Reset();
+        view.lenses = {};
         view.sight.reset();
         view.sight_start = {};
         view.recoil = {};
@@ -874,7 +930,9 @@ namespace
     {
         auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
         auto* body = view.body.Get();
-        auto nodes = authored_model(type);
+        const bool binoculars = view.stance == appearance::Held::optic &&
+            view.held == silverfish::resident_avatar_motion::binoculars;
+        auto nodes = authored_model(type, binoculars);
         if (nodes.empty()) return false;
         const auto rig_name = literal(STR("Wep_Skeli"));
         const auto melee_socket = literal(STR("Melee_Socket"));
@@ -919,6 +977,13 @@ namespace
             {
                 view.weapon_rig = component;
                 view.weapon_rest = *pose;
+            }
+            if (node.visible && binoculars && !node.skeletal)
+            {
+                view.lenses.mesh = component;
+                view.lenses.grip = parent;
+                view.lenses.socket = node.socket;
+                view.lenses.rest = *pose;
             }
             if (node.visible) visible.push_back(model_mount);
             return mounted[index] = component;
@@ -1112,6 +1177,13 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.stance = descriptor.look.held_kind;
     }
     const auto now = Clock::now();
+    if (view.lenses.mesh.Get() && !look_through(view.lenses, avatar.pawn, avatar.head_pivot,
+        silverfish::resident_avatar_motion::sight_line(world, descriptor.visit, descriptor.player_id).has_value(), now))
+    {
+        retire(view);
+        view.next_check = now + std::chrono::milliseconds(500);
+        return;
+    }
     // A live component can lose its mount before the periodic equipment check.
     if ((view.cycle.length || view.recoil.recovery > 0.) &&
         !weapon_mounted(view, view.weapon_rig.Get(), avatar.pawn))

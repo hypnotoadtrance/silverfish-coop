@@ -262,7 +262,7 @@ namespace
         std::optional<LeanBase> base;
         U::FWeakObjectPtr mesh;
         double roll{};
-        double stance{};
+        double stance{}, peer_forward{};
     };
 
     struct Gesture
@@ -619,19 +619,19 @@ namespace
         return LeanBase{*location, *scale, *stock_offset, *anchor_scale, quaternion(*rotation), basis};
     }
 
-    bool write_lean(U::UObject* body, const LeanBase& base, double roll, double stance)
+    bool write_lean(U::UObject* body, const LeanBase& base, double roll, double stance, double forward = 0.)
     {
         if (!body_writer.ready()) body_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetRelativeTransform"), true);
         if (!body_writer.ready()) return false;
         auto location = base.location;
         auto rotation = base.rotation;
-        if (stance > 0. && stance < 1.)
+        if (forward || (stance > 0. && stance < 1.))
         {
             // The stock standing and kneeling clips are separate assets. Shift
             // weight forward over the feet through the handoff, then settle
             // back to the authored pose. Only the private mesh rotates.
             const double shift = 4. * stance * (1. - stance);
-            const auto pitch = quaternion({-3.5 * shift * shift, 0., 0.});
+            const auto pitch = quaternion({-3.5 * shift * shift - forward, 0., 0.});
             rotation = multiply(multiply(multiply(conjugate(base.stock_rotation), pitch),
                 base.stock_rotation), rotation);
         }
@@ -662,25 +662,31 @@ namespace
         pose.lean = {};
     }
 
-    void lean_body(Pose& pose, const view::Components& rig, const motion::Sample& state, double elapsed)
+    void lean_body(Pose& pose, const view::Components& rig, const motion::Sample& state, double elapsed, bool peering)
     {
         auto& lean = pose.lean;
         // The camera can roll farther than the whole body without lifting a foot.
         const double target = std::clamp(state.lean / 100., -16., 16.);
         const bool shifting = pose.stance > 0. && pose.stance < 1.;
-        if (!shifting && target == 0. && lean.roll == 0. && !lean.base) return;
+        if (!peering && !shifting && target == 0. && lean.roll == 0. && !lean.base) return;
         if (!lean.base) lean.base = lean_base(rig);
         if (!lean.base) return;
         const double interval = std::clamp(elapsed, 0., .25);
         double roll = target + (lean.roll - target) * std::exp(-interval / .075);
         if (std::abs(roll - target) < .05) roll = target;
         auto* mesh = read(player.skin, rig.body);
-        if (roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
-        if (!write_lean(rig.body, *lean.base, roll, pose.stance)) return;
+        // Tip the private body toward the lenses about the feet. Let the head
+        // keep following the observer's smoothed view, including when crouched.
+        const double goal = !peering ? 0. : (state.flags & motion::moving) ? 2. : 5.5 - 2. * pose.stance;
+        double forward = goal + (lean.peer_forward - goal) * std::exp(-interval / .105);
+        if (std::abs(forward - goal) < .02) forward = goal;
+        if (forward == lean.peer_forward && roll == lean.roll && lean.stance == pose.stance && lean.mesh.Get() == mesh) return;
+        if (!write_lean(rig.body, *lean.base, roll, pose.stance, forward)) return;
         lean.mesh = mesh;
         lean.roll = roll;
         lean.stance = pose.stance;
-        if (roll == 0. && !shifting) lean = {};
+        lean.peer_forward = forward;
+        if (forward == 0. && roll == 0. && !shifting) lean = {};
     }
 
     bool absolute(U::UObject* head, bool enabled)
@@ -865,10 +871,13 @@ namespace
         }
         else
         {
-            lean_body(pose, rig, *state, elapsed);
+            lean_body(pose, rig, *state, elapsed, peer.equipment == motion::binoculars &&
+                peer.held == avatar::Held::optic && pose.aiming && movement == motion::grounded && !pose.active);
             aim_head(pose, rig, state->aim, elapsed);
         }
-        const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::prone} : desired(*state, peer.held, peer.offhand_light &&
+        const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::prone} : desired(*state,
+            peer.held == avatar::Held::optic && peer.equipment == motion::binoculars ? avatar::Held::long_gun : peer.held,
+            peer.offhand_light &&
             !playing.missing[static_cast<std::size_t>(Clip::handgun_one_hand)]);
         if (!requested)
         {

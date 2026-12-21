@@ -13,6 +13,8 @@ namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::resident_avatar_motion
 {
+    inline constexpr std::string_view binoculars = "/Game/Classes/Equipment/Eqp_Binoculars.Eqp_Binoculars_C";
+
     enum Flag : std::uint8_t
     {
         moving = 1, sprinting = 2, aiming = 4, crouched = 8,
