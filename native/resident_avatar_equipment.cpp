@@ -968,6 +968,7 @@ namespace
             auto* rig = view.weapon_rig.Get();
             if (reflect::live(rig) && rig->GetOuterPrivate() == pawn && reflect::owner(rig) == pawn)
                 stop_weapon_cycle(rig, view.cycle);
+            release_grip(view);
             release_masks(view, switching);
             extinguish(pawn, view.lighter);
             retire_flashlight(pawn, view.held_light);
@@ -980,7 +981,6 @@ namespace
         // restoring visibility or changing animation ticks on that pawn.
         view.cycle = {};
         view.weapon_rig.Reset();
-        release_grip(view);
         view.lenses = {};
         view.sight.reset();
         view.sight_start = {};
