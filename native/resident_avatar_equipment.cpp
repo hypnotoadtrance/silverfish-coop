@@ -338,7 +338,7 @@ namespace
         return component;
     }
 
-    bool mesh_asset(const ComponentMount& mount, U::UObject* template_mesh, bool skeletal)
+    bool mesh_asset(const ComponentMount& mount, U::UObject* template_mesh, bool skeletal, bool poseable = false)
     {
         if (!mount.attached_current()) return false;
         auto* component = mount.component.Get();
@@ -356,7 +356,13 @@ namespace
         {
             if (material) materials.emplace_back(index, material);
         });
-        if (skeletal)
+        if (poseable)
+        {
+            Call set{component, STR("/Script/Engine.SkinnedMeshComponent:SetSkinnedAssetAndUpdate"), 2};
+            if (!set.reference(STR("NewMesh"), asset) || !set.boolean(STR("bReinitPose"), true) ||
+                !set.run() || !asset_current()) return false;
+        }
+        else if (skeletal)
         {
             Call set{component, STR("/Script/Engine.SkeletalMeshComponent:SetSkeletalMeshAsset"), 1};
             if (!set.reference(STR("NewMesh"), asset) || !set.run() || !asset_current() ||
@@ -626,11 +632,11 @@ namespace
         } recoil;
         struct Lenses
         {
-            U::FWeakObjectPtr mesh, grip;
+            U::FWeakObjectPtr mesh, grip, pose;
             U::FName socket{};
             Pose rest{}, origin{};
             Clock::time_point start{};
-            bool raised{};
+            bool raised{}, covered{}, unsupported{};
         } lenses;
         Pose weapon_rest;
         std::optional<Vector> sight;
@@ -732,6 +738,127 @@ namespace
         return move(rig, rendered);
     }
 
+    // Repose only a private visual copy of the current animation. The live
+    // skeletal mesh remains the animation source, including for gait and sockets.
+    void release_grip(View& view)
+    {
+        auto& lens = view.lenses;
+        auto* body = view.body.Get();
+        auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
+        if (lens.covered && reflect::live(body) && reflect::owner(body) == pawn)
+            reflect::set_visible(body, true);
+        lens.covered = false;
+        if (auto* copy = lens.pose.Get()) retire_component(copy, pawn);
+        lens.pose.Reset();
+    }
+
+    namespace arms
+    {
+        using V = U::FVector::As500Plus;
+        using Q = U::FQuat::As500Plus;
+        V plus(V a, V b) { return {a.X+b.X,a.Y+b.Y,a.Z+b.Z}; }
+        V minus(V a, V b) { return {a.X-b.X,a.Y-b.Y,a.Z-b.Z}; }
+        V scale(V a, double k) { return {a.X*k,a.Y*k,a.Z*k}; }
+        double dot(V a, V b) { return a.X*b.X+a.Y*b.Y+a.Z*b.Z; }
+        double length(V v) { return std::sqrt(dot(v,v)); }
+        V cross(V a, V b) { return {a.Y*b.Z-a.Z*b.Y,a.Z*b.X-a.X*b.Z,a.X*b.Y-a.Y*b.X}; }
+        V rotate(Q q, V v)
+        {
+            V xyz{q.X,q.Y,q.Z};
+            return plus(v,scale(cross(xyz,plus(cross(xyz,v),scale(v,q.W))),2.));
+        }
+
+        bool point(Q& q, V a, V b)
+        {
+            // Swing the bone's authored axis onto the new segment, preserving twist.
+            const auto axis = cross(a,b);
+            const auto w = length(a)*length(b) + dot(a,b);
+            const double norm = std::sqrt(dot(axis,axis)+w*w);
+            if (!(norm > 1.e-6 && norm < 1.e5)) return false;
+            const V old{q.X,q.Y,q.Z};
+            const auto xyz = scale(plus(plus(scale(old,w),scale(axis,q.W)),cross(axis,old)),1./norm);
+            q = Q{xyz.X,xyz.Y,xyz.Z,(w*q.W-dot(axis,old))/norm};
+            return true;
+        }
+
+        bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend)
+        {
+            const auto upper = literal(left ? STR("LeftArm") : STR("RightArm"));
+            const auto lower = literal(left ? STR("LeftForeArm") : STR("RightForeArm"));
+            const auto wrist = literal(left ? STR("LeftHand") : STR("RightHand"));
+            auto read = [&](U::FName bone) -> std::optional<Transform> {
+                Call get{body, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
+                if (bone.IsNone() || !get.fname(STR("InSocketName"), bone) || !get.byte(STR("TransformSpace"), 0)) return {};
+                return get.structure_result<Transform>(transform_struct);
+            };
+            auto a = read(upper), b = read(lower), c = read(wrist);
+            if (!a || !b || !c) return false;
+            const auto arm = minus(b->Translation,a->Translation);
+            const auto forearm = minus(c->Translation,b->Translation);
+            const double u = length(arm), v = length(forearm);
+            if (!(u > 8 && u < 60 && v > 8 && v < 60)) return false;
+            const double side = left ? -1. : 1.;
+            const auto handle = plus(face.Translation, rotate(face.Rotation,{23.,side*11.,-4.}));
+            const auto target = plus(c->Translation,scale(minus(handle,c->Translation),blend));
+            const auto reach = minus(target,a->Translation);
+            const double d = length(reach);
+            if (!(d > .01 && d < 150.)) return false;
+            const auto direction = scale(reach,1./d);
+            const double radius = std::clamp(d,std::abs(u-v)+.05,u+v-.05);
+            // Bend outward and down, avoiding an elbow flip as the gaze passes level.
+            const auto pole = plus(scale(arm,1.-blend),scale(rotate(face.Rotation,{0.,side*.8,-1.}),u*blend));
+            const auto bend = minus(pole,scale(direction,dot(direction,pole)));
+            if (length(bend) < .01) return false;
+            const double along = (u*u-v*v+radius*radius)/(2.*radius);
+            const auto elbow = plus(scale(direction,along),scale(bend,std::sqrt(std::max(0.,u*u-along*along))/length(bend)));
+            if (!point(a->Rotation,arm,elbow) || !point(b->Rotation,forearm,minus(scale(direction,radius),elbow))) return false;
+            b->Translation = plus(a->Translation,elbow);
+            auto set = [&](U::FName name, const Transform& bone) {
+                Call write{copy, STR("/Script/Engine.PoseableMeshComponent:SetBoneTransformByName"), 3};
+                return write.fname(STR("BoneName"), name) && write.structure(STR("InTransform"),transform_struct,bone) &&
+                    write.byte(STR("BoneSpace"),0) && write.run();
+            };
+            return set(upper,*a) && set(lower,*b);
+        }
+    }
+
+    bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head, Clock::time_point now)
+    {
+        auto& lens = view.lenses;
+        auto* body = view.body.Get();
+        if (!reflect::live(body) || !reflect::live(head)) return false;
+        const double t = lens.start == Clock::time_point{} ? 1. :
+            std::clamp(std::chrono::duration<double>(now - lens.start).count()/(lens.raised ? .30 : .24),0.,1.);
+        const double ease = t*t*(3.-2.*t);
+        const double blend = lens.raised ? ease : 1.-ease;
+        if (blend <= .001) return false;
+        ComponentMount mount{pawn,body};
+        auto* copy = lens.pose.Get();
+        if (!copy)
+        {
+            if (reflect::flag(body, STR("bVisible")) != true) return false;
+            copy = add_component(pawn,body,{},STR("/Script/Engine.PoseableMeshComponent"),true);
+            if (!copy) return false;
+            lens.pose = copy;
+            mount.component = copy;
+            Call tick{copy,STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"),1};
+            if (!mesh_asset(mount,body,true,true) || !tick.boolean(STR("bEnabled"),true) || !tick.run()) return false;
+        }
+        mount.component = copy;
+        if (!mount.attached_current() || object(copy,STR("SkinnedAsset")) != object(body,STR("SkinnedAsset"))) return false;
+        Call pose{copy,STR("/Script/Engine.PoseableMeshComponent:CopyPoseFromSkeletalComponent"),1};
+        Call origin{head,STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"),1};
+        const auto face = origin.structure_result<Transform>(transform_struct);
+        if (!face || !pose.reference(STR("InComponentToCopy"),body) || !pose.run() ||
+            !arms::solve(body,copy,*face,true,blend) || !arms::solve(body,copy,*face,false,blend)) return false;
+        if (!lens.covered)
+        {
+            if (!reflect::set_visible(copy,true) || !reflect::set_visible(body,false)) return false;
+            lens.covered = true;
+        }
+        return true;
+    }
+
     // Transfer only the observer's display mesh. Keep its world pose across
     // the socket change, including if aim reverses partway through the arc.
     bool look_through(View::Lenses& lens, U::AActor* pawn, U::UObject* head, bool raise, Clock::time_point now)
@@ -755,14 +882,15 @@ namespace
             if (!relative) return false;
             lens.origin = *relative;
             lens.raised = raise;
+            lens.unsupported = false;
             lens.start = now;
         }
         if (lens.start == Clock::time_point{}) return true;
         const double t = std::clamp(std::chrono::duration<double>(now - lens.start).count() /
             (raise ? .30 : .24), 0., 1.);
         const double blend = t * t * (3. - 2. * t);
-        // Stock binocular Aim_Arrow to mesh origin in centimetres.
-        Pose target = raise ? Pose{{34.76, 0., -5.63}, {}, lens.rest.scale} : lens.rest;
+        // Keep the eyepieces just ahead of the third-person face.
+        Pose target = raise ? Pose{{29., 0., 0.}, {}, lens.rest.scale} : lens.rest;
         for (std::size_t i = 0; i < 3; ++i)
         {
             target.location[i] = std::lerp(lens.origin.location[i], target.location[i], blend);
@@ -852,6 +980,7 @@ namespace
         // restoring visibility or changing animation ticks on that pawn.
         view.cycle = {};
         view.weapon_rig.Reset();
+        release_grip(view);
         view.lenses = {};
         view.sight.reset();
         view.sight_start = {};
@@ -1183,6 +1312,13 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         retire(view);
         view.next_check = now + std::chrono::milliseconds(500);
         return;
+    }
+    auto& lens = view.lenses;
+    if (lens.mesh.Get() && avatar.owns_body && !lens.unsupported && (lens.raised || lens.covered) &&
+        !grip_lenses(view, avatar.pawn, avatar.head_pivot, now))
+    {
+        lens.unsupported = lens.raised && now != lens.start;
+        release_grip(view);
     }
     // A live component can lose its mount before the periodic equipment check.
     if ((view.cycle.length || view.recoil.recovery > 0.) &&
