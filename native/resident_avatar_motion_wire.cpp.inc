@@ -98,7 +98,8 @@
             records[size++] = {peer.player_id, peer.look.held_kind,
                 sample == samples.end() ? std::nullopt : std::optional{sample->value},
                 peer.look.flashlight.offhand != 0, member == party.end() ? -1 : member->percent,
-                member != party.end() && member->downed, peer.look.held_class};
+                member != party.end() && member->downed, peer.look.held_class,
+                avatar_equipment::taking_bite(world, visit, peer.player_id)};
         }
         avatar_motion::sync(world, session, visit, std::span{records}.first(size));
     }

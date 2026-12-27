@@ -620,6 +620,14 @@ namespace
 
     #include "resident_avatar_weapon_cycle.inc"
 
+    // Only ever placed over an owned remote display mesh. The underlying
+    // character keeps evaluating its normal gait and stance throughout.
+    struct ArmPose
+    {
+        U::FWeakObjectPtr pose;
+        bool covered{};
+    };
+
     struct View
     {
         U::FWeakObjectPtr world, pawn, body, stock_actor, weapon_rig;
@@ -630,14 +638,14 @@ namespace
             Clock::time_point fired;
             double recovery{};
         } recoil;
-        struct Lenses
+        struct Lenses : ArmPose
         {
-            U::FWeakObjectPtr mesh, grip, pose;
+            U::FWeakObjectPtr mesh, grip;
             U::FName socket{};
             Pose rest{}, origin{};
             Clock::time_point start{};
             double grip_origin{}, grip_weight{};
-            bool raised{}, covered{}, unsupported{};
+            bool raised{}, unsupported{};
         } lenses;
         Pose weapon_rest, sight_origin;
         std::optional<Vector> sight;
@@ -807,16 +815,18 @@ namespace
 
     // Repose only a private visual copy of the current animation. The live
     // skeletal mesh remains the animation source, including for gait and sockets.
+    void release_pose(ArmPose& layer, U::AActor* pawn, U::UObject* body)
+    {
+        if (layer.covered && reflect::live(body) && reflect::owner(body) == pawn)
+            reflect::set_visible(body, true);
+        layer.covered = false;
+        if (auto* copy = layer.pose.Get()) retire_component(copy, pawn);
+        layer.pose.Reset();
+    }
+
     void release_grip(View& view)
     {
-        auto& lens = view.lenses;
-        auto* body = view.body.Get();
-        auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
-        if (lens.covered && reflect::live(body) && reflect::owner(body) == pawn)
-            reflect::set_visible(body, true);
-        lens.covered = false;
-        if (auto* copy = lens.pose.Get()) retire_component(copy, pawn);
-        lens.pose.Reset();
+        release_pose(view.lenses, U::Cast<U::AActor>(view.pawn.Get()), view.body.Get());
     }
 
     namespace arms
@@ -848,7 +858,7 @@ namespace
             return true;
         }
 
-        bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend)
+        bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend, V offset)
         {
             const auto upper = literal(left ? STR("LeftArm") : STR("RightArm"));
             const auto lower = literal(left ? STR("LeftForeArm") : STR("RightForeArm"));
@@ -865,7 +875,7 @@ namespace
             const double u = length(arm), v = length(forearm);
             if (!(u > 8 && u < 60 && v > 8 && v < 60)) return false;
             const double side = left ? -1. : 1.;
-            const auto handle = plus(face.Translation, rotate(face.Rotation,{23.,side*11.,-4.}));
+            const auto handle = plus(face.Translation, rotate(face.Rotation,offset));
             const auto target = plus(c->Translation,scale(minus(handle,c->Translation),blend));
             const auto reach = minus(target,a->Translation);
             const double d = length(reach);
@@ -889,21 +899,17 @@ namespace
         }
     }
 
-    bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head)
+    bool guide_hands(ArmPose& layer, U::AActor* pawn, U::UObject* body, const Transform& face,
+        double blend, arms::V right, std::optional<arms::V> left)
     {
-        auto& lens = view.lenses;
-        auto* body = view.body.Get();
-        if (!reflect::live(body) || !reflect::live(head)) return false;
-        const double blend = lens.grip_weight;
-        if (blend <= .001) return lens.raised;
         ComponentMount mount{pawn,body};
-        auto* copy = lens.pose.Get();
+        auto* copy = layer.pose.Get();
         if (!copy)
         {
             if (reflect::flag(body, STR("bVisible")) != true) return false;
             copy = add_component(pawn,body,{},STR("/Script/Engine.PoseableMeshComponent"),true);
             if (!copy) return false;
-            lens.pose = copy;
+            layer.pose = copy;
             mount.component = copy;
             Call tick{copy,STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"),1};
             if (!mesh_asset(mount,body,true,true) || !tick.boolean(STR("bEnabled"),true) || !tick.run()) return false;
@@ -911,16 +917,27 @@ namespace
         mount.component = copy;
         if (!mount.attached_current() || object(copy,STR("SkinnedAsset")) != object(body,STR("SkinnedAsset"))) return false;
         Call pose{copy,STR("/Script/Engine.PoseableMeshComponent:CopyPoseFromSkeletalComponent"),1};
-        Call origin{head,STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"),1};
-        const auto face = origin.structure_result<Transform>(transform_struct);
-        if (!face || !pose.reference(STR("InComponentToCopy"),body) || !pose.run() ||
-            !arms::solve(body,copy,*face,true,blend) || !arms::solve(body,copy,*face,false,blend)) return false;
-        if (!lens.covered)
+        if (!pose.reference(STR("InComponentToCopy"),body) || !pose.run() ||
+            (left && !arms::solve(body,copy,face,true,blend,*left)) ||
+            !arms::solve(body,copy,face,false,blend,right)) return false;
+        if (!layer.covered)
         {
             if (!reflect::set_visible(copy,true) || !reflect::set_visible(body,false)) return false;
-            lens.covered = true;
+            layer.covered = true;
         }
         return true;
+    }
+
+    bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head)
+    {
+        auto& lens = view.lenses;
+        auto* body = view.body.Get();
+        if (!reflect::live(body) || !reflect::live(head)) return false;
+        const double blend = lens.grip_weight;
+        if (blend <= .001) return lens.raised;
+        Call origin{head,STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"),1};
+        const auto face = origin.structure_result<Transform>(transform_struct);
+        return face && guide_hands(lens, pawn, body, *face, blend, {23.,11.,-4.}, arms::V{23.,-11.,-4.});
     }
 
     // Transfer only the observer's display mesh. Keep its world pose across
@@ -1663,6 +1680,13 @@ void equipment::advance_local_consumable(U::UWorld* world)
     }
 }
 
+bool equipment::taking_bite(U::UWorld* world, std::string_view visit, std::int32_t id)
+{
+    const auto slot = std::ranges::find(consumables, id, &UseProp::player_id);
+    return slot != consumables.end() && slot->oral && slot->world.Get() == world &&
+        slot->visit == visit && slot->prop.Get();
+}
+
 unsigned equipment::play_consumable(U::UWorld* world, U::UObject* listener, std::string_view visit,
     std::int32_t player_id, std::string_view item, const Vector& location)
 {
@@ -1680,7 +1704,11 @@ unsigned equipment::play_consumable(U::UWorld* world, U::UObject* listener, std:
     {
         result |= use_visual;
         const auto slot = std::ranges::find(consumables, player_id, &UseProp::player_id);
-        if (slot != consumables.end()) seconds = std::min(slot->duration + .8, 4.);
+        if (slot != consumables.end())
+        {
+            if (slot->oral) return result;
+            seconds = std::min(slot->duration + .8, 4.);
+        }
     }
     silverfish::resident_avatar_motion::signal(world, visit, player_id,
         silverfish::resident_avatar_motion::Action::use, seconds);

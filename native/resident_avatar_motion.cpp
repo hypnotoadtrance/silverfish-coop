@@ -939,7 +939,7 @@ namespace
         pose.incapacitated = down;
         pose.aiming = state && state->aim && (state->flags & motion::aiming) && !(state->flags & motion::sprinting);
         const int movement = state ? (state->flags & motion::mode_mask) : 0;
-        pose.stowed = down || movement == motion::climbing || movement == motion::swimming;
+        pose.stowed = down || peer.eating || movement == motion::climbing || movement == motion::swimming;
         if (peer.health >= 0) pose.health = peer.health;
         if (!state || reflect::flag(rig.pawn, STR("Dead")) != false)
         {
@@ -969,10 +969,11 @@ namespace
         else
         {
             lean_body(pose, rig, *state, elapsed, peer.equipment == motion::binoculars &&
-                peer.held == avatar::Held::optic && pose.aiming && movement == motion::grounded && !pose.active, now);
+                !peer.eating && peer.held == avatar::Held::optic && pose.aiming && movement == motion::grounded && !pose.active, now);
             aim_head(pose, rig, state->aim, elapsed);
         }
         const auto requested = down ? std::optional{state->flags & motion::moving ? Clip::crawl : Clip::prone} : desired(*state,
+            peer.eating ? avatar::Held::none :
             peer.held == avatar::Held::optic && peer.equipment == motion::binoculars ? avatar::Held::long_gun : peer.held,
             peer.offhand_light &&
             !playing.missing[static_cast<std::size_t>(Clip::handgun_one_hand)]);

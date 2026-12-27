@@ -49,6 +49,7 @@ namespace silverfish::resident_avatar_motion
         int health{-1};
         bool incapacitated{};
         std::string_view equipment;
+        bool eating{};
     };
 
     // The current qualified ordinary host or guest census supplies the local

@@ -117,7 +117,9 @@
         Clock::time_point start;
         std::vector<U::FWeakObjectPtr> hidden;
         U::FWeakObjectPtr hidden_mount;
-        bool oral{};
+        bool oral{}, unsupported{};
+        ArmPose layer;
+        arms::V mesh_center{};
     };
 
     thread_local std::array<UseProp, 4> consumables;
@@ -132,6 +134,7 @@
         auto* world = U::Cast<U::UWorld>(use.world.Get());
         if (reflect::live(world) && reflect::live_actor(pawn, world))
         {
+            release_pose(use.layer, pawn, use.body.Get());
             if (auto* prop = use.prop.Get()) retire_component(prop, pawn);
             for (auto& weak : use.hidden)
                 if (auto* piece = weak.Get(); reflect::owner(piece) == pawn)
@@ -176,48 +179,41 @@
             auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
             auto* body = use.body.Get();
             if (!pawn || !body || reflect::owner(body) != pawn) return false;
-            const auto socket = [&](const U::TCHAR* name) -> std::optional<Vector> {
-                Call query{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
-                const auto joint = literal(name);
-                if (joint.IsNone() || !has_socket(body, joint) ||
-                    !query.fname(STR("InSocketName"), joint)) return {};
-                return query.structure_result<Vector>(vector_struct);
-            };
-            if (use.oral)
+            if (use.oral && !use.unsupported && lift > .001)
             {
-                // Use the same animated face frame as the binoculars so the
-                // bite stays in front of the snout while looking or leaning.
-                const auto hand = socket(STR("Weapon_Socket01"));
-                std::optional<Vector> target;
-                if (reflect::live(head_pivot) && reflect::owner(head_pivot) == pawn &&
-                    object(head_pivot, STR("AttachParent")) == body)
+                if (!reflect::live(head_pivot) || reflect::owner(head_pivot) != pawn ||
+                    object(head_pivot, STR("AttachParent")) != body) return false;
+                Call origin{head_pivot, STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"), 1};
+                const auto face = origin.structure_result<Transform>(transform_struct);
+                // The stock gun-handling sequence moves both hands past the
+                // eyes. Keep the walking pose and raise just the eating hand.
+                if (face && guide_hands(use.layer, pawn, body, *face, lift, {19., 10., -18.}, {}))
                 {
-                    Call origin{head_pivot, STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"), 1};
-                    if (const auto face = origin.structure_result<Transform>(transform_struct))
-                    {
-                        const auto point = arms::plus(face->Translation, arms::rotate(face->Rotation, {24., 0., 4.}));
-                        target = Vector{point.X, point.Y, point.Z};
-                    }
-                }
-                if (!target)
-                {
-                    const auto neck = socket(STR("HeadSocket"));
-                    const auto yaw = pawn->K2_GetActorRotation().GetYaw() * .017453292519943295;
-                    if (neck && std::isfinite(yaw))
-                        target = Vector{(*neck)[0] + 24. * std::cos(yaw), (*neck)[1] + 24. * std::sin(yaw),
-                            (*neck)[2] + 4.};
-                }
-                if (hand && target && use_coordinates(*hand, 1e7) && use_coordinates(*target, 1e7) &&
-                    std::hypot((*hand)[0] - (*target)[0], (*hand)[1] - (*target)[1],
-                               (*hand)[2] - (*target)[2]) < 160.)
-                {
+                    Call grip{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
+                    if (!grip.fname(STR("InSocketName"), literal(STR("Weapon_Socket01")))) return false;
+                    const auto hand = grip.structure_result<Vector>(vector_struct);
+                    Call transform{use.prop.Get(), STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"), 1};
+                    const auto prop = transform.structure_result<Transform>(transform_struct);
+                    if (!hand || !prop || !use_coordinates(*hand, 1e7)) return false;
+                    const auto& size = prop->Scale3D;
+                    const auto& center = use.mesh_center;
+                    const auto offset = arms::rotate(prop->Rotation, {size.X*center.X, size.Y*center.Y, size.Z*center.Z});
+                    const auto mouth = arms::plus(face->Translation, arms::rotate(face->Rotation, {23., 4., -11.}));
+                    const auto goal = arms::minus(mouth, offset);
+                    const Vector target{goal.X, goal.Y, goal.Z};
+                    if (!use_coordinates(target, 1e7) || std::hypot((*hand)[0]-goal.X, (*hand)[1]-goal.Y,
+                        (*hand)[2]-goal.Z) >= 160.) return false;
                     Vector at{};
-                    for (std::size_t i = 0; i < at.size(); ++i) at[i] = std::lerp((*hand)[i], (*target)[i], lift);
+                    for (std::size_t i = 0; i < at.size(); ++i) at[i] = std::lerp((*hand)[i], target[i], lift);
                     Call move_to{use.prop.Get(), STR("/Script/Engine.SceneComponent:K2_SetWorldLocation"), 4};
                     return move_to.structure(STR("NewLocation"), vector_struct, at) &&
                         move_to.boolean(STR("bSweep"), false) && move_to.boolean(STR("bTeleport"), true) && move_to.run();
                 }
+                release_pose(use.layer, pawn, body);
+                // A lowering pair of binoculars may still cover the body.
+                use.unsupported = reflect::flag(body, STR("bVisible")) == true;
             }
+            else if (use.layer.covered) release_pose(use.layer, pawn, body);
             pose.location = {0., 0., 4. * lift};
             pose.rotation[0] += 18. * lift;
         }
@@ -273,6 +269,15 @@
                     name.find("Swallow") != std::string::npos || name.find("Pill") != std::string::npos;
             }
         if (!mesh_asset(mount, authored, false) || !move(prop, Pose{{}, {}, pose->scale}, &mount)) return refuse();
+        if (slot.oral)
+        {
+            // Some stock food meshes have their origin at the base or stem.
+            struct Bounds { Vector center, extent; double radius; };
+            Call query{display_mesh, STR("/Script/Engine.StaticMesh:GetBounds"), 1};
+            if (const auto bounds = query.structure_result<Bounds>(STR("/Script/CoreUObject.BoxSphereBounds"));
+                bounds && use_coordinates(bounds->center, 1e4))
+                slot.mesh_center = {bounds->center[0], bounds->center[1], bounds->center[2]};
+        }
         if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot.authored)) return refuse();
         // A remote non-food prop starts in its authored hand orientation.
         // Avoid one frame of identity rotation before its first use update.
@@ -295,6 +300,7 @@
         if (slot == consumables.end() ||
             !mount_use_prop(*slot, world, rig->pawn, rig->body, hand, visit, id, type, defaults, item, 30.))
             return false;
+        slot->oral = slot->oral && rig->owns_body && rig->head_pivot;
         hide_equipment(*slot);
         return true;
     }

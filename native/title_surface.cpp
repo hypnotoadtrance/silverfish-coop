@@ -620,11 +620,15 @@ namespace
         float font_size = 22.f;
     };
 
+    // Reserve both the hit box and the text width before Steam returns a portrait.
+    bool has_portrait_column(const surface::Choice& choice)
+    {
+        return choice.key.starts_with("character-") || !choice.avatar.empty();
+    }
+
     ButtonLabel format_button_label(const surface::Choice& choice)
     {
-        // Steam can deliver a portrait after the row is already under the
-        // pointer. Keep line breaks and row heights stable across that refresh.
-        const bool portrait_row = choice.key.starts_with("character-") || !choice.avatar.empty();
+        const bool portrait_row = has_portrait_column(choice);
         const bool setting = choice.key == "network" || choice.key == "password-mode" || choice.key == "friendly-fire";
         if (choice.detail.empty() && choice.label.size() <= (portrait_row ? 16 : 20))
         {
@@ -1165,7 +1169,7 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
         const auto& choice = page.choices[i];
         const auto avatar = mount_avatar(input.world, tree, canvas, choice.avatar, y, labels[i].height);
         auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure,
-                                   avatar.image.Get() ? avatar_column : 0.0, {}, &labels[i]);
+                                   has_portrait_column(choice) ? avatar_column : 0.0, {}, &labels[i]);
         if (!button) return fail(failure);
         button->avatar = avatar;
         next->buttons.push_back(std::move(*button));
