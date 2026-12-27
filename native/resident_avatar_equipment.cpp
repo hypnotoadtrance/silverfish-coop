@@ -774,7 +774,19 @@ namespace
             view.recoil = {};
         }
         view.sight = sight;
-        view.weapon_rest.rotation = sight ? Vector{(*sight)[2], (*sight)[1] - 90., -(*sight)[0]} : Vector{0., -90., 0.};
+        // The barrel points along rig +Y. Swapping pitch and roll is only
+        // exact on a single axis. When leaning and aiming vertically, rotate
+        // the mount into the full sight frame instead of adding Euler angles.
+        constexpr Vector mount{0., -90., 0.};
+        auto& rotation = view.weapon_rest.rotation;
+        rotation = mount;
+        if (sight)
+        {
+            const auto [pitch, yaw, roll] = *sight;
+            rotation = {roll, yaw - 90., -pitch};
+            if (pitch != 0. && roll != 0.)
+                rotation = silverfish::stock_recoil::compose(mount, *sight).value_or(rotation);
+        }
         if (view.recoil.recovery > 0.) { view.sight_start = {}; return true; }
         return stowing || move(rig, sight_pose(view, now));
     }
