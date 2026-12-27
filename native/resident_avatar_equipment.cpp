@@ -636,12 +636,19 @@ namespace
             U::FName socket{};
             Pose rest{}, origin{};
             Clock::time_point start{};
+            double grip_origin{}, grip_weight{};
             bool raised{}, covered{}, unsupported{};
         } lenses;
-        Pose weapon_rest;
+        Pose weapon_rest, sight_origin;
         std::optional<Vector> sight;
         Clock::time_point sight_start{};
-        Vector sight_origin{};
+        struct BeamAim
+        {
+            U::FWeakObjectPtr spot;
+            Clock::time_point start{};
+            Vector origin{};
+            bool aimed{};
+        } beam_aim;
         Clock::time_point drawing{}, holstering{};
         std::string session, visit, held;
         std::vector<U::FWeakObjectPtr> components;
@@ -684,12 +691,42 @@ namespace
         return !hand.IsNone() && socket && socket->GetPropertyValueInContainer(rig) == hand;
     }
 
+    double eased_progress(Clock::time_point start, Clock::time_point now, double seconds)
+    {
+        const double t = std::clamp(std::chrono::duration<double>(now - start).count() / seconds, 0., 1.);
+        return t * t * (3. - 2. * t);
+    }
+
+    Vector blend_angles(const Vector& from, const Vector& to, double amount)
+    {
+        Vector result{};
+        for (std::size_t i = 0; i < result.size(); ++i)
+            result[i] = from[i] + amount * std::remainder(to[i] - from[i], 360.);
+        return result;
+    }
+
+    // Compose lowering with the draw arc. Starting a holster in ADS used to
+    // overwrite the return to the wrist with an immediate jump to hip fire.
+    Pose sight_pose(View& view, Clock::time_point now)
+    {
+        auto pose = view.weapon_rest;
+        if (view.sight_start == Clock::time_point{}) return pose;
+        const double blend = eased_progress(view.sight_start, now, .15);
+        pose.rotation = blend_angles(view.sight_origin.rotation, pose.rotation, blend);
+        for (std::size_t i = 0; i < pose.location.size(); ++i)
+            pose.location[i] = std::lerp(view.sight_origin.location[i], pose.location[i], blend);
+        if (blend >= 1.) view.sight_start = {};
+        return pose;
+    }
+
     // NPC poses animate the wrist. The stock NPC aim graph normally corrects
     // the barrel afterward. Keep the display gun on its socket and apply the
     // observer's smoothed sight line only to its rotation during ADS.
-    bool track_sights(View& view, U::UObject* pawn, const std::optional<Vector>& sight)
+    bool track_sights(View& view, U::UObject* pawn, const std::optional<Vector>& sight,
+        Clock::time_point now, bool stowing = false)
     {
-        if (view.sight == sight && view.sight_start == Clock::time_point{}) return true;
+        const bool cancel_recoil = stowing && view.recoil.recovery > 0.;
+        if (view.sight == sight && view.sight_start == Clock::time_point{} && !cancel_recoil) return true;
         auto* rig = view.weapon_rig.Get();
         if (!weapon_mounted(view, rig, pawn)) return false;
         const bool transition = bool(view.sight) != bool(sight);
@@ -706,36 +743,66 @@ namespace
             // transition. Lowering returns to the animated hand's frame.
             if (before)
             {
-                view.sight_origin = *before;
                 if (!sight)
                 {
                     Call restore{rig, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 2};
                     if (!restore.structure(STR("NewRotation"), rotator_struct, *before) ||
                         !restore.boolean(STR("bTeleport"), true) || !restore.run()) return false;
-                    if (auto relative = template_pose(rig))
-                        view.sight_origin = relative->rotation;
-                    else view.sight_origin = {0., -90., 0.};
                 }
-                view.sight_start = Clock::now();
+                const auto relative = template_pose(rig);
+                view.sight_origin = relative.value_or(view.weapon_rest);
+                if (sight) view.sight_origin.rotation = *before;
+                else if (!relative) view.sight_origin.rotation = {0., -90., 0.};
+                view.sight_start = now;
             }
             // Recoil keyframes in the old reference frame cannot interpolate
             // across this boundary.
             view.recoil = {};
         }
+        else if (cancel_recoil)
+        {
+            view.sight_origin = template_pose(rig).value_or(view.weapon_rest);
+            view.sight_start = now;
+            view.recoil = {};
+        }
         view.sight = sight;
         view.weapon_rest.rotation = sight ? Vector{(*sight)[2], (*sight)[1] - 90., -(*sight)[0]} : Vector{0., -90., 0.};
         if (view.recoil.recovery > 0.) { view.sight_start = {}; return true; }
-        auto rendered = view.weapon_rest;
-        if (view.sight_start != Clock::time_point{})
+        return stowing || move(rig, sight_pose(view, now));
+    }
+
+    // The wrist and the sight line are different reference frames. Capture
+    // the actual beam in the destination frame, even on a mid-aim reversal.
+    void track_offhand_beam(View& view, Clock::time_point now)
+    {
+        auto& aim = view.beam_aim;
+        auto* beam = view.offhand_light.spot.Get();
+        if (!beam || !view.offhand_light.visible) { aim = {}; return; }
+        const bool aiming = view.sight.has_value();
+        if (aim.spot.Get() != beam || aim.aimed != aiming)
         {
-            const double t = std::clamp(std::chrono::duration<double>(Clock::now() - view.sight_start).count() / .15, 0., 1.);
-            const double blend = t * t * (3. - 2. * t);
-            for (std::size_t i = 0; i < 3; ++i)
-                rendered.rotation[i] = view.sight_origin[i] +
-                    blend * std::remainder(view.weapon_rest.rotation[i] - view.sight_origin[i], 360.);
-            if (t >= 1.) view.sight_start = {};
+            aim = {beam, {}, {}, aiming};
+            if (aiming)
+            {
+                Call orientation{beam, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), 1};
+                if (const auto before = orientation.structure_result<Vector>(rotator_struct))
+                    aim = {beam, now, *before, true};
+            }
+            else if (const auto before = template_pose(beam))
+                aim = {beam, now, before->rotation, false};
         }
-        return move(rig, rendered);
+        else if (!aiming && aim.start == Clock::time_point{}) return;
+        auto target = view.sight.value_or(Vector{0., 90., 0.});
+        if (aim.start != Clock::time_point{})
+        {
+            const double blend = eased_progress(aim.start, now, .15);
+            target = blend_angles(aim.origin, target, blend);
+            if (blend >= 1.) aim.start = {};
+        }
+        Call align{beam, aiming ? STR("/Script/Engine.SceneComponent:K2_SetWorldRotation") :
+            STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"), 2};
+        if (align.structure(STR("NewRotation"), rotator_struct, target) &&
+            align.boolean(STR("bTeleport"), true)) align.run();
     }
 
     // Repose only a private visual copy of the current animation. The live
@@ -822,16 +889,13 @@ namespace
         }
     }
 
-    bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head, Clock::time_point now)
+    bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head)
     {
         auto& lens = view.lenses;
         auto* body = view.body.Get();
         if (!reflect::live(body) || !reflect::live(head)) return false;
-        const double t = lens.start == Clock::time_point{} ? 1. :
-            std::clamp(std::chrono::duration<double>(now - lens.start).count()/(lens.raised ? .30 : .24),0.,1.);
-        const double ease = t*t*(3.-2.*t);
-        const double blend = lens.raised ? ease : 1.-ease;
-        if (blend <= .001) return false;
+        const double blend = lens.grip_weight;
+        if (blend <= .001) return lens.raised;
         ComponentMount mount{pawn,body};
         auto* copy = lens.pose.Get();
         if (!copy)
@@ -881,23 +945,22 @@ namespace
             const auto relative = template_pose(mesh);
             if (!relative) return false;
             lens.origin = *relative;
+            // The lenses retain their rendered pose on reparenting. Keep the
+            // same fraction of arm reach if the player changes their mind.
+            lens.grip_origin = lens.grip_weight;
             lens.raised = raise;
             lens.unsupported = false;
             lens.start = now;
         }
         if (lens.start == Clock::time_point{}) return true;
-        const double t = std::clamp(std::chrono::duration<double>(now - lens.start).count() /
-            (raise ? .30 : .24), 0., 1.);
-        const double blend = t * t * (3. - 2. * t);
+        const double blend = eased_progress(lens.start, now, raise ? .30 : .24);
+        lens.grip_weight = std::lerp(lens.grip_origin, raise ? 1. : 0., blend);
         // Keep the eyepieces just ahead of the third-person face.
         Pose target = raise ? Pose{{29., 0., 0.}, {}, lens.rest.scale} : lens.rest;
         for (std::size_t i = 0; i < 3; ++i)
-        {
             target.location[i] = std::lerp(lens.origin.location[i], target.location[i], blend);
-            target.rotation[i] = lens.origin.rotation[i] +
-                blend * std::remainder(target.rotation[i] - lens.origin.rotation[i], 360.);
-        }
-        if (t >= 1.) lens.start = {};
+        target.rotation = blend_angles(lens.origin.rotation, target.rotation, blend);
+        if (blend >= 1.) lens.start = {};
         return move(mesh, target, &mount);
     }
 
@@ -920,16 +983,15 @@ namespace
                 reversed * (lowering ? .16 : .21)});
             previous = {};
         }
-        const double t = std::clamp(std::chrono::duration<double>(now - start).count() / (lowering ? .16 : .21), 0., 1.);
-        const double ease = t * t * (3. - 2. * t);
+        const double ease = eased_progress(start, now, lowering ? .16 : .21);
         const double amount = lowering ? ease : 1. - ease;
-        auto pose = view.weapon_rest;
+        auto pose = sight_pose(view, now);
         pose.rotation[0] -= 32. * amount;
         pose.rotation[2] += 12. * amount;
         pose.location[2] -= 3. * amount;
         if (!move(rig, pose)) return false;
-        if (t == 1.) start = {};
-        return t < 1.;
+        if (ease >= 1.) start = {};
+        return ease < 1.;
     }
 
     bool only_owner(U::UObject* component, bool value)
@@ -996,6 +1058,7 @@ namespace
         view.offhand_light_mount.Reset();
         view.held_light = {};
         view.offhand_light = {};
+        view.beam_aim = {};
     }
 
     U::UObject* equipped(const View& view, U::UClass* type)
@@ -1282,8 +1345,13 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         (!empty && (view.held != descriptor.look.held_class || view.stance != descriptor.look.held_kind)))) return;
     if (empty)
     {
-        if (same_peer && !view.held.empty() && track_sights(view, avatar.pawn, {}) &&
-            carry_arc(view, avatar.pawn, Clock::now(), true)) return;
+        const auto now = Clock::now();
+        if (same_peer && !view.held.empty() && track_sights(view, avatar.pawn, {}, now, true) &&
+            carry_arc(view, avatar.pawn, now, true))
+        {
+            track_offhand_beam(view, now);
+            return;
+        }
         if (!view.held.empty() || !same_peer) retire(view, same_peer);
         else if (Clock::now() >= view.next_check) release_masks(view, true);
         view.held.clear();
@@ -1315,7 +1383,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     }
     auto& lens = view.lenses;
     if (lens.mesh.Get() && avatar.owns_body && !lens.unsupported && (lens.raised || lens.covered) &&
-        !grip_lenses(view, avatar.pawn, avatar.head_pivot, now))
+        !grip_lenses(view, avatar.pawn, avatar.head_pivot))
     {
         lens.unsupported = lens.raised && now != lens.start;
         release_grip(view);
@@ -1359,30 +1427,21 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     if ((view.stance == appearance::Held::handgun || view.stance == appearance::Held::long_gun) &&
         view.drawing == Clock::time_point{} && !view.components.empty() &&
         !track_sights(view, avatar.pawn,
-            silverfish::resident_avatar_motion::sight_line(world, descriptor.visit, descriptor.player_id)))
+            silverfish::resident_avatar_motion::sight_line(world, descriptor.visit, descriptor.player_id), now))
     {
         retire(view, true);
         view.next_check = now + std::chrono::milliseconds(500);
         return;
     }
-    // The flashlight grip follows the left palm, but its beam should
-    // follow the same world sight line as the pistol during ADS.
-    if (auto* beam = view.offhand_light.spot.Get(); beam && view.offhand_light.visible)
+    track_offhand_beam(view, now);
+    if (between_samples)
     {
-        if (view.sight)
-        {
-            Call align{beam, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 2};
-            if (align.structure(STR("NewRotation"), rotator_struct, *view.sight) &&
-                align.boolean(STR("bTeleport"), true)) align.run();
-        }
-        else
-        {
-            Call lower{beam, STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"), 2};
-            if (lower.structure(STR("NewRotation"), rotator_struct, Vector{0., 90., 0.}) &&
-                lower.boolean(STR("bTeleport"), true)) lower.run();
-        }
+        // Continue the 200 ms lid motion each frame. Only full updates may
+        // change mode, light the flame or play the latch sound.
+        if (view.lighter.animation != Clock::time_point{})
+            update_lighter(avatar.pawn, view.lighter, view.lighter.mode, now);
+        return;
     }
-    if (between_samples) return;
     update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
     const auto light = descriptor.look.flashlight;
     if (now < view.next_check)

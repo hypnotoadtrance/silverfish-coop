@@ -9,7 +9,7 @@ from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError
 from .control import NAME
 from .direct_ip import _password_bytes
 from .runtime import STOCK_MISMATCH_MESSAGE, network_stock_ready
-from .title_form_model import Choice, Field, Page, Selection
+from .title_form_model import Choice, Field, Page, Selection, paged_heading
 from .title_host_campaigns import CampaignEntry, character_profile_images
 
 
@@ -134,12 +134,12 @@ class HostForms:
 
     def _settings(self, note="", focus=""):
         draft = self._draft
-        network = f"Steam · {_STEAM_ACCESS[draft.steam_access]}" if draft.steam_access else "Direct IP"
+        network = f"Steam: {_STEAM_ACCESS[draft.steam_access]}" if draft.steam_access else "Network: Direct IP"
         name = "Load Game" if self._resume else "New Game"
         choices = (
-            Choice("network", f"Network · {network}"),
-            Choice("password-mode", "Require Password · " + ("On" if draft.require_password else "Off")),
-            Choice("friendly-fire", "Friendly Fire · " + ("On" if draft.friendly_fire else "Off")),
+            Choice("network", network),
+            Choice("password-mode", "Password: " + ("On" if draft.require_password else "Off")),
+            Choice("friendly-fire", "Friendly Fire: " + ("On" if draft.friendly_fire else "Off")),
             Choice("submit", "Load Game" if self._resume else "Start Game"),
             Choice("back", "Back"),
         )
@@ -206,6 +206,7 @@ class HostForms:
         elif not entries:
             note = note or "No saved co-op campaigns."
         name, heading = ("host-manage", "Manage Saves") if managing else ("host-browse", "Load Co-op Campaign")
+        heading = paged_heading(heading, self._campaign_page, len(entries), _PAGE_SIZE)
         return self._show(name, heading, choices + navigation + [Choice("back", "Back")], note=note, focus=focus)
 
     def _save(self, note="", focus=""):
@@ -247,7 +248,8 @@ class HostForms:
                    for character in visible]
         if not self._characters:
             note = (note + " " if note else "") + "No guest characters in this save."
-        page = self._show("host-characters", "Manage Characters", choices + navigation + [Choice("back", "Back")],
+        heading = paged_heading("Manage Characters", self._character_page, len(self._characters), _PAGE_SIZE)
+        page = self._show("host-characters", heading, choices + navigation + [Choice("back", "Back")],
                           note=note or _clip(_campaign_label(self._selected), 40), focus=focus)
         if self._profile_avatars is not None and visible:
             accounts = tuple(character.account for character in visible)
@@ -264,9 +266,16 @@ class HostForms:
         confirmation = _Confirmation(f"confirm-{self._confirmation_serial:x}", self._selected, character)
         self._confirmation = confirmation
         title = "Delete Character" if character else "Delete Save"
-        name = character.name if character else _campaign_label(confirmation.campaign)
-        details = " and their progress." if character else " and all its characters."
-        note = f"Permanently delete {_clip(name, 48)}{details} This cannot be undone."
+        # Campaign names can differ only at the end. Automatically named saves
+        # can even share a map label, so retain the timestamp here as well.
+        campaign = confirmation.campaign
+        save = _clip(_campaign_label(campaign), 64)
+        if character:
+            note = (f"Permanently delete {_clip(character.name, 56)} and their progress from {save}? "
+                    f"Created by {_clip(character.creator, 56)}. ")
+        else:
+            note = f"Permanently delete {save} and all its characters? "
+        note += f"Saved {campaign.saved_at}. This cannot be undone."
         return self._show("host-confirm", title + "?", (Choice("back", "Cancel"), Choice(confirmation.key, title)),
                           note=note, focus="back")
 
@@ -341,8 +350,11 @@ class HostForms:
             name = self._selected.name
         else:
             name = draft.campaign
-            if name and (not NAME.fullmatch(name) or _RESERVED_NAME.fullmatch(name)):
-                return self._settings("Use letters, numbers, underscores or hyphens for the save name.", "campaign")
+            if _RESERVED_NAME.fullmatch(name):
+                return self._settings("Windows reserves this name. Choose a different save name.", "campaign")
+            if name and not NAME.fullmatch(name):
+                return self._settings("Start with a letter or number. Use up to 64 letters, numbers, underscores or hyphens.",
+                                      "campaign")
         if draft.steam_access:
             if not self._steam_enabled():
                 return self._network("Steam networking is unavailable. Check Steam and try again.")
@@ -364,9 +376,9 @@ class HostForms:
                 raise ValueError
         except ValueError:
             draft.password = ""
-            return self._settings("Enter a password of up to 128 characters, or turn off Require Password.", "password")
+            return self._settings("Enter a password of up to 128 characters or turn password protection off.", "password")
         if not await network_stock_ready():
-            return self._settings(STOCK_MISMATCH_MESSAGE, "start")
+            return self._settings(STOCK_MISMATCH_MESSAGE, "submit")
         self._page = None
         return Selection("host", host_settings=(name, bind, port), direct_password=password,
                          stock_creator=not self._resume, stock_resume=self._resume, steam_access=draft.steam_access,

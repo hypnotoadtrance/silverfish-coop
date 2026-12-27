@@ -9,7 +9,7 @@ from . import direct_ip
 from .join_admission import CHECKPOINT_PENDING, REFUSAL_MESSAGES
 from .runtime import STOCK_MISMATCH_MESSAGE, network_stock_ready
 from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamLobbyUnavailable, SteamRoute
-from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
+from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection, paged_heading
 from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
 
 
@@ -218,7 +218,8 @@ class JoinForms:
             choices.append(Choice("new-character", "New Character"))
         if not note and catalogue.creator:
             note = f"Created by {catalogue.creator}"
-        return self._show("join-catalogue", "Choose a character", (*choices, _BACK), note=note,
+        heading = paged_heading("Choose a character", self._index, len(rows), _PAGE_SIZE)
+        return self._show("join-catalogue", heading, (*choices, _BACK), note=note,
                           focus=focus or choices[0].key)
 
     def _catalogue_avatar(self):
@@ -341,7 +342,8 @@ class JoinForms:
 
         choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", lambda row: row.host_name,
                               detail=build_label)
-        return self._show("join-steam-public", "Public Steam Lobbies",
+        heading = paged_heading("Public Steam Lobbies", self._index, len(self._lobbies), _PAGE_SIZE)
+        return self._show("join-steam-public", heading,
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
                           focus=focus or (choices[0].key if choices else "refresh"))
 
@@ -381,7 +383,7 @@ class JoinForms:
                 return refreshed
             current = next((lobby for lobby in self._lobbies if lobby.lobby == row.lobby), None)
             if current is None:
-                return refreshed
+                return self._lobby_page("This Steam lobby is no longer available.", focus="refresh")
             if (current.owner, current.fingerprint) != (row.owner, row.fingerprint):
                 return self._lobby_page("This lobby changed. Select it again to join.", focus=key)
             row = current

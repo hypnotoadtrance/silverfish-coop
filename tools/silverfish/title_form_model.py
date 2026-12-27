@@ -3,6 +3,13 @@
 from dataclasses import dataclass, field
 
 
+def paged_heading(heading: str, index: int, count: int, page_size: int) -> str:
+    if count <= page_size:
+        return heading
+    pages = (count + page_size - 1) // page_size
+    return f"{heading} ({index + 1}/{pages})"
+
+
 @dataclass(frozen=True, slots=True)
 class Choice:
     key: str

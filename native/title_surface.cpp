@@ -522,14 +522,15 @@ namespace
         return true;
     }
 
-    AvatarWidget mount_avatar(U::UObject* world, U::UObject* tree, U::UObject* canvas, std::string_view hex, double y)
+    AvatarWidget mount_avatar(U::UObject* world, U::UObject* tree, U::UObject* canvas, std::string_view hex,
+                              double y, double height)
     {
         if (hex.empty()) return {};
         auto* image = construct_child(tree, image_class);
         if (!exact(image, image_class) || !show(image, Visibility::hit_test_invisible)) return {};
         auto* texture = import_profile_avatar(world, hex);
         if (!set_image_texture(image, texture)) return {};
-        if (!place(attach(canvas, image), {padding, y + (row_height - avatar_size) / 2}, {avatar_size, avatar_size}, 1))
+        if (!place(attach(canvas, image), {padding, y + (height - avatar_size) / 2}, {avatar_size, avatar_size}, 1))
         {
             if (parent(image) == canvas) no_args(image, STR("/Script/UMG.Widget:RemoveFromParent"));
             return {};
@@ -621,10 +622,17 @@ namespace
 
     ButtonLabel format_button_label(const surface::Choice& choice)
     {
-        const bool avatar = !choice.avatar.empty();
-        if (choice.detail.empty() && choice.label.size() <= (avatar ? 16 : 20))
-            return {std::string{choice.label}};
-        const std::size_t line_bytes = avatar ? 21 : 26;
+        // Steam can deliver a portrait after the row is already under the
+        // pointer. Keep line breaks and row heights stable across that refresh.
+        const bool portrait_row = choice.key.starts_with("character-") || !choice.avatar.empty();
+        const bool setting = choice.key == "network" || choice.key == "password-mode" || choice.key == "friendly-fire";
+        if (choice.detail.empty() && choice.label.size() <= (portrait_row ? 16 : 20))
+        {
+            // Leave room for the stock button's left stripe and hover brush.
+            const float size = setting || choice.label.size() > (portrait_row ? 14 : 16) ? 18.f : 22.f;
+            return {std::string{choice.label}, row_height, size};
+        }
+        const std::size_t line_bytes = portrait_row ? 21 : 26;
         auto label = wrap_title_text(choice.label, line_bytes);
         if (!choice.detail.empty())
         {
@@ -1155,7 +1163,7 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     for (std::size_t i = 0; i < page.choices.size(); ++i)
     {
         const auto& choice = page.choices[i];
-        const auto avatar = mount_avatar(input.world, tree, canvas, choice.avatar, y);
+        const auto avatar = mount_avatar(input.world, tree, canvas, choice.avatar, y, labels[i].height);
         auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure,
                                    avatar.image.Get() ? avatar_column : 0.0, {}, &labels[i]);
         if (!button) return fail(failure);
@@ -1531,8 +1539,10 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
     std::array<U::UObject*, max_actions> navigation{};
     for (std::size_t i = 0; i < labels.size(); ++i)
     {
+        // The pause panel updates toggle labels in place. Allow for the
+        // longest state even if the current label is short.
         const auto button = mount_button(controller, canvas, style ? &*style : nullptr, {"", labels[i]},
-            top + i * (row_height + row_gap), failure);
+            top + i * (row_height + row_gap), failure, 0., placement == ActionPlacement::right ? 19.f : 22.f);
         if (!button) return fail();
         buttons[i] = button->widget.Get();
         navigation[i] = button->inner.Get();
@@ -1652,7 +1662,7 @@ std::array<unsigned, 3> surface::party_hud_counts()
     {
         counts[0] += row.card_visible;
         counts[1] += row.card_visible && row.portrait_ready;
-        counts[2] += row.pointer_visible;
+        counts[2] += row.marker.has_value();
     }
     return counts;
 }
@@ -1688,21 +1698,7 @@ void surface::advance_party_pointers(U::UWorld* world)
         !party_hud.preferences || !party_hud.preferences->markers || !party_hud.view.Get()) return;
     auto* controller = party_hud.controller.Get();
     if (!controller || controller->GetWorld() != world) return;
-    const auto extent = *party_hud.viewport;
-    constexpr std::array scales{.8, 1., 1.2};
-    const auto scale = scales[static_cast<std::size_t>(party_hud.preferences->size)];
-    for (auto& row : party_hud.slots)
-    {
-        auto* pawn = U::Cast<U::AActor>(row.marker_pawn.Get());
-        if (!pawn || pawn->GetWorld() != world || !row.pointer_visible) continue;
-        const auto at = pawn->K2_GetActorLocation();
-        auto point = hud_marker_position(controller, {at.X(), at.Y(), at.Z() + (row.downed ? 64. : 118.)});
-        if (!point || point->x < 16 || point->y < 41 * scale + 8 ||
-            point->x > extent.x - 16 || point->y > extent.y - 8) continue;
-        if (row.marker && std::abs(row.marker->x - point->x) < .25 &&
-                std::abs(row.marker->y - point->y) < .25) continue;
-        if (position_party_pointer(row, *point, extent, scale)) row.marker = point;
-    }
+    if (!update_party_pointers(controller, *party_hud.viewport, *party_hud.preferences, false)) clear_party_hud();
 }
 
 void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> rows)
@@ -1730,26 +1726,27 @@ void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> r
         return;
     }
     const bool layout_changed = resized || party_hud.preferences != settings;
-    constexpr std::array scales{.8, 1., 1.2};
-    const auto scale = scales[static_cast<std::size_t>(settings.size)];
+    const auto scale = party_scales[static_cast<std::size_t>(settings.size)];
     for (std::size_t index = 0; index < party_hud.slots.size(); ++index)
     {
         auto& slot = party_hud.slots[index];
         if (index < rows.size())
         {
-            if (!update_party_row(slot, rows[index], index, controller, extent, scale, layout_changed, settings))
+            if (!update_party_row(slot, rows[index], index, controller, scale, layout_changed, settings))
             {
                 clear_party_hud();
                 return;
             }
         }
-        else if (slot.card_visible || slot.pointer_visible)
+        else
         {
-            show_hud_parts(slot, false, false, false, false);
-            slot.card_visible = slot.pointer_visible = false;
-            slot.marker.reset();
+            slot.marker_pawn.Reset();
+            if (slot.card_visible) show_party_card(slot, false, false, false);
+            slot.card_visible = false;
+            slot.percent = -2; // Reapply the current font size if this slot fills after a HUD scale change.
         }
     }
+    if (!update_party_pointers(controller, extent, settings, layout_changed)) { clear_party_hud(); return; }
     party_hud.viewport = extent;
     party_hud.preferences = settings;
     if (!party_hud.visible)

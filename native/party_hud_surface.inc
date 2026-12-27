@@ -1,5 +1,7 @@
     constexpr std::size_t hud_party_limit = 5;
     constexpr double hud_left = 24, hud_top = 60, hud_width = 308, hud_row = 44, hud_gap = 5;
+    constexpr std::array party_scales{.8, 1., 1.2};
+    using HudSettings = silverfish::native_session_exit_input::PartyHudPreferences;
     constexpr std::string_view hud_triangle =
         "89504e470d0a1a0a0000000d4948445200000020000000200806000000737a7af40000005b4944415478daedd7b10d"
         "00200c03c15f8cfd4b460a33201c88510ad77f55a41073f07234a001550191341f0037e2e50164c72d0064c66d0064c"
@@ -14,7 +16,7 @@
         U::FWeakObjectPtr marker_pawn;
         std::chrono::steady_clock::time_point portrait_retry{};
         int percent{-2};
-        bool downed{}, card_visible{}, pointer_visible{}, portrait_ready{};
+        bool downed{}, card_visible{}, marker_name_visible{}, portrait_ready{};
     };
 
     struct PartyHudSurface
@@ -22,7 +24,7 @@
         U::FWeakObjectPtr controller, view;
         std::array<PartyHudWidgets, hud_party_limit> slots;
         std::optional<Vec> viewport;
-        std::optional<silverfish::native_session_exit_input::PartyHudPreferences> preferences;
+        std::optional<HudSettings> preferences;
         bool visible{};
     };
 
@@ -31,16 +33,17 @@
 
 #include "party_hud_portrait.inc"
 
-    bool show_hud_parts(const PartyHudWidgets& row, bool card, bool name, bool health, bool marker)
+    bool show_hud_part(U::UObject* part, bool shown)
     {
-        const auto visibility = [](U::UObject* part, bool shown) {
-            return show(part, shown ? Visibility::hit_test_invisible : Visibility::collapsed);
-        };
-        return visibility(row.background.Get(), card) && visibility(row.name.Get(), card && name) &&
-            visibility(row.portrait.Get(), card && row.portrait_ready) &&
-            visibility(row.health_track.Get(), card && health) &&
-            visibility(row.health_fill.Get(), card && health && row.percent > 0) &&
-            visibility(row.pointer.Get(), marker) && visibility(row.pointer_name.Get(), marker && name);
+        return show(part, shown ? Visibility::hit_test_invisible : Visibility::collapsed);
+    }
+
+    bool show_party_card(const PartyHudWidgets& row, bool card, bool name, bool health)
+    {
+        return show_hud_part(row.background.Get(), card) && show_hud_part(row.name.Get(), card && name) &&
+            show_hud_part(row.portrait.Get(), card && row.portrait_ready) &&
+            show_hud_part(row.health_track.Get(), card && health) &&
+            show_hud_part(row.health_fill.Get(), card && health && row.percent > 0);
     }
 
     std::optional<Vec> hud_marker_position(U::UObject* controller, const std::array<double, 3>& point)
@@ -73,13 +76,25 @@
             ? std::optional{args.screen} : std::nullopt;
     }
 
-    std::string party_display_name(std::string_view name)
+    std::string party_display_name(std::string_view name, bool downed)
     {
+        // Budget the status and ellipsis inside the portrait row, without splitting a UTF-8 code point.
+        std::string label = downed ? "DOWN  " : "";
+        const auto capacity = 21 - label.size();
         std::size_t glyphs{};
+        std::size_t cut{};
         for (std::size_t index = 0; index < name.size(); ++index)
-            if ((static_cast<unsigned char>(name[index]) & 0xc0) != 0x80 && ++glyphs > 24)
-                return std::string{name.substr(0, index)} + "...";
-        return std::string{name};
+        {
+            if ((static_cast<unsigned char>(name[index]) & 0xc0) == 0x80) continue;
+            if (glyphs == capacity - 3) cut = index;
+            if (++glyphs > capacity)
+            {
+                label.append(name.substr(0, cut)).append("...");
+                return label;
+            }
+        }
+        label.append(name);
+        return label;
     }
 
     bool mount_party_hud(U::UObject* controller)
@@ -125,7 +140,8 @@
             auto* portrait = construct_child(tree, image_class);
             if (!portrait || !attach(canvas, portrait)) return false;
             row.portrait = portrait;
-            if (!show_hud_parts(row, false, false, false, false)) return false;
+            if (!show_party_card(row, false, false, false) || !show_hud_part(row.pointer.Get(), false) ||
+                !show_hud_part(row.pointer_name.Get(), false)) return false;
         }
         if (!show(view, Visibility::collapsed) ||
             !position_in_viewport(view, {0, 0}) ||
@@ -148,37 +164,126 @@
         return U::FScriptArrayHelper{menu, menu->ContainerPtrToValuePtr<void>(controller)}.Num() != 0;
     }
 
-    bool position_party_card(const PartyHudWidgets& row, std::size_t index, double scale)
+    struct HudBox
     {
-        const double y = hud_top + index * ((hud_row + hud_gap) * scale);
+        Vec origin, size;
+
+        constexpr bool overlaps(HudBox other) const
+        {
+            return origin.x < other.origin.x + other.size.x && origin.x + size.x > other.origin.x &&
+                origin.y < other.origin.y + other.size.y && origin.y + size.y > other.origin.y;
+        }
+    };
+
+    constexpr HudBox party_card_bounds(std::size_t index, double scale, bool name, bool health)
+    {
+        return {{hud_left, hud_top + index * (hud_row + hud_gap) * scale},
+            {(name || health ? hud_width : 48.) * scale, hud_row * scale}};
+    }
+
+    bool position_party_card(const PartyHudWidgets& row, std::size_t index, double scale, bool name, bool health)
+    {
+        const auto card = party_card_bounds(index, scale, name, health);
         const auto position = [&](U::UObject* part, double x, double offset, double width, double height, int depth) {
-            return place(object(part, STR("Slot")), {hud_left + x * scale, y + offset * scale},
+            return place(object(part, STR("Slot")), {card.origin.x + x * scale, card.origin.y + offset * scale},
                 {width * scale, height * scale}, depth);
         };
         const double inset = row.portrait_ready ? 49 : 12;
         const double width = hud_width - inset - 12;
         const double fill = std::max(0, row.percent) * (width / 100.);
-        return position(row.background.Get(), 0, 0, hud_width, hud_row, 0) &&
+        const double bar_y = name ? 32. : 19.5;
+        return place(object(row.background.Get(), STR("Slot")), card.origin, card.size, 0) &&
             position(row.portrait.Get(), 8, 6, 32, 32, 1) &&
-            position(row.name.Get(), inset, 5, width, 26, 1) &&
-            position(row.health_track.Get(), inset, 32, width, 5, 1) &&
-            position(row.health_fill.Get(), inset, 32, fill, 5, 2);
+            position(row.name.Get(), inset, health ? 5. : 9., width, 26, 1) &&
+            position(row.health_track.Get(), inset, bar_y, width, 5, 1) &&
+            position(row.health_fill.Get(), inset, bar_y, fill, 5, 2);
     }
 
-    bool position_party_pointer(const PartyHudWidgets& row, Vec point, Vec viewport, double scale)
+    struct PartyPointer
+    {
+        HudBox icon, label;
+        bool named{};
+    };
+
+    constexpr std::optional<PartyPointer> pointer_layout(Vec point, Vec viewport, double scale, bool names,
+        std::span<const HudBox> cards)
     {
         constexpr double margin = 8.;
+        const HudBox icon{{point.x - 10 * scale, point.y - 20 * scale}, {20 * scale, 20 * scale}};
+        if (icon.origin.x < margin || icon.origin.y < margin ||
+            icon.origin.x + icon.size.x > viewport.x - margin || point.y > viewport.y - margin) return {};
         const double width = std::min(248. * scale, viewport.x - 2 * margin);
-        const double label_x = std::clamp(point.x - width / 2, margin, viewport.x - width - margin);
-        return place(object(row.pointer.Get(), STR("Slot")), {point.x - 10 * scale, point.y - 20 * scale},
-                   {20 * scale, 20 * scale}, 3) &&
-            place(object(row.pointer_name.Get(), STR("Slot")), {label_x, point.y - 41 * scale},
-                  {width, 25 * scale}, 3);
+        const double x = std::clamp(point.x - width / 2, margin, viewport.x - width - margin);
+        const HudBox label{{x, point.y - 41 * scale}, {width, 25 * scale}};
+        bool named = names && label.origin.y >= margin;
+        for (const auto& card : cards)
+        {
+            if (icon.overlaps(card)) return {};
+            if (label.overlaps(card)) named = false;
+        }
+        return PartyPointer{icon, label, named};
+    }
+
+    // A triangle still fits near the top before there is room for its name.
+    static_assert([] {
+        constexpr Vec viewport{1280., 720.};
+        constexpr std::array cards{party_card_bounds(0, 1., true, true)};
+        const auto top = pointer_layout({50., 38.}, viewport, 1., true, cards);
+        const auto clear = pointer_layout({640., 360.}, viewport, 1., true, cards);
+        return top && !top->named && clear && clear->named &&
+            !pointer_layout({5., 90.}, viewport, 1., true, cards) &&
+            !pointer_layout({100., 90.}, viewport, 1., true, cards);
+    }());
+
+    // Camera turns can take a marker off-screen and back between two roster snapshots.
+    // Reproject eligible pawns each frame, including those that were just outside the view.
+    bool update_party_pointers(U::UObject* controller, Vec viewport, const HudSettings& settings, bool resized)
+    {
+        const auto scale = party_scales[static_cast<std::size_t>(settings.size)];
+        std::array<HudBox, hud_party_limit> cards{};
+        std::size_t count{};
+        for (std::size_t i = 0; i < party_hud.slots.size(); ++i)
+        {
+            const auto& card = party_hud.slots[i];
+            if (!card.card_visible) continue;
+            cards[count++] = party_card_bounds(i, scale, settings.names, settings.health && card.percent >= 0);
+        }
+        for (auto& row : party_hud.slots)
+        {
+            auto* pawn = U::Cast<U::AActor>(row.marker_pawn.Get());
+            std::optional<Vec> point;
+            if (settings.markers && pawn && pawn->GetWorld() == controller->GetWorld())
+            {
+                const auto at = pawn->K2_GetActorLocation();
+                point = hud_marker_position(controller, {at.X(), at.Y(), at.Z() + (row.downed ? 64. : 118.)});
+            }
+            if (!point && !row.marker) continue;
+            const auto layout = point ? pointer_layout(*point, viewport, scale, settings.names,
+                std::span{cards}.first(count)) : std::nullopt;
+            const bool named = layout && layout->named;
+            if (layout)
+            {
+                if (!resized && row.marker && named == row.marker_name_visible &&
+                    std::abs(row.marker->x - point->x) < .25 && std::abs(row.marker->y - point->y) < .25) continue;
+                const auto move = [&](U::UObject* widget, HudBox box) {
+                    auto* slot = object(widget, STR("Slot"));
+                    if (resized || !row.marker) return place(slot, box.origin, box.size, 3);
+                    return plain_struct_set(slot, STR("/Script/UMG.CanvasPanelSlot:SetPosition"),
+                        STR("InPosition"), vector_struct, box.origin);
+                };
+                if (!move(row.pointer.Get(), layout->icon) || !move(row.pointer_name.Get(), layout->label)) return false;
+            }
+            if (layout.has_value() != row.marker.has_value() &&
+                !show_hud_part(row.pointer.Get(), layout.has_value())) return false;
+            if (named != row.marker_name_visible && !show_hud_part(row.pointer_name.Get(), named)) return false;
+            row.marker = layout ? point : std::nullopt;
+            row.marker_name_visible = named;
+        }
+        return true;
     }
 
     bool update_party_row(PartyHudWidgets& row, const surface::PartyRow& player, std::size_t index,
-        U::UObject* controller, Vec viewport, double scale, bool layout_changed,
-        const silverfish::native_session_exit_input::PartyHudPreferences& settings)
+        U::UObject* controller, double scale, bool layout_changed, const HudSettings& settings)
     {
         static const bool has_renderer = std::wstring_view{GetCommandLineW()}.find(L"-nullrhi") == std::wstring_view::npos;
         const auto now = std::chrono::steady_clock::now();
@@ -214,7 +319,7 @@
                 party_camera.next = now + std::chrono::milliseconds{250};
             }
         }
-        layout_changed |= shown != row.portrait_ready;
+        layout_changed |= row.percent == -2 || shown != row.portrait_ready;
         if (layout_changed)
         {
             auto* style = object(party_hud.view.Get(), STR("TextBlock_Notes"));
@@ -223,9 +328,9 @@
                 !copy_style(row.pointer_name.Get(), style, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"),
                     STR("InFontInfo"), font_struct, static_cast<float>(15 * scale))) return false;
         }
-        if (row.label != player.name)
+        if (row.label != player.name || row.downed != player.downed)
         {
-            const auto label = party_display_name(player.name);
+            const auto label = party_display_name(player.name, player.downed);
             for (auto* widget : {row.name.Get(), row.pointer_name.Get()})
                 if (!text(widget, native_function(widget, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), label, true))
                     return false;
@@ -240,27 +345,14 @@
         }
         const bool health_changed = row.percent != player.percent;
         row.percent = player.percent;
-        if (settings.roster && (layout_changed || health_changed || !row.card_visible) &&
-            !position_party_card(row, index, scale)) return false;
-
+        const bool health = settings.health && row.percent >= 0;
+        const bool card = settings.roster && (row.portrait_ready || settings.names || health);
         row.marker_pawn = player.marker ? player.pawn : nullptr;
-        auto point = settings.markers && player.marker ? hud_marker_position(controller, *player.marker) : std::nullopt;
-        if (point && (point->x < 16 || point->y < 41 * scale + 8 || point->x > viewport.x - 16 || point->y > viewport.y - 8))
-            point.reset();
-        if (point && (!row.marker || layout_changed || std::abs(row.marker->x - point->x) > .75 ||
-                std::abs(row.marker->y - point->y) > .75))
+        if (layout_changed || health_changed || row.card_visible != card)
         {
-            if (!position_party_pointer(row, *point, viewport, scale)) return false;
-            row.marker = point;
-        }
-        else if (!point) row.marker.reset();
-
-        if (layout_changed || health_changed || row.card_visible != settings.roster || row.pointer_visible != point.has_value())
-        {
-            if (!show_hud_parts(row, settings.roster, settings.names, settings.health && row.percent >= 0, point.has_value()))
-                return false;
-            row.card_visible = settings.roster;
-            row.pointer_visible = point.has_value();
+            if (card && !position_party_card(row, index, scale, settings.names, health)) return false;
+            if (!show_party_card(row, card, settings.names, health)) return false;
+            row.card_visible = card;
         }
         return true;
     }

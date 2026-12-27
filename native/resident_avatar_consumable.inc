@@ -160,7 +160,7 @@
         }
     }
 
-    bool position_use(UseProp& use, double elapsed)
+    bool position_use(UseProp& use, double elapsed, U::UObject* head_pivot = nullptr)
     {
         // These are the three eased DisplayMesh moves in Consumable_Master_BP.
         const auto ease = [](double fraction) {
@@ -183,20 +183,40 @@
                     !query.fname(STR("InSocketName"), joint)) return {};
                 return query.structure_result<Vector>(vector_struct);
             };
-            const auto hand = socket(STR("Weapon_Socket01"));
-            const auto neck = socket(STR("HeadSocket"));
-            const auto yaw = pawn->K2_GetActorRotation().GetYaw() * .017453292519943295;
-            if (use.oral && hand && neck && use_coordinates(*hand, 1e7) && use_coordinates(*neck, 1e7) &&
-                std::isfinite(yaw) && std::hypot((*hand)[0] - (*neck)[0], (*hand)[1] - (*neck)[1],
-                                                (*hand)[2] - (*neck)[2]) < 160.)
+            if (use.oral)
             {
-                const Vector target{(*neck)[0] + 24. * std::cos(yaw), (*neck)[1] + 24. * std::sin(yaw),
-                    (*neck)[2] + 4.};
-                Vector at{};
-                for (std::size_t i = 0; i < at.size(); ++i) at[i] = std::lerp((*hand)[i], target[i], lift);
-                Call move_to{use.prop.Get(), STR("/Script/Engine.SceneComponent:K2_SetWorldLocation"), 4};
-                return move_to.structure(STR("NewLocation"), vector_struct, at) &&
-                    move_to.boolean(STR("bSweep"), false) && move_to.boolean(STR("bTeleport"), true) && move_to.run();
+                // Use the same animated face frame as the binoculars so the
+                // bite stays in front of the snout while looking or leaning.
+                const auto hand = socket(STR("Weapon_Socket01"));
+                std::optional<Vector> target;
+                if (reflect::live(head_pivot) && reflect::owner(head_pivot) == pawn &&
+                    object(head_pivot, STR("AttachParent")) == body)
+                {
+                    Call origin{head_pivot, STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"), 1};
+                    if (const auto face = origin.structure_result<Transform>(transform_struct))
+                    {
+                        const auto point = arms::plus(face->Translation, arms::rotate(face->Rotation, {24., 0., 4.}));
+                        target = Vector{point.X, point.Y, point.Z};
+                    }
+                }
+                if (!target)
+                {
+                    const auto neck = socket(STR("HeadSocket"));
+                    const auto yaw = pawn->K2_GetActorRotation().GetYaw() * .017453292519943295;
+                    if (neck && std::isfinite(yaw))
+                        target = Vector{(*neck)[0] + 24. * std::cos(yaw), (*neck)[1] + 24. * std::sin(yaw),
+                            (*neck)[2] + 4.};
+                }
+                if (hand && target && use_coordinates(*hand, 1e7) && use_coordinates(*target, 1e7) &&
+                    std::hypot((*hand)[0] - (*target)[0], (*hand)[1] - (*target)[1],
+                               (*hand)[2] - (*target)[2]) < 160.)
+                {
+                    Vector at{};
+                    for (std::size_t i = 0; i < at.size(); ++i) at[i] = std::lerp((*hand)[i], (*target)[i], lift);
+                    Call move_to{use.prop.Get(), STR("/Script/Engine.SceneComponent:K2_SetWorldLocation"), 4};
+                    return move_to.structure(STR("NewLocation"), vector_struct, at) &&
+                        move_to.boolean(STR("bSweep"), false) && move_to.boolean(STR("bTeleport"), true) && move_to.run();
+                }
             }
             pose.location = {0., 0., 4. * lift};
             pose.rotation[0] += 18. * lift;
@@ -254,7 +274,10 @@
             }
         if (!mesh_asset(mount, authored, false) || !move(prop, Pose{{}, {}, pose->scale}, &mount)) return refuse();
         if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot.authored)) return refuse();
-        if (!move(prop, Pose{{}, {}, slot.authored.scale}, &mount) ||
+        // A remote non-food prop starts in its authored hand orientation.
+        // Avoid one frame of identity rotation before its first use update.
+        const auto rotation = id >= 0 && !slot.oral ? slot.authored.rotation : Vector{};
+        if (!move(prop, Pose{{}, rotation, slot.authored.scale}, &mount) ||
             !reflect::set_visible(prop, true) || !mount.attached_current()) return refuse();
         return true;
     }
@@ -305,7 +328,7 @@
             const auto elapsed = std::chrono::duration<double>(now - use.start).count();
             if (!present || !rig || rig->pawn != use.pawn.Get() || rig->body != use.body.Get() || use.visit != visit ||
                 use.world.Get() != world || !use.prop.Get() || reflect::flag(rig->pawn, STR("Dead")) != false ||
-                elapsed >= use.duration + .8 || !position_use(use, elapsed))
+                elapsed >= use.duration + .8 || !position_use(use, elapsed, rig->head_pivot))
                 stop_use(use);
             else hide_equipment(use);
         }

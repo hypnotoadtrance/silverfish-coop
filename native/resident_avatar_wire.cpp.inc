@@ -242,12 +242,14 @@
         {
             const auto work = silverfish::steam_frame_timing::WorkTimer{silverfish::steam_frame_timing::Work::avatar_projection};
             avatar_view::sync(seat, avatar_projection.session, avatar_projection.visit, avatar_projection.peers);
+            // Match the intermediate frames. Otherwise each roster update
+            // can aim the gun and light using the previous frame's head pose.
+            render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
+                avatar_projection.peers, avatar_projection.party);
             avatar_equipment::retain(seat.world, avatar_projection.visit, avatar_projection.peers);
             for (const auto& peer : avatar_projection.peers)
                 if (const auto rig = avatar_view::components(seat.world, peer.player_id))
                     avatar_equipment::sync(seat.world, peer, *rig);
-            render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
-                avatar_projection.peers, avatar_projection.party);
         }
         advance_party_hud(seat, avatar_projection.party);
         if (environment_enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"))
