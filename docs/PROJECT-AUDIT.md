@@ -1,8 +1,8 @@
 # Co-op stabilization audit
 
-Use **rc-5158598** for the current handoff. [Release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/51585980647f54a0f1f9dbf830b2e1a1b1153810)
+This audit records **rc-5158598**. See [recent regression results](MULTIPLAYER-REGRESSION.md) and the [release index](RELEASES.md#latest-test-build) · [Source at build](https://github.com/hypnotoadtrance/silverfish-coop/commit/51585980647f54a0f1f9dbf830b2e1a1b1153810)
 
-## Current verification
+## Verification at the time of the audit
 
 | Check | Result |
 | --- | --- |

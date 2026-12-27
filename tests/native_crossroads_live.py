@@ -359,19 +359,25 @@ async def run_crossroads(seats, shared, proof, review):
         await command("player-ranged-approach")
         for step, expected in (
                 ("binoc", "Rifle_Lowered_BlendSpace"), ("binoc-aim", "Rifle_Aiming_Idle"),
+                ("binoc-reverse-aim", "Rifle_Aiming_Idle"),
                 ("binoc-up-aim", "Rifle_Aiming_Idle"), ("binoc-scan-aim", "Rifle_Aiming_Idle"),
                 ("binoc-down-aim", "Rifle_Aiming_Idle"), ("binoc-walk-aim", "RifleWalk_BlendSpace"),
                 ("binoc-low-aim", "RifleCrouch_BlendSpace"), ("binoc-lower", "Rifle_Lowered_BlendSpace"),
                 ("pistol", "HandGun_Lowered_BlendSpace"), ("offhand", "HandGun_Lowered_OneHand_BlendSpace"),
                 ("unarmed", "Unarmed_Walk_Blendspace"), ("idle", "Rifle_Lowered_BlendSpace"),
                 ("walk", "Rifle_Lowered_BlendSpace"), ("run", "Rifle_Lowered_BlendSpace"),
-                ("pace", "Rifle_Lowered_BlendSpace"), ("pulse", "Rifle_Lowered_BlendSpace"),
-                ("aim", "Rifle_Aiming_Idle"), ("lean-aim", "Rifle_Aiming_Idle"), ("walk-aim", "RifleWalk_BlendSpace"),
+                ("pace", "Rifle_Lowered_BlendSpace"), ("stride-aim", "RifleWalk_BlendSpace"),
+                ("pulse", "Rifle_Lowered_BlendSpace"), ("pan", "Rifle_Lowered_BlendSpace"),
+                ("stow-aim", "Rifle_Aiming_Idle"), ("stow", "Rifle_Lowered_BlendSpace"),
+                ("aim", "Rifle_Aiming_Idle"), ("profile-aim", "Rifle_Aiming_Idle"),
+                ("lean-aim", "Rifle_Aiming_Idle"), ("lean-down-aim", "Rifle_Aiming_Idle"),
+                ("walk-aim", "RifleWalk_BlendSpace"),
                 ("crouch", "RifleCrouch_BlendSpace"), ("crouch-walk", "RifleCrouch_BlendSpace"),
                 ("crouch-aim", "RifleCrouch_BlendSpace"),
                 ("crouch-empty", "Crouching_Idle"), ("crouch-empty-walk", "Crouched_Walking"),
                 ("rise-empty", "Unarmed_Walk_Blendspace"), ("air", "Rifle_Falling"),
-                ("land", "Falling_To_Landing_Subtle"), ("ladder", "Climbing_A_Rope"),
+                ("land", "Falling_To_Landing_Subtle"), ("air-run", "Rifle_Falling"),
+                ("land-run", "Rifle_Lowered_BlendSpace"), ("ladder", "Climbing_A_Rope"),
                 ("climb", "Climbing_A_Rope"), ("stop-climb", "Climbing_A_Rope"),
                 ("resume-climb", "Climbing_A_Rope"), ("float", "Treading_Water"), ("swim", "Swimming"),
                 ("sprint-swim", "SwimmingFast"), ("reload", "Reloading"), ("throw", "Toss_Grenade"),
@@ -379,7 +385,7 @@ async def run_crossroads(seats, shared, proof, review):
                 ("melee-slash", "Standing_Melee_Attack_Horizontal"),
                 ("melee-back", "Standing_Melee_Attack_Backhand"),
                 ("melee-down", "Standing_Melee_Attack_Downward"),
-                ("use", "Reloading"), ("hit", "Light_Hit_Reaction01"),
+                ("bite", "Unarmed_Walk_Blendspace"), ("use", "Reloading"), ("hit", "Light_Hit_Reaction01"),
                 ("down", "Prone"), ("crawl", "Low_Crawl"), ("rise", "Stand_Up"),
                 ("restored", "Rifle_Lowered_BlendSpace")):
             if step == "idle":
@@ -387,16 +393,19 @@ async def run_crossroads(seats, shared, proof, review):
                 await asyncio.sleep(.8)
             review.mark("Animation / " + step)
             assert await command("anim-" + step) == ["queued", "queued"]
-            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9, "pace": 2., "binoc": 1.3, "binoc-aim": 1.2, "binoc-lower": 1.}.get(step, .64))
+            await asyncio.sleep({"reload": 1.5, "rise": 1., "throw": .9, "pace": 2., "binoc": 1.3, "binoc-aim": 1.2, "binoc-lower": 1.,
+                                 "binoc-reverse-aim": 1., "bite": 3., "profile-aim": 1.6}.get(step, .64))
             values = clips[step] = await command("anim-read")
             for role, value in zip(both, values):
                 fields = value.split(",")
                 stats = {k: int(v) for k, sep, v in (field.rpartition("-") for field in fields) if sep and v.isdecimal()}
-                if expected not in fields or (step in ("hold", "pulse") and any(
+                if "stride-reset" in fields or expected not in fields or (step in ("hold", "pulse", "land-run") and any(
                         field != expected and "-" not in field for field in fields)):
                     issues.append(f"{role} {step} expected {expected}, got {value}")
-                if step in ("walk", "run", "crouch", "rise-empty", "binoc-aim", "binoc-scan-aim") and stats.get("mid", 0) < 2:
+                if step in ("walk", "run", "crouch", "rise-empty", "binoc-aim", "binoc-scan-aim", "land-run", "pan", "bite") and stats.get("mid", 0) < 2:
                     issues.append(f"{role} {step} missing intermediate poses {value}")
+                if step.endswith("aim") and not step.startswith("binoc") and stats.get("centidegrees", 999) > 25:
+                    issues.append(f"{role} {step} rifle axis differs from sight line {value}")
                 if step in ("rise-empty", "crouch") and stats.get("changes", 0) > 1:
                     issues.append(f"{role} extra stance change {step} {value}")
                 if step in ("ladder", "stop-climb") and stats.get("cursor", 999) > 3:

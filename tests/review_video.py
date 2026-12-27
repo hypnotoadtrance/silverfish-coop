@@ -216,10 +216,8 @@ def encode(case):
     origin = min(frames[0][0] for frames in available.values())
     last = max(frames[-1][0] for frames in available.values())
     count = math.ceil((last - origin) / PERIOD) + 1
-    # Each isolated process records at most 600 samples. The multi-map
-    # route takes one every 300 ms, other fixtures every 200 ms.
-    limit = 185 if (case / "pair/campaign-enabled.json").is_file() else 125
-    if count > limit * FPS or count < 2:
+    # Startup can be sampled more sparsely to cover longer grouped runs.
+    if any(len(frames) > 600 for frames in available.values()) or not 2 <= count <= 185 * FPS:
         raise RuntimeError("Missing or inconsistent video timestamps")
     error = coverage_error(available, timing)
     receipt = dict(timing, interrupted=interrupted, fps=FPS, duration=count/FPS, views={}, origin_ns=origin, coverage_error=error,

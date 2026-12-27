@@ -2351,20 +2351,30 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(guest.title_join, "public_lobbies", new_callable=AsyncMock) as search:
             search.return_value = listings
-            await forms.open("steam-public")
+            first = await forms.open("steam-public")
+            self.assertEqual(first.heading, "Public Steam Lobbies (1/3)")
             self.assertEqual((await forms.handle("next", {})).focus, anchor)
             self.assertEqual((await forms.handle("refresh", {})).focus, anchor)
 
             search.return_value = (*listings[:7], *listings[8:], listings[7])
             moved = await forms.handle("refresh", {})
             self.assertEqual(moved.focus, anchor)
+            self.assertEqual(moved.heading, "Public Steam Lobbies (3/3)")
             self.assertIn("previous", {item.key for item in moved.choices})
             self.assertNotIn("next", {item.key for item in moved.choices})
 
             search.return_value = listings[:6]
             shrunk = await forms.handle("refresh", {})
             self.assertEqual(shrunk.focus, f"lobby-{LOBBY}")
+            self.assertEqual(shrunk.heading, "Public Steam Lobbies")
             self.assertNotIn("previous", {item.key for item in shrunk.choices})
+
+            forms._lobbies_expires = 0
+            search.return_value = listings[1:6]
+            vanished = await forms.handle(shrunk.focus, {})
+            self.assertEqual(vanished.focus, "refresh")
+            self.assertIn("no longer available", vanished.note)
+            self.assertNotIn(shrunk.focus, {item.key for item in vanished.choices})
 
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)

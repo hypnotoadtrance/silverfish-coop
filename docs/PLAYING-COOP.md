@@ -15,7 +15,7 @@ Use the Windows Steam version of Project Silverfish and the same co-op release c
 
 Choose **Multiplayer → Host Game**. **New Game** opens the stock character creator. Give the campaign a name or let the game name it from its location and date. **Load Game** restores the selected multiplayer campaign.
 
-In **Network**, choose **Steam Networking** or **Direct IP**. Either mode supports **Require password**. **Friendly fire** is off by default and can be enabled for a hosting session.
+Choose **Steam Networking** or **Direct IP** in the network row. If you choose Steam, the row shows the lobby access level. Turn **Password** on to require a password in either mode. **Friendly Fire** is off by default.
 
 Supported saves occur at stock save boundaries such as resting, a level transition, and **Save and Quit**. After an unexpected exit, the host can load the last committed checkpoint. [Recovery steps](#rejoin-and-resume)
 
@@ -26,7 +26,7 @@ On the host PC, open **Multiplayer → Host Game → Manage Saves** and choose a
 - **Manage Characters → Delete Character** removes one guest character from that campaign.
 - **Delete Save** removes the campaign, including the host and guest characters.
 
-Both actions ask for confirmation, with **Cancel** selected first. Confirmed deletions are permanent. The host’s co-op workspace and the game’s singleplayer save slots are separate.
+Both actions show the save name and timestamp, with **Cancel** selected first. Check the creator before deleting a character. Confirmed deletions are permanent. The host’s co-op workspace and the game’s singleplayer save slots are separate.
 
 ## Join from the co-op title
 
@@ -50,7 +50,7 @@ The Public lobby list shows the advertised build and flags incompatibilities. Se
 
 ## Party HUD
 
-The upper-left party HUD shows connected teammates’ names, portraits, and health. A yellow name marker appears over visible teammates more than five metres away.
+The upper-left party HUD shows teammates’ names, portraits and health. **DOWN** appears beside the name of a teammate who needs reviving. A yellow triangle marks teammates more than five metres away. Near the screen edge or roster, the name can hide while the triangle stays visible.
 
 Choose **Multiplayer Options** in the pause menu to adjust the HUD size and toggle its elements.
 

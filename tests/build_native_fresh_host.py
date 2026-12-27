@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "7ccc72dbd35d9bf4f2c47d2c65a82bce1f88231c"
+RELEASE = "c088f443ef3a84c39622690972d7aaa7cb8248a3"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -147,26 +147,28 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
         equipment = "native/resident_avatar_equipment.cpp"
         model = subprocess.check_output(["git", "show", f"{RELEASE}:{equipment}"], cwd=REPO).decode()
         model = replace(model, "void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,",
-                        """bool pair_binoculars();
-bool pair_lenses_settled(bool raised)
-{
-    for (const auto& [id, view] : views)
-    {
-        const auto& lens = view.lenses;
-        auto* mesh = lens.mesh.Get();
-        const auto avatar = silverfish::resident_avatar_view::components(U::Cast<U::UWorld>(view.world.Get()), id);
-        if (mesh && avatar && lens.raised == raised && lens.covered == raised && lens.start == Clock::time_point{} &&
-            object(mesh, STR("AttachParent")) == (raised ? avatar->head_pivot : lens.grip.Get()) &&
-            reflect::flag(mesh, STR("bVisible")) == true) return true;
-    }
-    return false;
-}
-
-void equipment::sync(U::UWorld* world, const appearance::Descriptor& original,""")
+                        (REPO / "tests/fixtures/native_equipment_review.cpp.inc").read_text(encoding="utf-8-sig") +
+                        """void equipment::sync(U::UWorld* world, const appearance::Descriptor& original,""")
         model = replace(model, "    const resident_avatar_view::Components& avatar, bool between_samples)\n{",
                         """    const resident_avatar_view::Components& avatar, bool between_samples)
 {
     auto descriptor = original;
+    const auto step = pair_review_step();
+    if (!step.empty() && step != "end")
+    {
+        descriptor.look.held_class = "/Game/Classes/Weapons/Wep_BattleRifle_01.Wep_BattleRifle_01_C";
+        descriptor.look.held_kind = appearance::Held::long_gun;
+    }
+    if (step == "pistol" || step == "offhand")
+    {
+        descriptor.look.held_class = "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C";
+        descriptor.look.held_kind = appearance::Held::handgun;
+    }
+    if (step.starts_with("melee"))
+    {
+        descriptor.look.held_class = "/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C";
+        descriptor.look.held_kind = appearance::Held::utility;
+    }
     if (pair_binoculars())
     {
         descriptor.look.held_class = silverfish::resident_avatar_motion::binoculars;
@@ -370,11 +372,15 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
 
         rebuilt = [(match, compiled)]
         if component == "gameplay":
-            for relative_extra in extra_units:
-                if relative_extra in changed:
-                    extra = source / relative_extra
-                    entry, = (row for row in entries if Path(row["file"]).name == extra.name)
-                    rebuilt.append((entry, compile_unit(entry, extra, directory, cache, dev_shell)))
+            # Every unit has its own response file, log, object and PDB.
+            # Keep the link order deterministic while building a grouped run.
+            def rebuild(relative_extra):
+                extra = source / relative_extra
+                entry, = (row for row in entries if Path(row["file"]).name == extra.name)
+                return entry, compile_unit(entry, extra, directory, cache, dev_shell)
+
+            with ThreadPoolExecutor(max_workers=4) as units:
+                rebuilt.extend(units.map(rebuild, (name for name in extra_units if name in changed)))
 
         # Stamp the private source revision into the two private DLLs.
         provenance_name = f"{target}_provenance.cpp"

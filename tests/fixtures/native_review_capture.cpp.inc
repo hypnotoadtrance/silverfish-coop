@@ -14,7 +14,7 @@ namespace review_video
     std::optional<U::FWeakObjectPtr> observer, subject, controller;
     std::chrono::steady_clock::time_point framing_until{};
 
-    bool paired_framing{}, measuring{};
+    bool paired_framing{}, measuring{}, profile{};
 
     void frame_camera(U::UWorld* world)
     {
@@ -31,7 +31,7 @@ namespace review_video
         // When both seats frame each other, following the other controller's
         // yaw would turn the two cameras into a feedback loop.
         const auto origin = static_cast<U::AActor*>(local)->K2_GetActorLocation();
-        const auto angle = paired_framing ? std::atan2(origin.Y() - target.Y(), origin.X() - target.X()) :
+        const auto angle = paired_framing ? std::atan2(origin.Y() - target.Y(), origin.X() - target.X()) + (profile ? .72 : 0.) :
             peer->K2_GetActorRotation().GetYaw() / degrees;
         const auto dx = 215. * std::cos(angle) - (paired_framing ? 0. : 54.) * std::sin(angle);
         const auto dy = 215. * std::sin(angle) + (paired_framing ? 0. : 54.) * std::cos(angle);
@@ -56,16 +56,18 @@ namespace review_video
         using Clock = std::chrono::steady_clock;
         using namespace std::chrono_literals;
         const auto now = Clock::now();
-        // Cover the full multi-map campaign within the same 600-frame budget.
-#ifdef SILVERFISH_TEST_CAMPAIGN
-        constexpr auto interval = 300ms;
-#else
-        constexpr auto interval = 200ms;
-#endif
-        static const auto end = now + 600 * interval;
+        // Spend the same fixed screenshot budget on action rather than
+        // title/loading screens. Camera updates only run for captured frames.
+        static unsigned remaining = 600;
+        static const auto end = now + 180s;
         static auto next = now;
-        if (measuring || now < next || now >= end) return;
-        next = now + interval;
+        if (measuring || now < next || now >= end || !remaining) return;
+        --remaining;
+#ifdef SILVERFISH_TEST_CAMPAIGN
+        next = now + 300ms;
+#else
+        next = now + (!observer && !paired_framing ? 350ms : 200ms);
+#endif
         auto* world = silverfish::native_title_startup::command_world(engine);
         if (!reflected::live(world)) return;
         frame_camera(world);

@@ -1,5 +1,6 @@
 // Included only in a disposable pair. Override one peer's presentation inputs,
 // then record the asset the engine actually bound to its live single-node rig.
+bool pair_food_contact();
 namespace
 {
     std::string review_step, observed_clip;
@@ -9,6 +10,7 @@ namespace
     Clock::time_point first_sample{}, last_sample{};
     std::vector<double> gaps;
     int advancing{}, intermediate{}, switches{};
+    bool phase_verified{}, partial_lower{};
     std::optional<float> cursor;
     U::FWeakObjectPtr last_clip;
     void review_pose(Pose& pose, const view::Components& rig, motion::Peer peer, Clock::time_point now)
@@ -21,15 +23,19 @@ namespace
             peer.health = step == "hit" ? 70 : 100;
             if (step == "walk" || step == "run" || step == "walk-aim" || step == "crouch-empty-walk" || step == "crouch-walk" || step == "crawl")
                 sample.flags |= motion::moving;
-            if (step == "run") sample.flags |= motion::sprinting;
+            if (step == "run" || step == "land-run") sample.flags |= motion::moving | motion::sprinting;
+            if (step == "stride-aim") sample.flags |= motion::moving;
+            if (step == "pan") sample.aim->yaw = quantize(rig.pawn->K2_GetActorRotation().GetYaw() + .25);
+            if (step == "bite") { sample.aim->pitch = 1800; sample.lean = -1200; }
             if (step == "pace") sample.flags |= motion::moving;
             if (step == "pulse" && (!samples || now - first_sample < std::chrono::milliseconds{48}))
                 sample.flags |= motion::crouched;
             if (step.starts_with("crouch")) sample.flags |= motion::crouched;
             if (step.ends_with("aim")) sample.flags |= motion::aiming;
             if (step == "lean-aim") { sample.lean = 1800; sample.aim->pitch = 1400; }
+            if (step == "lean-down-aim") { sample.lean = -1800; sample.aim->pitch = -2100; }
             if (step == "interact" || step == "hold") sample.flags = motion::interacting;
-            if (step == "air") sample.flags = motion::falling;
+            if (step == "air" || step == "air-run") sample.flags = motion::falling;
             if (step == "ladder" || step == "stop-climb") sample.flags = motion::climbing;
             if (step == "climb" || step == "resume-climb") sample.flags = motion::climbing | motion::moving;
             if (step == "float") sample.flags = motion::swimming;
@@ -43,6 +49,8 @@ namespace
             {
                 peer.held = avatar::Held::optic;
                 peer.equipment = motion::binoculars;
+                if (step == "binoc-reverse-aim" && (!samples || now - first_sample < std::chrono::milliseconds{120}))
+                    sample.flags &= ~motion::aiming;
                 if (step == "binoc-up-aim") sample.aim->pitch = 2300;
                 if (step == "binoc-scan-aim") sample.aim->yaw = quantize(rig.pawn->K2_GetActorRotation().GetYaw() + 35.);
                 if (step == "binoc-down-aim") sample.aim->pitch = -2200;
@@ -65,11 +73,29 @@ namespace
                 if (step == "use") play(motion::Action::use, .65);
             }
         }
+        // Read the actual single node immediately before and after a live
+        // asset change. Clip names alone cannot reveal a reset to frame zero.
+        const auto phase = [&]() -> std::optional<float> {
+            if (!pose.clip) return {};
+            const PlaybackBinding b{rig.pawn->GetWorld(), rig.pawn, rig.body, pose.mesh.Get(), pose.instance.Get(), peer.player_id};
+            return b.phase(playing.assets[static_cast<std::size_t>(*pose.clip)].Get());
+        };
+        const bool check_phase = step == "stride-aim" || step == "sprint-swim";
+        const auto before = check_phase ? phase() : std::nullopt;
+        const auto previous = pose.clip;
         animate(pose, rig, peer, now);
+        if (before && previous != pose.clip)
+            if (const auto after = phase()) phase_verified = std::abs(*after - *before) < .002f;
+        if (step == "bite" && pair_food_contact()) ++intermediate;
+        if (step == "land-run" && pose.lean.applied_forward > .15) ++intermediate;
+        if (step == "pan" && pose.angles && peer.sample && peer.sample->aim &&
+            std::abs(std::remainder((*pose.angles)[1] - peer.sample->aim->yaw / 100., 360.)) < .001) ++intermediate;
+        if (step == "binoc-reverse-aim" && !pose.aiming && pose.lean.forward > .1 && pose.lean.forward < 9.9)
+            partial_lower = true;
         if (step == "binoc-aim" && pose.lean.forward > 10.3) ++intermediate;
         if (step == "binoc-scan-aim" && std::abs(pose.lean.roll) > 2.) ++intermediate;
         if (step == "binoc-lower" && pose.lean.forward > .1) return;
-        if (step == "lean-aim")
+        if (step == "lean-aim" || step == "lean-down-aim")
         {
             lean_base_seen |= pose.lean.base.has_value();
             lean_setter_seen |= body_writer.ready();
@@ -87,7 +113,7 @@ namespace
                 (step == "crouch" && pose.stance > .05 && pose.stance < .95) ||
                 (step == "rise-empty" && pose.stance > .05 && pose.stance < .95)) ++intermediate;
         }
-        if (step == "unarmed" || step == "rise-empty" || step.starts_with("crouch-empty")) pose.stowed = true;
+        if (step == "stow" || step == "unarmed" || step == "rise-empty" || step.starts_with("crouch-empty")) pose.stowed = true;
         if (step.empty() || !player.ready() || !live(rig.body)) return;
         auto* node = player.single_node(rig.body);
         auto* current = node ? read(player.current, node) : nullptr;
@@ -111,6 +137,8 @@ namespace
     }
 }
 
+std::string_view pair_review_step() { return review_step; }
+std::string pair_aim_direction();
 bool pair_binoculars() { return review_step.starts_with("binoc"); }
 bool pair_lenses_settled(bool raised);
 
@@ -118,6 +146,9 @@ std::string pair_animation(std::string_view step)
 {
     if (step == "read")
     {
+        if ((review_step == "stride-aim" || review_step == "sprint-swim") && !phase_verified)
+            return "stride-reset," + observed_clip;
+        if (review_step == "binoc-reverse-aim" && !partial_lower) return "missing-reversal";
         if (pair_binoculars() && !pair_lenses_settled(review_step.ends_with("aim"))) return "missing-lenses";
         if (review_step == "lean-aim" && observed_clip.empty())
             return !lean_base_seen ? "missing-base" : !lean_setter_seen ? "missing-setter" : "missing-tilt";
@@ -127,11 +158,13 @@ std::string pair_animation(std::string_view step)
             const auto seconds = std::max(.01, std::chrono::duration<double>(last_sample - first_sample).count());
             return observed_clip + std::format(",updates-{},p95ms-{},cursor-{},mid-{},changes-{}",
                 int(gaps.size() / seconds), int(std::ceil(gaps[gaps.size() * 95 / 100])),
-                int(advancing / seconds), intermediate, switches);
+                int(advancing / seconds), intermediate, switches) +
+                (review_step.ends_with("aim") && !pair_binoculars() ? pair_aim_direction() : std::string{});
         }
         return observed_clip.empty() ? "missing" : observed_clip;
     }
     lean_base_seen = lean_setter_seen = false;
+    phase_verified = partial_lower = false;
     samples = advancing = intermediate = switches = 0;
     last_clip.Reset();
     gaps.clear();

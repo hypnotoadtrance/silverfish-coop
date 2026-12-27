@@ -91,11 +91,21 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
     if (action.starts_with("anim-"))
     {
         review_video::measuring = action == "anim-pace";
+        review_video::profile = action == "anim-profile-aim";
         auto* peer = U::Cast<U::AActor>(scene.partner.Get());
         if (!reflection::live_actor(peer, world)) return reject("review_peer_missing");
         review_video::paired_framing = action != "anim-end";
         if (action != "anim-end") review_video::face_peer(local, peer, true);
         else review_video::framing_until = {};
+        if (action == "anim-bite")
+        {
+            namespace equipment = silverfish::resident_avatar_equipment;
+            const auto id = silverfish::native_stock_footsteps::player_id(world, peer);
+            const auto point = peer->K2_GetActorLocation();
+            if (!id || !(equipment::play_consumable(world, local.actor, avatar_projection.visit, *id,
+                "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C",
+                {point.X(), point.Y(), point.Z()}) & equipment::use_visual)) return reject("missing_food_mesh");
+        }
         result = pair_animation(action.substr(5));
         return {true, false, result};
     }

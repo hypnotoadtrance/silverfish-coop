@@ -4,9 +4,11 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-7ccc72d
+## Retest on rc-c088f44
 
-Try binoculars while standing, walking and crouching. Watch the hands as the other player sweeps their gaze sideways, looks up and switches equipment.
+Watch a teammate switch from a run to an aimed walk, land while moving and crouch. Reverse binocular aim mid-lift and try eating while looking around. Check that the item stays in the hand and that the weapon returns afterward.
+
+Pan past a distant teammate and try a rescue. Check the overhead marker, the DOWN label and the rescuer's progress bar with your usual HUD settings.
 
 The previous Steam playtest ended at **Lost to the Zone**. Use a disposable campaign to check recovery. [See the local regression results](MULTIPLAYER-REGRESSION.md).
 

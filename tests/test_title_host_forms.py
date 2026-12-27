@@ -2,7 +2,9 @@ import asyncio
 from dataclasses import replace
 import threading
 import unittest
+from unittest.mock import patch
 
+from tools.silverfish.native_title_forms import _encode
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
 from tools.silverfish.title_host_forms import HostForms
@@ -65,6 +67,50 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.operations.count(("delete-save", None)), 1)
         self.assertIsNone(self.forms.selected_campaign(ENTRY.name))
 
+    async def test_confirmation_identifies_long_or_automatic_saves_and_guest_without_exceeding_wire_bounds(self):
+        self.character = (CHARACTER[0], "A" * 56, "B" * 56, "-")
+        for name in ("C" * 63 + "1", "campaign-" + "c" * 32):
+            self.entry = replace(ENTRY, name=name)
+            await self.forms.open()
+            page = await self.forms.handle("manage", {})
+            await self.forms.handle(action(page, "save-"), {})
+            roster = await self.forms.handle("characters", {})
+            await self.forms.handle(action(roster, "character-"), {})
+            character = await self.forms.handle("delete-character", {})
+            self.assertIn(self.character[1], character.note)
+            self.assertIn(self.character[2], character.note)
+            for expected in ("host-character", "host-characters", "host-save"):
+                self.assertEqual((await self.forms.handle("back", {})).name, expected)
+            save = await self.forms.handle("delete-save", {})
+            for confirmation in (character, save):
+                self.assertIn(name if len(name) == 64 else ENTRY.map_label, confirmation.note)
+                self.assertIn(ENTRY.saved_at, confirmation.note)
+                self.assertEqual(confirmation.focus, "back")
+                self.assertIn(b"This cannot be undone.", _encode(confirmation))
+
+    async def test_network_toggle_rows_stay_single_line_and_stock_mismatch_can_be_rendered(self):
+        await self.forms.open()
+        page = await self.forms.handle("new", {})
+        self.assertIn("Network: Direct IP", [row.label for row in page.choices])
+        for mode in ("friends", "invite", "public"):
+            await self.forms.handle("network", {})
+            await self.forms.handle("steam", {})
+            page = await self.forms.handle(mode, {})
+            self.assertTrue(all(len(row.label.encode()) <= 20 for row in page.choices))
+            self.assertTrue(page.choices[0].label.startswith("Steam: "))
+        with patch("tools.silverfish.title_host_forms.network_stock_ready", return_value=False):
+            mismatch = await self.forms.handle("submit", {})
+        self.assertEqual(mismatch.focus, "submit")
+        self.assertIn(b"Game files do not match", _encode(mismatch))
+
+    async def test_save_validation_keeps_input_and_explains_the_restriction(self):
+        await self.forms.open()
+        await self.forms.handle("new", {})
+        for name, reason in (("CON", "reserves"), ("-invalid", "Start with"), ("a" * 65, "64")):
+            page = await self.forms.handle("submit", {"campaign": name})
+            self.assertEqual((page.focus, page.fields[0].value), ("campaign", name))
+            self.assertIn(reason, page.note)
+
     async def test_manage_characters_stays_usable_while_steam_portraits_load(self):
         account = "76561198000000002"
         self.character = (*CHARACTER[:3], account)
@@ -124,6 +170,7 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         await forms.open()
         await forms.handle("manage", {})
         page = await forms.handle("next", {})
+        self.assertEqual(page.heading, "Manage Saves (2/2)")
         selected = [choice for choice in page.choices if choice.key.startswith("save-")][-1]
         self.assertEqual(selected.detail, "Observatory · 2026-11-28 09:00:00")
         await forms.handle(selected.key, {})
@@ -131,6 +178,7 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         await forms.handle(selected.key, {})
         await forms.handle("characters", {})
         page = await forms.handle("next", {})
+        self.assertEqual(page.heading, "Manage Characters (2/2)")
         target = "character-" + characters[-1][0]
         await forms.handle(target, {})
         self.assertEqual((await forms.handle("back", {})).focus, target)

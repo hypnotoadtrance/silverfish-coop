@@ -1,5 +1,20 @@
 # Multiplayer regression record
 
+## December 26, 2026 · Motion and menu review
+
+**rc-c088f44** keeps the stock movement clips. Compatible changes carry the current stride or stroke forward. Running landings add a small dip, while standing landings retain the stock animation. The display follows the game frame between 20 Hz network samples. A single-node clip switch can still be visible, particularly when the two poses differ.
+
+The review found two problems that clip names alone missed.
+
+- The first paired recording showed a mushroom above the eyes on a leaning character. The revised gesture lifts the right hand with the food. The test checks the visible mesh center against the snout and wrist, and the recording shows the weapon returning afterward.
+- A front view made a level rifle look steep. The display axis was level, but combining a lean with an upward look introduced 3.85° of error on both screens. After combining the rotations, the remaining difference rounded to 0.00° on both rigs for upward and downward leans. The displayed rifle does not control gameplay traces.
+
+Four isolated Direct IP pairs covered the initial audit, hand placement, rifle diagnosis and final verification. The last pair passed 57 controlled cues per observer. Both players cancelled and completed a revive. With screenshots paused for two seconds, playback advanced 122 times per second for the host and 143 for the guest. The 95th percentile gaps were 10 and 8 ms respectively. This measures observer playback on one PC. Video sampled at up to 5 fps shows placement and UI feedback. It cannot establish smoothness at full speed.
+
+The menu checks cover host and join settings, lobby feedback and permanent deletion warnings. Twelve combinations of character name and creator kept the same text layout and button offset with and without a portrait. HUD layout checks cover the screen edge and roster overlap. The pass included 434 focused checks in the checkout and 88 against the packaged worker, plus clean and upgrade preflight checks. One isolated cold start with the release binaries and worker reached the title in 3.43 seconds. Save baselines matched.
+
+The pairs drive observer poses and display equipment in a private build. They do not cover physical input on separate PCs, sound, every weapon and outfit combination, or every screen scale. See the [Steam playtest checklist](KNOWN-ISSUES.md#current-playtest-checks).
+
 ## December 21, 2026 · Binoculars
 
 **rc-7ccc72d** adds a two-handed binocular pose for remote players. The first recording showed the lenses following the head while the hands stayed low. The revised Direct IP pair at 2474c2c passed 47 animation checks per observer, including eight binocular cases. The recording showed the two hands rising with the lenses, tracking a sideways scan and an upward look, and returning to the lowered pose. The final change guards visual cleanup during pawn teardown.
