@@ -1653,7 +1653,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             native_pickup_audio.committed(host, pawn, operation_id, claimed["class_path"], credit=credit)
             if credit is None:
                 row = snapshot if resident or deferred and proof["status"] in ("claimed", "merged") else {}
-                result = native_inventory_grant.with_pickup_row(host, row, result, character, area, inventory_guid)
+                result = native_inventory_grant.with_pickup_row(
+                    host, row, result, character, area, inventory_guid, resident_pawn=pawn if resident else None)
             if resident:
                 if replays is None:
                     replays = host.resident_loot_claim_replays = {}

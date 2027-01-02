@@ -43,7 +43,12 @@ namespace silverfish::native_stock_power
     {
         std::optional<State> state;
         std::string_view reason;
+        // Borrowed on this game-thread call only. The bridge retains weak references.
+        RC::Unreal::UObject *pending_latch{}, *pending_door{};
     };
+
+    Result confirm_latch(const Seat& seat, std::string_view actor, bool desired,
+                         RC::Unreal::UObject* latch, RC::Unreal::UObject* door);
 
     bool uses_stock_interaction(RC::Unreal::UObject* actor, RC::Unreal::UFunction* function);
     // Capture before the stock dispatch so local execution cannot double-toggle.

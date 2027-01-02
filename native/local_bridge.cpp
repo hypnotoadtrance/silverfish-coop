@@ -2592,9 +2592,12 @@ namespace
         std::optional<power::State> state;
         std::uint64_t version{};
         std::string error{"stock_switch_unavailable"};
+        RC::Unreal::FWeakObjectPtr latch, door;
+        BridgeClock::time_point latch_deadline{};
     };
     // As with other resident receipts, keep a bounded in-memory retry window.
     thread_local std::deque<ResidentPowerReceipt> resident_power_receipts;
+    thread_local bool pending_latches{};
 
     struct ResidentCrateRoll
     {
@@ -2633,6 +2636,7 @@ namespace
         resident_retained_power.clear();
         resident_retired_power.clear();
         resident_power_receipts.clear();
+        pending_latches = false;
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
         silverfish::native_anomaly_fields::clear_ordinary_acid();
@@ -2894,6 +2898,46 @@ namespace
         frame.push_back('\n');
     }
 
+    void record_power_result(ResidentPowerReceipt& receipt, const power::Result& result, std::uint64_t version)
+    {
+        if (!result.reason.empty()) receipt.error = result.reason;
+        if (result.state)
+        {
+            receipt.error = "stock_switch_unavailable";
+            if (auto* cache = publish_resident_host_power(receipt.actor, *result.state, version))
+            {
+                receipt.state = result.state;
+                receipt.version = cache->version;
+                receipt.error.clear();
+            }
+        }
+    }
+
+    void settle_pending_latches(const door::Seat& seat, std::uint64_t version)
+    {
+        if (!pending_latches) return;
+        pending_latches = false;
+        const auto now = BridgeClock::now();
+        for (auto& receipt : resident_power_receipts)
+        {
+            if (receipt.latch_deadline == BridgeClock::time_point{}) continue;
+            if (now >= receipt.latch_deadline || receipt.world.Get() != seat.world || receipt.driver.Get() != seat.driver)
+                receipt.error = "stock_switch_toggle_unverified";
+            else
+            {
+                const auto result = power::confirm_latch(seat, receipt.actor, receipt.powered,
+                    receipt.latch.Get(), receipt.door.Get());
+                if (result.pending_latch)
+                {
+                    pending_latches = true;
+                    continue;
+                }
+                record_power_result(receipt, result, version);
+            }
+            receipt.latch_deadline = {};
+        }
+    }
+
     void append_resident_power(std::string& frame, const door::Seat& seat, std::string_view area,
                                std::uint64_t sequence)
     {
@@ -2907,6 +2951,7 @@ namespace
         }
         else
         {
+            settle_pending_latches(seat, sequence);
             power::observe_host(seat, [&](std::string_view actor, const std::optional<power::State>& state,
                                            bool retain_device)
             {
@@ -8501,11 +8546,19 @@ namespace
                         receipt.pawn.Get() == guest->pawn && receipt.save.Get() == guest->save;
                 });
                 replayed = prior != resident_power_receipts.end();
+                const auto version = static_cast<std::uint64_t>(sequence) + 1;
+                if (!replayed && pending_latches && std::ranges::any_of(resident_power_receipts, [&](const auto& row) {
+                    return row.latch_deadline > BridgeClock::now() && row.world.Get() == world && row.actor == name;
+                }))
+                {
+                    // A separate press on this connected latch must wait for its knob to finish.
+                    publish_power_reply(ticket, fields, "hosting", area, sequence, local, "stock_switch_latch_pending", {});
+                    return;
+                }
                 if (!replayed)
                 {
                     ResidentPowerReceipt receipt{world, guest->host.driver, guest->connection,
                         guest->pawn, guest->save, std::string{operation}, std::string{name}, desired};
-                    const auto version = static_cast<std::uint64_t>(sequence) + 1;
                     const auto retained = std::ranges::find(resident_retained_power, name, &ResidentPower::actor);
                     const auto path = name.substr(name.find(' ') + 1);
                     const auto package = path.substr(0, path.find('.'));
@@ -8532,16 +8585,14 @@ namespace
                         std::ranges::find(resident_power, name, &ResidentPower::actor) != resident_power.end())
                     {
                         const auto result = power::dispatch(guest->host, guest->pawn, guest->save, name, desired);
-                        if (!result.reason.empty()) receipt.error = result.reason;
-                        if (result.state)
+                        if (result.pending_latch)
                         {
-                            if (auto* cache = publish_resident_host_power(name, *result.state, version))
-                            {
-                                receipt.state = result.state;
-                                receipt.version = cache->version;
-                                receipt.error.clear();
-                            }
+                            pending_latches = true;
+                            receipt.latch = result.pending_latch;
+                            receipt.door = result.pending_door;
+                            receipt.latch_deadline = BridgeClock::now() + std::chrono::seconds{2};
                         }
+                        record_power_result(receipt, result, version);
                     }
                     if (resident_power_receipts.size() == 256) resident_power_receipts.pop_front();
                     resident_power_receipts.push_back(std::move(receipt));
@@ -8549,6 +8600,12 @@ namespace
                 }
                 if (prior->actor == name && prior->powered == desired)
                 {
+                    // Re-read on the game thread if the retry beats the next host scan.
+                    if (replayed && prior->latch_deadline != BridgeClock::time_point{})
+                    {
+                        settle_pending_latches(guest->host, version);
+                        replayed = false;
+                    }
                     // A lost reply can be retried after another player has used the device.
                     // Return the original observation and keep the newer world state in place.
                     if (prior->state) append_power_state(rows, area, name, *prior->state, prior->version);

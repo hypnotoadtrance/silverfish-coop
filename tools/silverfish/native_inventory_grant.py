@@ -38,7 +38,7 @@ def next_view_revision(host):
     return host.guest_inventory_view_revision
 
 
-def with_pickup_row(host, snapshot, result, character, area, guid):
+def with_pickup_row(host, snapshot, result, character, area, guid, *, resident_pawn=None):
     row = snapshot.get(PICKUP)
     epoch = getattr(host, "zone_epoch", None)
     if character == "host" or not epoch:
@@ -59,6 +59,25 @@ def with_pickup_row(host, snapshot, result, character, area, guid):
     recent[guid] = revision
     if len(recent) > 16:
         del recent[next(iter(recent))]
+    if resident_pawn:
+        # Only typed resident grants reach the stock delta path. Link the
+        # destination to its preceding grant in this recipient's inventory.
+        pending = getattr(host, "resident_pickup_revisions", None)
+        if pending is None:
+            pending = host.resident_pickup_revisions = {}
+        members = getattr(host, "members", None)
+        if members is not None:
+            runtime = next((m.runtime_id for m in members.members if m.character_id == character), None)
+        else:
+            runtime = (getattr(host, "guest", None) or {}).get("runtime_id")
+        visit = epoch, area, resident_pawn, runtime
+        key = character, guid
+        prior = pending.pop(key, None)
+        if prior and prior[0] == visit:
+            row = {**row, "previous_item": prior[1]}
+        pending[key] = visit, revision
+        if len(pending) > party.RECENT_ACTIONS * 4:
+            del pending[next(iter(pending))]
     return {**result, PICKUP: {**row, "owner": character, "map": area, "epoch": epoch,
                               "revision": revision, "previous_pickup": previous}}
 

@@ -624,7 +624,7 @@ class HostClaims:
         if credit is None:
             result = native_inventory_grant.with_pickup_row(
                 host, {native_inventory_grant.PICKUP: {"guid": row["guid"], "text": row["text"]}},
-                result, owner, area, row["guid"])
+                result, owner, area, row["guid"], resident_pawn=claim.pawn)
         else:
             sequence, balance = row["sequence"], credit["after"]
             if host.last_game.get("sequence", 0) <= sequence:

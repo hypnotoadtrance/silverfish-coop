@@ -18,6 +18,7 @@ HEALTH = "native_guest_health"
 HEALTH_PROJECT = runtime.GUEST_HEALTH_PROJECT
 VITALS = runtime.GUEST_VITALS
 MAX_BYTES = runtime.GUEST_UI_MAX_BYTES
+_PICKUP_PREDECESSOR_TIMEOUT = 1.0
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _READY = re.compile(r"stock co-op inventory and Journal projected (\d+) (\d+) (\d+) (\d+) (\d+)"
                     r"(?: stock-menu-(refreshed|closed|deferred))?")
@@ -133,6 +134,8 @@ class GuestView:
         self.health_checked = None
         self.health_error = None
         self.inventory_lock = asyncio.Lock()
+        self.pickup_changed = asyncio.Condition(self.inventory_lock)
+        self.deferred_merges = {}
         self.inventory_visit = None
         self.full_revision = self.pickup_revision = 0
         self.pickup_revisions = {}
@@ -187,6 +190,7 @@ class GuestView:
             self.inventory_visit = scope
             self.full_revision = self.pickup_revision = 0
             self.pickup_revisions.clear()
+            self.deferred_merges.clear()
             self.pickup_covered = self.pickup_announced = 0
             self.next_pickup_recovery = 0.0
 
@@ -212,10 +216,37 @@ class GuestView:
         previous = merge.get("before") if merge else None
         if previous is not None and (type(previous) is not int or not 0 < previous < 2**31):
             return None, False
-        async with self.inventory_lock:
+        predecessor = (row.get("previous_item", 0) if previous is not None
+                       and client.last_game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True else 0)
+        if type(predecessor) is not int or not 0 <= predecessor < revision:
+            return None, False
+        async with self.pickup_changed:
             if client.stock_interaction_scope() != scope or self.inventory_scope(client) != scope:
                 return None, False
             self._visit_revisions(scope)
+            # World grants add the transferred units to the owner's live stack.
+            # Applying a newer delta first would suppress its predecessor as a
+            # stale row. Release the inventory lock while that reply is in flight.
+            def ready():
+                return self.inventory_visit != scope or predecessor <= max(
+                    self.full_revision, self.pickup_revisions.get(guid, 0))
+
+            if not ready():
+                try:
+                    async with asyncio.timeout(_PICKUP_PREDECESSOR_TIMEOUT):
+                        await self.pickup_changed.wait_for(ready)
+                except TimeoutError:
+                    # A lost first reply can take longer than a normal handoff.
+                    # Release this request and retain just its confirmed grant.
+                    if not ready():
+                        if self.inventory_scope(client) == scope:
+                            self.deferred_merges.setdefault((guid, predecessor), (operation, claim, row, present))
+                            if len(self.deferred_merges) > party.RECENT_ACTIONS:
+                                del self.deferred_merges[next(iter(self.deferred_merges))]
+                        return None, False
+                if (self.inventory_visit != scope or client.stock_interaction_scope() != scope
+                        or self.inventory_scope(client) != scope):
+                    return None, False
             if revision <= max(self.full_revision, self.pickup_revisions.get(guid, 0)):
                 return None, True
             args = guid, item_class, text, "-" if previous is None else str(previous)
@@ -228,6 +259,8 @@ class GuestView:
             # Independent items can arrive in either order. Full views still
             # need to include every applied pickup.
             self.pickup_revisions[guid] = revision
+            self.deferred_merges.pop((guid, predecessor), None)
+            self.pickup_changed.notify_all()
             self.pickup_revision = max(revision, self.pickup_revision)
             previous_pickup = row.get("previous_pickup")
             if type(previous_pickup) is int and 0 <= previous_pickup < revision and previous_pickup <= self.pickup_covered:
@@ -235,7 +268,14 @@ class GuestView:
             self.digest = "-"
             client.control.event("native_pickup_inventory_applied", operation_id=operation, outcome=outcome,
                                  guid=guid, revision=revision, item_bytes=len(text.encode("utf-8")))
-            return projected, True
+            following = self.deferred_merges.pop((guid, revision), None)
+        if following:
+            try:
+                await self.present_pickup(client, scope, *following)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.queue_stock_inventory(client)
+                client.control.event("native_world_pickup_projection_deferred", operation_id=following[0], reason=str(error))
+        return projected, True
 
     async def sync_health(self, client, active, *, meal_sequence=0, vitals_use_sequence=0):
         game, frame = client.last_game, client.gameplay.get(HEALTH)
@@ -396,6 +436,7 @@ class GuestView:
                 self.full_revision = revision
                 self.pickup_covered = max(self.pickup_covered, pickup_coverage)
                 self.pickup_revisions.clear()
+                self.pickup_changed.notify_all()
             return projected
 
     async def _receive(self, client, result, area, epoch, character, layout_sequence, refresh_stock):

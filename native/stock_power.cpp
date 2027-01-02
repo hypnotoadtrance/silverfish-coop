@@ -668,14 +668,14 @@ namespace
         return !flag(device.latch_door, STR("Open")) && !flag(device.latch_door, STR("LockBroken"));
     }
 
-    bool settle_latch(U::UWorld* world, const Device& device, U::UObject* pawn, bool desired)
+    bool press_latch(U::UWorld* world, const Device& device, U::UObject* pawn, bool desired)
     {
         if (state(device).powered == desired) return true;
         if (!latch_can_toggle(device)) return false;
         if (desired) silverfish::native_loot_crate_input::observe_hinged_unlock_before_latch(world, device.latch_door);
         const U::FWeakObjectPtr target{device.latch_door};
         return press_stock_control(device, pawn) && target.Get() == device.latch_door &&
-            object(device.actor, STR("Door")) == device.latch_door && state(device).powered == desired;
+            object(device.actor, STR("Door")) == device.latch_door;
     }
 
     const U::TCHAR* power_wiring(const Profile& profile)
@@ -1744,6 +1744,44 @@ namespace silverfish::native_stock_power
         return current;
     }
 
+    static Result finish_control(const Seat& seat, std::string_view actor, const Device& device)
+    {
+        if (device.latch_door && state(device).powered)
+            silverfish::native_loot_crate_input::observe_latch_relock(seat.world, device.latch_door);
+        auto current = observed_state(device);
+        if (matches(seat, host))
+        {
+            auto* level = device.actor->GetLevel();
+            auto existing = std::ranges::find(host.entries, actor, &Enrollment::name);
+            if (!current.media.empty())
+            {
+                const auto previous = existing != host.entries.end() && existing->actor.Get() == device.actor &&
+                    existing->published && existing->published->media == current.media
+                    ? existing->published->media_origin_ms : 0;
+                current.media_origin_ms = media_origin(media_player(device.actor, media_directory(device)), previous);
+            }
+            // The interaction receipt can publish a device before its next discovery pass.
+            Enrollment observed{device.actor, level, device.profile, std::string{actor}, current};
+            if (current.media_origin_ms) observed.media_sample_at = Clock::now() + std::chrono::seconds{2};
+            observed.retain_power = can_retain_power(device);
+            if (existing != host.entries.end()) *existing = std::move(observed);
+            else if (host.entries.size() < max_actors) host.entries.push_back(std::move(observed));
+        }
+        return {std::move(current), {}};
+    }
+
+    Result confirm_latch(const Seat& seat, std::string_view actor, bool desired, U::UObject* latch, U::UObject* door)
+    {
+        if (!latch || !door || !native_stock_door::qualified_seat(seat))
+            return {{}, "stock_switch_scope_unavailable"};
+        const auto device = locate(seat, actor);
+        if (!device || device->actor != latch || device->latch_door != door)
+            return {{}, "stock_switch_unavailable"};
+        if (state(*device).powered != desired)
+            return {{}, "stock_switch_latch_pending", latch, door};
+        return finish_control(seat, actor, *device);
+    }
+
     Result dispatch(const Seat& seat, U::UObject* guest_pawn, U::UObject* guest_save, std::string_view actor, bool desired)
     {
         if (!native_stock_door::qualified_guest(seat, guest_pawn, guest_save))
@@ -1765,33 +1803,15 @@ namespace silverfish::native_stock_power
         if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
             return {{}, "stock_switch_requires_power"};
         const U::FWeakObjectPtr occurrence{device->actor};
-        const bool applied = kind == Kind::door_latch ? settle_latch(seat.world, *device, guest_pawn, desired)
+        const bool applied = kind == Kind::door_latch ? press_latch(seat.world, *device, guest_pawn, desired)
             : (device->profile->circuit() || kind == Kind::generator || kind == Kind::television || kind == Kind::music_box)
                 ? settle_stock_control(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied || occurrence.Get() != device->actor) return {{}, "stock_switch_toggle_unverified"};
-        if (kind == Kind::door_latch && desired)
-            silverfish::native_loot_crate_input::observe_latch_relock(seat.world, device->latch_door);
-        auto current = observed_state(*device);
-        if (matches(seat, host))
-        {
-            auto* level = device->actor->GetLevel();
-            auto existing = std::ranges::find(host.entries, actor, &Enrollment::name);
-            if (!current.media.empty())
-            {
-                const auto previous = existing != host.entries.end() && existing->actor.Get() == device->actor &&
-                    existing->published && existing->published->media == current.media
-                    ? existing->published->media_origin_ms : 0;
-                current.media_origin_ms = media_origin(media_player(device->actor, media_directory(*device)), previous);
-            }
-            // The interaction receipt can publish a device before its next discovery pass.
-            Enrollment observed{device->actor, level, device->profile, std::string{actor}, current};
-            if (current.media_origin_ms) observed.media_sample_at = Clock::now() + std::chrono::seconds{2};
-            observed.retain_power = can_retain_power(*device);
-            if (existing != host.entries.end()) *existing = std::move(observed);
-            else if (host.entries.size() < max_actors) host.entries.push_back(std::move(observed));
-        }
-        return {std::move(current), {}};
+        // DoorLatch_BP writes Locked after the knob animation, not during the press.
+        if (kind == Kind::door_latch && state(*device).powered != desired)
+            return {{}, "stock_switch_latch_pending", device->actor, device->latch_door};
+        return finish_control(seat, actor, *device);
     }
 
     Projection apply(const Seat& seat, std::string_view actor, const State& expected, std::uint64_t version,

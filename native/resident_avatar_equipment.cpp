@@ -266,6 +266,15 @@ namespace
             placement.run() && current() && scale.run() && current();
     }
 
+    bool rotate_component(U::UObject* component, const Vector& rotation, bool world)
+    {
+        // Both setters include an output SweepHitResult even with sweep disabled.
+        Call set{component, world ? STR("/Script/Engine.SceneComponent:K2_SetWorldRotation") :
+            STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"), 4};
+        return set.structure(STR("NewRotation"), rotator_struct, rotation) &&
+            set.boolean(STR("bSweep"), false) && set.boolean(STR("bTeleport"), true) && set.run();
+    }
+
     bool has_socket(U::UObject* parent, U::FName socket)
     {
         if (socket.IsNone()) return true;
@@ -628,6 +637,12 @@ namespace
         bool covered{};
     };
 
+    namespace arms
+    {
+        using V = U::FVector::As500Plus;
+        struct CarryGrip { V right{}, left{}; };
+    }
+
     struct View
     {
         U::FWeakObjectPtr world, pawn, body, stock_actor, weapon_rig;
@@ -643,6 +658,7 @@ namespace
             U::FWeakObjectPtr mesh, grip;
             U::FName socket{};
             Pose rest{}, origin{};
+            arms::CarryGrip carry;
             Clock::time_point start{};
             double grip_origin{}, grip_weight{};
             bool raised{}, unsupported{};
@@ -751,12 +767,7 @@ namespace
             // transition. Lowering returns to the animated hand's frame.
             if (before)
             {
-                if (!sight)
-                {
-                    Call restore{rig, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 2};
-                    if (!restore.structure(STR("NewRotation"), rotator_struct, *before) ||
-                        !restore.boolean(STR("bTeleport"), true) || !restore.run()) return false;
-                }
+                if (!sight && !rotate_component(rig, *before, true)) return false;
                 const auto relative = template_pose(rig);
                 view.sight_origin = relative.value_or(view.weapon_rest);
                 if (sight) view.sight_origin.rotation = *before;
@@ -819,10 +830,7 @@ namespace
             target = blend_angles(aim.origin, target, blend);
             if (blend >= 1.) aim.start = {};
         }
-        Call align{beam, aiming ? STR("/Script/Engine.SceneComponent:K2_SetWorldRotation") :
-            STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"), 2};
-        if (align.structure(STR("NewRotation"), rotator_struct, target) &&
-            align.boolean(STR("bTeleport"), true)) align.run();
+        rotate_component(beam, target, aiming);
     }
 
     // Repose only a private visual copy of the current animation. The live
@@ -843,7 +851,6 @@ namespace
 
     namespace arms
     {
-        using V = U::FVector::As500Plus;
         using Q = U::FQuat::As500Plus;
         V plus(V a, V b) { return {a.X+b.X,a.Y+b.Y,a.Z+b.Z}; }
         V minus(V a, V b) { return {a.X-b.X,a.Y-b.Y,a.Z-b.Z}; }
@@ -870,17 +877,20 @@ namespace
             return true;
         }
 
-        bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend, V offset)
+        std::optional<Transform> world_bone(U::UObject* body, U::FName bone)
+        {
+            Call get{body, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
+            if (bone.IsNone() || !get.fname(STR("InSocketName"), bone) || !get.byte(STR("TransformSpace"), 0)) return {};
+            return get.structure_result<Transform>(transform_struct);
+        }
+
+        bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend, V offset,
+            const V* carry)
         {
             const auto upper = literal(left ? STR("LeftArm") : STR("RightArm"));
             const auto lower = literal(left ? STR("LeftForeArm") : STR("RightForeArm"));
             const auto wrist = literal(left ? STR("LeftHand") : STR("RightHand"));
-            auto read = [&](U::FName bone) -> std::optional<Transform> {
-                Call get{body, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
-                if (bone.IsNone() || !get.fname(STR("InSocketName"), bone) || !get.byte(STR("TransformSpace"), 0)) return {};
-                return get.structure_result<Transform>(transform_struct);
-            };
-            auto a = read(upper), b = read(lower), c = read(wrist);
+            auto a = world_bone(body,upper), b = world_bone(body,lower), c = world_bone(body,wrist);
             if (!a || !b || !c) return false;
             const auto arm = minus(b->Translation,a->Translation);
             const auto forearm = minus(c->Translation,b->Translation);
@@ -888,7 +898,8 @@ namespace
             if (!(u > 8 && u < 60 && v > 8 && v < 60)) return false;
             const double side = left ? -1. : 1.;
             const auto handle = plus(face.Translation, rotate(face.Rotation,offset));
-            const auto target = plus(c->Translation,scale(minus(handle,c->Translation),blend));
+            const auto start = carry ? plus(face.Translation, rotate(face.Rotation,*carry)) : c->Translation;
+            const auto target = plus(start,scale(minus(handle,start),blend));
             const auto reach = minus(target,a->Translation);
             const double d = length(reach);
             if (!(d > .01 && d < 150.)) return false;
@@ -912,7 +923,7 @@ namespace
     }
 
     bool guide_hands(ArmPose& layer, U::AActor* pawn, U::UObject* body, const Transform& face,
-        double blend, arms::V right, std::optional<arms::V> left)
+        double blend, arms::V right, std::optional<arms::V> left, const arms::CarryGrip* carry = nullptr)
     {
         ComponentMount mount{pawn,body};
         auto* copy = layer.pose.Get();
@@ -930,8 +941,8 @@ namespace
         if (!mount.attached_current() || object(copy,STR("SkinnedAsset")) != object(body,STR("SkinnedAsset"))) return false;
         Call pose{copy,STR("/Script/Engine.PoseableMeshComponent:CopyPoseFromSkeletalComponent"),1};
         if (!pose.reference(STR("InComponentToCopy"),body) || !pose.run() ||
-            (left && !arms::solve(body,copy,face,true,blend,*left)) ||
-            !arms::solve(body,copy,face,false,blend,right)) return false;
+            (left && !arms::solve(body,copy,face,true,blend,*left,carry ? &carry->left : nullptr)) ||
+            !arms::solve(body,copy,face,false,blend,right,carry ? &carry->right : nullptr)) return false;
         if (!layer.covered)
         {
             if (!reflect::set_visible(copy,true) || !reflect::set_visible(body,false)) return false;
@@ -940,16 +951,44 @@ namespace
         return true;
     }
 
+    constexpr double lens_reach = 29.;
+
     bool grip_lenses(View& view, U::AActor* pawn, U::UObject* head)
     {
         auto& lens = view.lenses;
         auto* body = view.body.Get();
         if (!reflect::live(body) || !reflect::live(head)) return false;
         const double blend = lens.grip_weight;
-        if (blend <= .001) return lens.raised;
+        if (!lens.raised && blend <= .001) return false;
         Call origin{head,STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"),1};
-        const auto face = origin.structure_result<Transform>(transform_struct);
-        return face && guide_hands(lens, pawn, body, *face, blend, {23.,11.,-4.}, arms::V{23.,-11.,-4.});
+        auto face = origin.structure_result<Transform>(transform_struct);
+        if (!face) return false;
+        if (blend < 1.)
+        {
+            // The stock rifle clip can already have both wrists at eye level
+            // while the lenses are still at the belt. Follow the moving mesh,
+            // keeping the elbow plane in the head frame as the lenses rotate.
+            Call at{lens.mesh.Get(),STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"),1};
+            const auto point = at.structure_result<Vector>(vector_struct);
+            if (!point) return false;
+            face->Translation = arms::minus({(*point)[0],(*point)[1],(*point)[2]},
+                arms::rotate(face->Rotation, {lens_reach,0.,0.}));
+            if (blend == 0.)
+            {
+                // Capture once at the start of a full lift. A partial reversal
+                // keeps the same two endpoints and the current grip weight.
+                const auto right = arms::world_bone(body, literal(STR("RightHand")));
+                const auto left = arms::world_bone(body, literal(STR("LeftHand")));
+                if (!right || !left) return false;
+                const auto& q = face->Rotation;
+                const arms::Q inverse{-q.X,-q.Y,-q.Z,q.W};
+                lens.carry = {arms::rotate(inverse, arms::minus(right->Translation,face->Translation)),
+                              arms::rotate(inverse, arms::minus(left->Translation,face->Translation))};
+                return true;
+            }
+        }
+        return guide_hands(lens, pawn, body, *face, blend, {23.,11.,-4.}, arms::V{23.,-11.,-4.},
+            blend < 1. ? &lens.carry : nullptr);
     }
 
     // Transfer only the observer's display mesh. Keep its world pose across
@@ -985,7 +1024,7 @@ namespace
         const double blend = eased_progress(lens.start, now, raise ? .30 : .24);
         lens.grip_weight = std::lerp(lens.grip_origin, raise ? 1. : 0., blend);
         // Keep the eyepieces just ahead of the third-person face.
-        Pose target = raise ? Pose{{29., 0., 0.}, {}, lens.rest.scale} : lens.rest;
+        Pose target = raise ? Pose{{lens_reach, 0., 0.}, {}, lens.rest.scale} : lens.rest;
         for (std::size_t i = 0; i < 3; ++i)
             target.location[i] = std::lerp(lens.origin.location[i], target.location[i], blend);
         target.rotation = blend_angles(lens.origin.rotation, target.rotation, blend);

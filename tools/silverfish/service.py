@@ -145,7 +145,9 @@ _STOCK_PICKUP_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
     native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY, resident_drops.PENDING,
     "native_loot_bridge_busy", "native_placed_pickup_owner_unavailable",
 }
-_STOCK_POWER_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {native_stock_switch.REPORT_BUSY}
+_STOCK_POWER_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
+    native_stock_switch.REPORT_BUSY, native_stock_switch.LATCH_PENDING,
+}
 _STOCK_REVIVE_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
     "actor_unavailable", "native_resident_party_visit_unavailable", "native_transaction_busy",
 }

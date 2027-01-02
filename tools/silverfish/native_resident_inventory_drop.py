@@ -691,7 +691,8 @@ class HostDrops:
             result = native_guest_drop._result(row, drop_id, native_guest_drop.RECLAIM)
             claimed = result[native_guest_drop.RESULT]
             claimed.update(inventory_guid=inventory_guid, merged="stack_merge" in row)
-            reply = native_inventory_grant.with_pickup_row(host, proof, result, character, area, inventory_guid)
+            reply = native_inventory_grant.with_pickup_row(
+                host, proof, result, character, area, inventory_guid, resident_pawn=pawn)
             self.origins.pop(native_world_loot.player_drop_identity(drop_id), None)
             self.motion.pop(drop_id, None)
             self.outgoing.pop(drop_id, None)
