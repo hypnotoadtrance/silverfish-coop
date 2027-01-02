@@ -183,8 +183,49 @@ async def _check_avatar(engine, pair, role, recipe):
             await _encounter(engine, pair, role, scope)
 
 
+async def _reverse_ammo_pickups(engine, scope, evidence):
+    """Hold the first actual grant until its successor enters presentation."""
+    original = service.Client.present_confirmed_resident_pickup
+    first, second, release, done = (asyncio.Event() for _ in range(4))
+    receipts, started, completed = [], [], []
+    evidence.update(receipts=receipts, started=started, completed=completed)
+
+    async def delayed(client, visit, operation, loot, source, metadata, claim, inventory):
+        if not claim.get("class_path", "").endswith(".Ammo_Pistol_BP_C"):
+            return await original(client, visit, operation, loot, source, metadata, claim, inventory)
+        receipts.append(dict(operation=operation, claim=claim, revision=inventory.get("revision"),
+                             previous_item=inventory.get("previous_item"), guid=inventory.get("guid")))
+        if len(receipts) == 1:
+            first.set()
+            await release.wait()
+        else:
+            second.set()
+        started.append(operation)
+        await original(client, visit, operation, loot, source, metadata, claim, inventory)
+        completed.append(operation)
+        if len(completed) == 2:
+            done.set()
+
+    with patch.object(service.Client, "present_confirmed_resident_pickup", delayed):
+        try:
+            async with asyncio.timeout(8):
+                for name, arrived in (("first", first), ("second", second)):
+                    reply = await engine.bridge.command("native-resident-host-creator-fixture", scope,
+                                                        "fresh-avatar-cr-guest-ammo-" + name, timeout=3)
+                    if reply["save_scope"] != scope or reply["ack"]["result"] != "accepted":
+                        raise RuntimeError("Ammo pickup visit changed")
+                    evidence[name] = reply["ack"]["message"]
+                    await arrived.wait()
+                await asyncio.sleep(.03)
+                release.set()
+                await done.wait()
+        finally:
+            release.set()
+    evidence.update(verified=True, message="two pickups")
+
+
 async def _crossroads(engine, pair, role, scope):
-    for index in range(160):
+    for index in range(192):
         try:
             request = await _read_until(pair / f"cr-{index}.json", lambda row: row.get(role) == engine.pid, 60)
         except TimeoutError:
@@ -212,6 +253,10 @@ async def _crossroads(engine, pair, role, scope):
                                    dict(evidence, verified=True, message="status"))
                 continue
         try:
+            if action == "ammo-race" and role == "guest":
+                await _reverse_ammo_pickups(engine, scope, evidence)
+                runtime.write_json(pair / f"cr-{index}-{role}.json", evidence)
+                continue
             flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",
                      "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF")
             with ExitStack() as stack:

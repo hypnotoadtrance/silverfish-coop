@@ -172,6 +172,12 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         peer_save = peers.front().save;
         return peers.front().pawn;
     };
+    if (action.starts_with("ammo-"))
+    {
+        auto* collector = guest();
+        if (!reflection::live_actor(collector, world)) return reject("ammo_collector_missing");
+        return ammo_handoff(seat, collector, host ? peer_save : seat.save, host, action);
+    }
     if (host && (action == "assist-down-host" || action == "assist-down-guest"))
     {
         const bool self = action == "assist-down-host";

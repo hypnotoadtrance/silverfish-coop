@@ -2,6 +2,21 @@
 
 The private Direct IP test records two offscreen game viewports with their HUDs and places them on the same clock. The MP4 has the host on the left and the guest on the right. Use it for visual regressions, including guest appearance, menus and the sequence of a join. Keep performance runs unrecorded.
 
+## Paired review checklist
+
+Start each cycle with a reported failure and a concrete outcome for each player. Record the base revision and fixture options. Reuse earlier evidence only when the inputs and relevant code match.
+
+| Run | Starting state and action | Evidence to compare |
+| --- | --- | --- |
+| Crossroads | Fresh `--crossroads --robot` pair, then `--wipe --guest-first --review-video` | Match the two ammo grants and retired actors, both friendly-fire hits, jammer, office latch, TV channel, music box, broken glass, hostility, worker health and death. Check that only the first confirmation waits and both recover. |
+| Presentation | Same package with `--animation-pass --review-video`, in a separate fresh pair | Check each observer during aim release, binocular reversal, eating and both rescue roles. Compare frames during transitions with wrist, visibility and cadence measurements. |
+| Campaign | Default private package with `--bounty --travel-guard --review-video` | Check the blocked exit, five map visits, both journals, one payment, ending and return to title. |
+| Recovery | Copy that private checkpoint with `--resume TOKEN --rejoin-only --interrupt-guest` | Check character, balance and quest after replacing the guest while keeping the host running. |
+
+Assign independent reviewers to state and visuals. Ask each to identify the earliest mismatch, player, expected result and evidence. Check `event_review` alongside final state. A switch rejection can be hidden by a later world update. A failed worker invalidates dependent actions. Investigate an isolated warning before classifying it as a gameplay defect.
+
+Batch substantiated fixes, then replay affected cases. Record the outcome, duration, number of game launches and any limits in [the regression record](MULTIPLAYER-REGRESSION.md). Stop when the selected cases have evidence or a documented blocker. Put remaining human checks in [Known issues](KNOWN-ISSUES.md).
+
 ## Record
 
 Use PowerShell in the development checkout under the assessment project's Tools directory. This test depends on the pinned rc-99aabfe build cache, private loader, embedded dependencies, and idle isolated A/B replicas with a stock save baseline. It needs FFmpeg with libx264 and drawtext, ffprobe and the Windows Consolas font. The builder pins the base revision in `tests/build_native_fresh_host.py`, recompiles changed translation units and rejects unrelated changes to the cached native sources. Build once per fixture change. Reuse a matching private package for later takes.
@@ -68,6 +83,8 @@ The guest keeps its own camera until death. Moving it for the review changes the
 
 ### Crossroads
 
+The ammo test starts with at most one pistol reserve stack. The host drops two seeded nine-round cards using the stock inventory actions. The guest uses the Nearby pickup queue directly. The fixture holds the first reply until the second enters presentation. Compare both saves, the two host claims, ordered guest applications and disappearance of both actors. This deliberately reorders delivery within the private worker. It does not click through the guest menu or reload a magazine.
+
 Add `--crossroads` to the **build** command above and use a new output directory. Run the normal paired command with that package and source checkout. The harness detects the Crossroads fixture automatically. Keep the Dock options off for this run.
 
 The isolated stock creator starts a disposable campaign in Crossroads, skipping travel. The private build supplies three High Jump choices at guest capture, enables Friendly Fire and looks for a wild boar and a neutral freelancer. If either is missing, it asks an unused map spawner to run the corresponding stock squad recipe. The host records whether each target already existed, spawned or was missing. The harness positions the players, stages guest loadouts and injects gameplay actions. It reads the same named office latch, door, TV, jammer and bottle on both sides. For the moving NPCs it waits for the same replicated identity on both seats. The host hostility trigger enters the stock damage handler directly. The test reads both aggression flags and checks for the guest in the host NPC's target list. The host toggles the Farm House music box. Both games must report it running and then stopped. The container check applies opening outcomes to eligible stock actors separately on each side. It checks the observer code without generating loot or simulating a second Interact press.
@@ -77,6 +94,8 @@ Add `--robot` alongside `--crossroads` when building to substitute the stock wor
 Add `--wipe` when running the paired Observatory or Crossroads check to finish with a party wipe. Both players receive the stock item chooser. The test populates preview slots, invokes Continue, verifies that the first player waits and checks the recovered campaign. Add `--guest-first` to reverse the confirmation order. It does not exercise mouse dragging. Use the paired video to verify the transition back into play. For a focused Crossroads check, add `--recovery-pair --no-friendly-fire` to `--wipe`. This checks both guest attacks and recovery before ambient combat can down either player.
 
 Read `crossroads` in `native-fresh-host-result.json` in order. Each step includes the seat, process, action, scope, reply and elapsed time. `jump_height` records peak displacement in centimeters. The test compares living boar health within one point to allow for whole-number replication. Look for at least one reduced, positive sample in `boar_health` to establish a nonfatal hit. A one-hit death only verifies the terminal state. If the first swing leaves the bottle unchanged on both sides, the guest can try once more and the report records `glass_retry`. Check `crossroads_findings` even when later checks pass. A missing actor, an occupied NPC or a blocked swing can make an encounter inconclusive. Compare the baseline, network identity and settled observations before diagnosing a regression. The fixture never sets a target's health, kill state or combat target. Wild NPCs can interfere. The video shows staged views and cannot prove damage attribution, actual keyboard input, audio or exact playback timing.
+
+If an earlier encounter leaves a player down, use `--combat-recovery --wipe --guest-first --no-friendly-fire --review-video` on a fresh Crossroads pair. This runs the ammo transfer, both friendly-fire contacts with damage disabled, the moving enemy and the chooser in sequence. It skips the earlier travel around the map. Keep the original failed run and report which cases were blocked.
 
 ### Observatory
 

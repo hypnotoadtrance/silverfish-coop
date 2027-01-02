@@ -594,6 +594,109 @@ class NativeGuestStockPickupViewTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.command.assert_not_awaited()
         self.assertEqual(self.view.pickup_revision, 4)
 
+    def resident_pickup(self, host, guid, before, amount):
+        owner = str(self.character)
+        item = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
+        typed = {native_inventory_grant.PICKUP: {"guid": guid, "text": f"(Ammo={before + amount})"}}
+        row = native_inventory_grant.with_pickup_row(
+            host, typed, {}, owner, self.area, guid, resident_pawn="guest pawn")[native_inventory_grant.PICKUP]
+        claim = {"class_path": item, "claimed_by": owner, "guid": guid}
+        if before:
+            claim.update(guid=uuid.uuid4().hex.upper(), inventory_guid=guid,
+                         stack_merge={"before": before, "amount": amount, "after": before + amount})
+        return self.client, self.view.inventory_scope(self.client), uuid.uuid4().hex, claim, row
+
+    async def test_resident_ammo_pickups_apply_ordered_deltas_once_without_blocking_another_item(self):
+        self.game[runtime.NATIVE_RESIDENT_GUEST_STATUS] = True
+        self.client.stock_interaction_scope = lambda: self.view.inventory_scope(self.client)
+        host = SimpleNamespace(zone_epoch=self.epoch, resident_native_host=True)
+        for guid, reserve, local, second in (
+            ("A" * 32, 12, 12, 5), ("B" * 32, 0, 0, 5),
+            ("C" * 32, 12, 12, 3), ("D" * 32, 12, 7, 5), ("E" * 32, 12, 0, 5),
+        ):
+            with self.subTest(reserve=reserve, local=local, second=second):
+                first = self.resident_pickup(host, guid, reserve, 3)
+                other = self.resident_pickup(host, uuid.uuid4().hex.upper(), 0, 7)
+                later = self.resident_pickup(host, guid, reserve + 3, second)
+                self.assertEqual(later[-1]["previous_item"], first[-1]["revision"])
+                count = local
+                calls = []
+
+                async def present(*, inventory):
+                    # Match apply_inventory_addition: add only the handed-over units
+                    # when the guest has already consumed part or all of the reserve.
+                    nonlocal count
+                    _, _, text, before = inventory
+                    calls.append(before)
+                    after = int(text.removeprefix("(Ammo=").removesuffix(")"))
+                    if before == "-":
+                        self.assertEqual(count, 0)
+                        count = after
+                    elif count != after:
+                        count += after - int(before)
+                    return {"pickup_inventory_result": "merged" if before != "-" else "added"}
+
+                waiting = [asyncio.create_task(self.view.present_pickup(*later, present)) for _ in range(2)]
+                await asyncio.sleep(0)
+                self.assertEqual(calls, [])
+                unrelated = AsyncMock(return_value={"pickup_inventory_result": "added"})
+                async with asyncio.timeout(.5):
+                    await self.view.present_pickup(*other, unrelated)
+                    unrelated.assert_awaited_once()
+                    self.assertFalse(any(task.done() for task in waiting))
+                    await self.view.present_pickup(*first, present)
+                    self.assertTrue(all(applied for _, applied in await asyncio.gather(*waiting)))
+                await self.view.present_pickup(*first, present)
+                await self.view.present_pickup(*later, present)
+                self.assertEqual(calls, [str(reserve) if reserve else "-", str(reserve + 3)])
+                self.assertEqual(count, local + 3 + second)
+                self.assertEqual(self.view.pickup_revisions[guid], later[-1]["revision"])
+
+    async def test_resident_missing_or_stale_predecessor_never_grants_a_partial_stack(self):
+        self.game[runtime.NATIVE_RESIDENT_GUEST_STATUS] = True
+        self.client.stock_interaction_scope = lambda: self.view.inventory_scope(self.client)
+        host = SimpleNamespace(zone_epoch=self.epoch, resident_native_host=True)
+        guid = "A" * 32
+        first = self.resident_pickup(host, guid, 0, 3)
+        second = self.resident_pickup(host, guid, 3, 5)
+        present = AsyncMock(return_value={"pickup_inventory_result": "merged"})
+        with patch.object(native_guest_ui, "_PICKUP_PREDECESSOR_TIMEOUT", .01):
+            self.assertEqual(await self.view.present_pickup(*second, present), (None, False))
+        self.assertNotIn(guid, self.view.pickup_revisions)
+        for invalid in (True, -1, "1", second[-1]["revision"], 100):
+            row = dict(second[-1], previous_item=invalid)
+            self.assertEqual(await self.view.present_pickup(*second[:-1], row, present), (None, False))
+        waiting = asyncio.create_task(self.view.present_pickup(*second, present))
+        await asyncio.sleep(0)
+        host.zone_epoch = self.client.zone_epoch = "f" * 32
+        replacement = self.resident_pickup(host, guid, 8, 2)
+        self.assertNotIn("previous_item", replacement[-1])
+        await self.view.present_pickup(*replacement, present)
+        self.assertEqual(await asyncio.wait_for(waiting, .5), (None, False))
+        self.assertEqual(await self.view.present_pickup(*first, present), (None, False))
+        present.assert_awaited_once()
+        self.assertFalse(self.view.deferred_merges)
+
+    async def test_late_resident_pickup_replay_releases_only_its_waiting_stack(self):
+        self.game[runtime.NATIVE_RESIDENT_GUEST_STATUS] = True
+        self.client.stock_interaction_scope = lambda: self.view.inventory_scope(self.client)
+        host = SimpleNamespace(zone_epoch=self.epoch, resident_native_host=True)
+        guid = "A" * 32
+        first = self.resident_pickup(host, guid, 0, 3)
+        second = self.resident_pickup(host, guid, 3, 5)
+        third = self.resident_pickup(host, guid, 8, 1)
+        present = AsyncMock(side_effect=lambda **kw: {"pickup_inventory_result": "merged"})
+        with patch.object(native_guest_ui, "_PICKUP_PREDECESSOR_TIMEOUT", .01):
+            for receipt in (third, second, second):
+                self.assertEqual(await self.view.present_pickup(*receipt, present), (None, False))
+        present.assert_not_awaited()
+        self.assertEqual(len(self.view.deferred_merges), 2)
+        for receipt in (first, first, second, third):
+            await self.view.present_pickup(*receipt, present)
+        self.assertEqual([c.kwargs["inventory"][-1] for c in present.await_args_list], ["-", "3", "8"])
+        self.assertFalse(self.view.deferred_merges)
+        self.assertEqual(self.view.pickup_revisions[guid], third[-1]["revision"])
+
 
 class NativeGuestHealthViewTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

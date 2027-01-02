@@ -2762,6 +2762,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         doors = [(*identity, 21, native_stock_door.TARGET_PREFIX + hinge + "|open")]
         power = [(identity, 20, f"{switch.LINKED_OUTCOME_TARGET}20:0:{latch}"),
                  (identity, 22, f"{switch.OUTCOME_TARGET}22:1:{television}")]
+        latch_operations = []
         latch_started, latch_settled, television_sent, door_sent = (asyncio.Event() for _ in range(4))
 
         def drain(pending):
@@ -2771,7 +2772,10 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         async def action(action, operation, target):
             if (action, target) == (switch.REPORT, latch + "@0"):
+                latch_operations.append(operation)
                 latch_started.set()
+                if len(latch_operations) == 1:
+                    raise ValueError(switch.LATCH_PENDING)
                 await latch_settled.wait()
             elif (action, target) == (switch.REPORT, television + "@1"):
                 television_sent.set()
@@ -2803,6 +2807,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(door_sent.is_set())
                 latch_settled.set()
                 await door_sent.wait()
+                self.assertEqual(latch_operations, [latch_operations[0]] * 2)
         finally:
             latch_settled.set()
             worker.cancel()

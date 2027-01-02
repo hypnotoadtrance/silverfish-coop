@@ -13,6 +13,28 @@ PAWN = "exact enrolled pawn"
 
 
 class NativeInventoryGrantTests(unittest.IsolatedAsyncioTestCase):
+    def test_resident_predecessor_is_scoped_to_recipient_pawn_and_process(self):
+        first = SimpleNamespace(character_id=CHARACTER, runtime_id="one")
+        second = SimpleNamespace(character_id="second", runtime_id="two")
+        host = SimpleNamespace(zone_epoch=EPOCH, members=SimpleNamespace(members=[first, second]))
+        typed = {native_inventory_grant.PICKUP: {"guid": GUID, "text": "(Ammo=7)"}}
+
+        def grant(member, pawn):
+            return native_inventory_grant.with_pickup_row(
+                host, typed, {}, member.character_id, OBSERVATORY, GUID,
+                resident_pawn=pawn)[native_inventory_grant.PICKUP]
+
+        original = grant(first, "P1")
+        other = grant(second, "P2")
+        self.assertNotIn("previous_item", other)
+        self.assertNotIn("previous_item", grant(second, None))
+        self.assertEqual(grant(second, "P2")["previous_item"], other["revision"])
+        second.runtime_id = "replacement"
+        self.assertNotIn("previous_item", grant(second, "P2"))
+        self.assertEqual(grant(first, "P1")["previous_item"], original["revision"])
+        self.assertNotIn("previous_item", grant(first, "rebound"))
+        self.assertNotIn("previous_item", typed[native_inventory_grant.PICKUP])
+
     def test_committed_pickup_advances_only_the_recipient_even_without_a_typed_row(self):
         host = SimpleNamespace(zone_epoch=EPOCH, guest_pickup_revisions={})
         outcome = {"claimed": GUID}

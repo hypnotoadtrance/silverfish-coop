@@ -1,6 +1,47 @@
 // Live display checks for the disposable Crossroads pair only.
 bool pair_binoculars();
 std::string_view pair_review_step();
+
+bool pair_rifle_visible()
+{
+    if (views.size() != 1) return false;
+    const auto& view = views.begin()->second;
+    if (!view.held.ends_with("Wep_BattleRifle_01_C") ||
+        !weapon_mounted(view, view.weapon_rig.Get(), view.pawn.Get())) return false;
+    // Wep_Skeli can be an invisible helper. Require a visible mesh as well.
+    return std::ranges::any_of(view.components, [](const auto& weak) {
+        auto* piece = weak.Get();
+        return piece && reflect::flag(piece, STR("bVisible")) == true &&
+            reflect::flag(piece, STR("bHiddenInGame")) == false &&
+            (object(piece, STR("StaticMesh")) || object(piece, STR("SkinnedAsset")));
+    });
+}
+
+// Measure the rendered right wrist against the prop's world-space bounding
+// sphere, including when a partial lower reverses before reaching the belt.
+// Ignore the stationary endpoints. A missing pose during the arc is a failure.
+std::optional<int> pair_lens_gap_mm(bool& raising)
+{
+    if (views.size() != 1) return {};
+    const auto& lens = views.begin()->second.lenses;
+    if (lens.start == Clock::time_point{} || lens.grip_weight < .08 || lens.grip_weight > .92) return {};
+    raising = lens.raised;
+    auto* mesh = lens.mesh.Get();
+    auto* pose = lens.pose.Get();
+    const auto bounds = silverfish::resident_avatar_view::head_bounds(mesh);
+    if (!lens.covered || !bounds || !pose || reflect::flag(mesh, STR("bVisible")) != true ||
+        reflect::flag(pose, STR("bVisible")) != true) return -1;
+    Call query{pose, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
+    const auto wrist = literal(STR("RightHand"));
+    if (wrist.IsNone() || !has_socket(pose, wrist) || !query.fname(STR("InSocketName"), wrist)) return -1;
+    const auto hand = query.structure_result<Vector>(vector_struct);
+    if (!hand) return -1;
+    const auto& c = bounds->center;
+    const auto d = std::hypot(c[0]-(*hand)[0], c[1]-(*hand)[1], c[2]-(*hand)[2]);
+    if (!std::isfinite(d) || d > 200.) return -1;
+    return int(std::lround(std::max(0., d - bounds->radius) * 10.));
+}
+
 std::string pair_aim_direction()
 {
     for (const auto& [id, view] : views)

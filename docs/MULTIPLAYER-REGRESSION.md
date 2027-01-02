@@ -1,5 +1,25 @@
 # Multiplayer regression record
 
+## January 1, 2027 · Guest pickups, latches and remote equipment
+
+**[rc-a30bbd9](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20270102.45518.0-rc.ga30bbd9)** fixes out-of-order pickups into the same guest stack, an early latch rejection, a rifle disappearing after aim release and poor hand placement during a binocular lift. The final change removes a redundant drop command. [Reusable test routes](VIDEO-REVIEW.md) · [Steam checks](KNOWN-ISSUES.md#current-playtest-checks)
+
+Independent reviewers compared both players' recordings, event logs and saved state. The office door appeared to work in the first run, but the host rejected the guest action before the lock animation finished. The repeat checked the actual reply as well as the door. The host accepted the original request in about 452 ms without a second press.
+
+| Source and private run | Time and launches | Observed outcome |
+| --- | --- | --- |
+| c088f44 · a6cf417d | 151 s · 2 | Baseline exposed the latch rejection. Guest melee and rifle damage with friendly fire on, stacked jump, jammer, worker death and host-first recovery passed. |
+| c088f44 · 883cf363 | 150 s · 2 | Dock to Observatory, Crossroads and back. The distance guard blocked early travel. A guest took the jammer bounty, destroyed the target and collected one shared $200 reward. Both journals, debt and return to title agreed. |
+| c088f44 · 860652e1 | 48 s · 3 | Restarting the guest from a copied checkpoint recovered the character, completed quest and balance. |
+| 0d25272 · b0e4caa4 | 153 s · 2 | Both observers passed 57 cues each. The rifle stayed visible across 228 checks after releasing aim. The wrist stayed inside the binocular prop bounds in 97 lift and reversal samples. Both players cancelled and completed revives. |
+| 0d25272 · ee901f9a | 119 s · 2 | Invalid run. An in-game test probe failed while reading the event history. Moved the check outside the game and discarded dependent results. |
+| 0d25272 · 98ea7070 | 127 s · 2 | Two reversed nine-round pickups produced one stack of 18. Both games agreed on the office door, guest-destroyed jammer, hostility target, glass, TV clip and music-box power. The host fell from the jammer platform, blocking the later worker and recovery checks. |
+| a30bbd9 · 50971083 | 90 s · 2 | The repeated pickups gave 18 rounds and removed both drops without a duplicate command. With friendly fire off, knife and rifle hits left the host at 250 health. The guest killed a moving worker. Both games still showed it dead two seconds later. The guest kept three items and waited for the host to keep four. Both returned to the Observatory. |
+
+Seven isolated Direct IP pairs used 15 launches. The single-player save baselines matched and the private replicas were restored after every run. A separate cold start with the release binaries and worker reached the title in 3.43 seconds. Clean and upgrade preflight passed, along with 423 focused checkout checks and 414 packaged checks. The campaign and reconnect results above are baseline evidence.
+
+**Limits.** The pickup test drives the stock drop and guest pickup queue directly. A separate check covers a changed reserve after reload. Test the full reload, pickup and travel sequence by hand. The two games recorded different negative health values after the worker died, with matching death and position. The muted recordings do not establish TV playback timing or sound. One wrist briefly measured about 23 cm outside the binocular bounds when standing up while lowering them. The 5 fps recording could miss a brief gap. With capture paused the two observers updated 80 and 135 times per second, with 95th percentile gaps of 15 and 9 ms. These are local playback measurements.
+
 ## December 26, 2026 · Motion and menu review
 
 **rc-c088f44** keeps the stock movement clips. Compatible changes carry the current stride or stroke forward. Running landings add a small dip, while standing landings retain the stock animation. The display follows the game frame between 20 Hz network samples. A single-node clip switch can still be visible, particularly when the two poses differ.

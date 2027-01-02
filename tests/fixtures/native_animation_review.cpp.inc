@@ -1,6 +1,8 @@
 // Included only in a disposable pair. Override one peer's presentation inputs,
 // then record the asset the engine actually bound to its live single-node rig.
 bool pair_food_contact();
+bool pair_rifle_visible();
+std::optional<int> pair_lens_gap_mm(bool& raising);
 namespace
 {
     std::string review_step, observed_clip;
@@ -10,12 +12,35 @@ namespace
     Clock::time_point first_sample{}, last_sample{};
     std::vector<double> gaps;
     int advancing{}, intermediate{}, switches{};
+    int lifting{}, lowering{}, unreadable{}, rifle_checks{}, rifle_missing{};
+    std::vector<int> wrist_gaps;
     bool phase_verified{}, partial_lower{};
     std::optional<float> cursor;
     U::FWeakObjectPtr last_clip;
     void review_pose(Pose& pose, const view::Components& rig, motion::Peer peer, Clock::time_point now)
     {
         const auto& step = review_step;
+        // Projection updates equipment after motion. Inspect the previous
+        // displayed sample before changing the pose on this tick.
+        if (step == "binoc-aim" || step == "binoc-reverse-aim" || step == "binoc-lower")
+        {
+            bool raising{};
+            if (const auto gap = pair_lens_gap_mm(raising))
+            {
+                if (*gap < 0) ++unreadable;
+                else
+                {
+                    if (raising) ++lifting;
+                    else ++lowering;
+                    wrist_gaps.push_back(*gap);
+                }
+            }
+        }
+        if (step == "pulse" || step == "crouch")
+        {
+            ++rifle_checks;
+            if (!pair_rifle_visible()) ++rifle_missing;
+        }
         if (!step.empty())
         {
             motion::Sample sample{motion::grounded, motion::Aim{0, quantize(rig.pawn->K2_GetActorRotation().GetYaw())}};
@@ -155,17 +180,29 @@ std::string pair_animation(std::string_view step)
         if (!observed_clip.empty() && !gaps.empty())
         {
             std::ranges::sort(gaps);
+            std::string equipment;
+            if (review_step == "binoc-aim" || review_step == "binoc-reverse-aim" || review_step == "binoc-lower")
+            {
+                std::ranges::sort(wrist_gaps);
+                const auto p90 = wrist_gaps.empty() ? 0 : wrist_gaps[(wrist_gaps.size()-1)*9/10];
+                equipment = std::format(",lifts-{},lowers-{},unreadable-{},wrist90mm-{},wristmaxmm-{}",
+                    lifting, lowering, unreadable, p90, wrist_gaps.empty() ? 0 : wrist_gaps.back());
+            }
+            if (review_step == "pulse" || review_step == "crouch")
+                equipment = std::format(",riflechecks-{},riflemissing-{}", rifle_checks, rifle_missing);
             const auto seconds = std::max(.01, std::chrono::duration<double>(last_sample - first_sample).count());
             return observed_clip + std::format(",updates-{},p95ms-{},cursor-{},mid-{},changes-{}",
                 int(gaps.size() / seconds), int(std::ceil(gaps[gaps.size() * 95 / 100])),
                 int(advancing / seconds), intermediate, switches) +
-                (review_step.ends_with("aim") && !pair_binoculars() ? pair_aim_direction() : std::string{});
+                (review_step.ends_with("aim") && !pair_binoculars() ? pair_aim_direction() : std::string{}) + equipment;
         }
         return observed_clip.empty() ? "missing" : observed_clip;
     }
     lean_base_seen = lean_setter_seen = false;
     phase_verified = partial_lower = false;
     samples = advancing = intermediate = switches = 0;
+    lifting = lowering = unreadable = rifle_checks = rifle_missing = 0;
+    wrist_gaps.clear();
     last_clip.Reset();
     gaps.clear();
     cursor.reset();

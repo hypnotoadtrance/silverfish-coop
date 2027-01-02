@@ -97,6 +97,81 @@ async def run_crossroads(seats, shared, proof, review):
         host, guest = proof["jump_height"].values()
         assert min(host, guest) > 220 and abs(host - guest) < 35, (host, guest)
 
+    async def ammo_handoff():
+        async def reserves():
+            return [list(map(int, row.split("|"))) for row in await command("ammo-read")]
+
+        host, guest = ("host",), ("guest",)
+        before = await reserves()
+        assert before[0][:2] == before[1][:2] and before[1][1] <= 1, before
+        try:
+            await command("ammo-open", host)
+            await asyncio.sleep(.35)
+            a, = await command("ammo-first", host)
+            await asyncio.sleep(.35)
+            b, = await command("ammo-second", host)
+            assert a != b, (a, b)
+        finally:
+            for _ in range(5):
+                if await command("ammo-close", host) == ["closed"]:
+                    break
+                await asyncio.sleep(.2)
+            else:
+                raise RuntimeError("Stock inventory stayed open after the drops")
+        await asyncio.sleep(.75)
+        await command("ammo-approach", host)
+        for _ in range(12):
+            if await command("ammo-approach", guest) == ["positioned"]:
+                break
+            await asyncio.sleep(.25)
+        else:
+            raise RuntimeError("Two projected ammo stacks never became available")
+        await asyncio.sleep(.4)
+        dropped = await reserves()
+        assert [row[-1] for row in dropped] == [2, 2] and dropped[0][2:4] == before[0][2:4], dropped
+        await command("ammo-race", guest)
+        race = steps[-1]["replies"]["guest"]
+        assert race["first"] != race["second"] and len(race["receipts"]) == 2, race
+        first, second = race["receipts"]
+        operations = [first["operation"], second["operation"]]
+        assert race["started"] == operations[::-1] and sorted(race["completed"]) == sorted(operations), race
+        assert first["guid"] == second["guid"] and second["previous_item"] == first["revision"], race
+        claims = [first["claim"], second["claim"]]
+        assert len({row["drop_id"] for row in claims}) == len({row["guid"] for row in claims}) == 2, claims
+        assert all(row["owner"] == "host" and row["quantity"] == 9 and row["state"] == "reclaimed"
+                   and row["inventory_guid"] == first["guid"] for row in claims), claims
+        initial, stacks = before[1][:2]
+        assert claims[1].get("stack_merge") == dict(amount=9, before=initial + 9, after=initial + 18), claims
+        # Keep event collection out of the gameplay workers. A staged seat
+        # may expose the in-memory control API or a private events file.
+        async def claim_events(role):
+            paths = list((shared.parent / role).glob("*/**/run/status.json"))
+            assert len(paths) == 1, paths
+            try:
+                tail = await _events(paths[0].parent, 64)
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"{role} claim ledger unavailable") from error
+            return [row for row in tail["events"] if row.get("operation_id") in operations]
+
+        events = await claim_events("guest")
+        assert not any(row["event"].endswith("_deferred") for row in events), events
+        applied = [row for row in events if row["event"] == "native_pickup_inventory_applied"]
+        assert [row["operation_id"] for row in applied] == operations, applied
+        settled = [row for row in await claim_events("host")
+                   if row["event"] == "native_resident_inventory_drop_claimed"]
+        assert [(row["operation_id"], row["drop_id"]) for row in settled] == [
+            (op, claim["drop_id"]) for op, claim in zip(operations, claims)], settled
+        expected = [initial + 18, max(stacks, 1)]
+        for _ in range(12):
+            await asyncio.sleep(.25)
+            after = await reserves()
+            if after == [[*expected, *before[0][2:4], 0], [*expected, *expected, 0]]:
+                break
+        else:
+            raise AssertionError(f"Ammo counts or actors did not converge {before} -> {after}")
+        proof["ammo_handoff"] = dict(before=before, dropped=dropped, after=after,
+                                     settled=settled, presented=race["started"], applied=applied)
+
     def check_player_hit(before, after):
         enabled = proof["friendly_fire"]
         assert before[0].split("|")[-1] == str(int(enabled)), before
@@ -406,6 +481,16 @@ async def run_crossroads(seats, shared, proof, review):
                     issues.append(f"{role} {step} missing intermediate poses {value}")
                 if step.endswith("aim") and not step.startswith("binoc") and stats.get("centidegrees", 999) > 25:
                     issues.append(f"{role} {step} rifle axis differs from sight line {value}")
+                if step in ("pulse", "crouch") and (stats.get("riflechecks", 0) < 2 or stats.get("riflemissing") != 0):
+                    issues.append(f"{role} {step} missing rifle on aim release {value}")
+                if step in ("binoc-aim", "binoc-reverse-aim", "binoc-lower"):
+                    # Require actual moving samples on each leg. Allow a hand's
+                    # width beyond the bounds and one late pose on a short arc.
+                    if ((step != "binoc-lower" and stats.get("lifts", 0) < 2) or
+                            (step != "binoc-aim" and stats.get("lowers", 0) < 2) or stats.get("unreadable") != 0):
+                        issues.append(f"{role} {step} missing binocular wrist samples {value}")
+                    if stats.get("wrist90mm", 999) > 80:
+                        issues.append(f"{role} {step} hand separated from binoculars {value}")
                 if step in ("rise-empty", "crouch") and stats.get("changes", 0) > 1:
                     issues.append(f"{role} extra stance change {step} {value}")
                 if step in ("ladder", "stop-climb") and stats.get("cursor", 999) > 3:
@@ -448,7 +533,10 @@ async def run_crossroads(seats, shared, proof, review):
 
     # Finish drawing the rifle during squad setup. Fight the full worker
     # squad last so an early wipe cannot block unrelated input checks.
-    for name, scenario in (("jump", jump), ("actors", scan),
+    recovery_steps = {"equip melee", "friendly fire", "loadout", "ranged friendly fire", "wipe"}
+    if proof.get("combat_recovery"):
+        recovery_steps.update({"ammo handoff", "population", "moving NPC"})
+    for name, scenario in (("jump", jump), ("actors", scan), ("ammo handoff", ammo_handoff),
                            ("equip melee", lambda: command("pipe")),
                            ("friendly fire", lambda: melee("player")),
                            ("loadout", lambda: command("prepare")),
@@ -461,8 +549,7 @@ async def run_crossroads(seats, shared, proof, review):
                            ("reequip rifle", lambda: command("prepare")),
                            ("population", population), ("hostility", hostility),
                            ("moving NPC", lambda: combat("boar")), ("wipe", wipe)):
-        if proof.get("recovery_pair") and name not in (
-                "equip melee", "friendly fire", "loadout", "ranged friendly fire", "wipe"):
+        if proof.get("recovery_pair") and name not in recovery_steps:
             continue
         if name == "wipe" and not proof.get("wipe_check"):
             continue

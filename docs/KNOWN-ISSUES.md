@@ -4,18 +4,20 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-c088f44
+## Retest on rc-a30bbd9
 
-Watch a teammate switch from a run to an aimed walk, land while moving and crouch. Reverse binocular aim mid-lift and try eating while looking around. Check that the item stays in the hand and that the weapon returns afterward.
+Start a private co-op campaign with the same build on both PCs. The highest-value checks involve timing that differs over Steam.
 
-Pan past a distant teammate and try a rescue. Check the overhead marker, the DOWN label and the rescuer's progress bar with your usual HUD settings.
+1. Have the guest reload, then collect two stacks of the same ammo in quick succession. Check the reserve increase, travel and compare counts again.
+2. Unlatch the upstairs office in the Crossroads warehouse and immediately open the door. Both players should see it stay open. Close and relock it.
+3. Watch a teammate stop aiming a rifle while walking or crouching. Reverse a binocular lift, then lower the binoculars while standing up from a crouch. Report a disappearing gun or a gap between hands and lenses.
 
-The previous Steam playtest ended at **Lost to the Zone**. Use a disposable campaign to check recovery. [See the local regression results](MULTIPLAYER-REGRESSION.md).
+Use a disposable campaign to check **Lost to the Zone**. [Local regression results](MULTIPLAYER-REGRESSION.md)
 
 | Area | What to check |
 | --- | --- |
 | Party wipe | Trade loot, choose different items to keep, then have the host press Continue first. If the guest button reactivates, record both selections. |
-| Inventory | Transfer ammo to a player who has already reloaded. Compare counts after travel. Open a buried package and check for the reward before closing the backpack. |
+| Inventory | Open a buried package and check for the reward before closing the backpack. |
 | World | Break a playing TV and radio. Check sound and interaction on both sides. Try an Insomnia bed as host and drag travel consumables onto the player card. |
 | Presentation | Compare aim, lean, downed posture, eating, flashlight direction and the overhead marker while panning. Watch for a steep rifle angle during aim entry or a second flashlight after cycling items. |
 
