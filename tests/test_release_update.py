@@ -20,7 +20,7 @@ def release(revision=NEW, published="2026-12-05T23:30:20Z", *, stable=None):
         "draft": False, "prerelease": stable is None, "tag_name": tag,
         "target_commitish": revision, "published_at": published,
         "assets": [{
-            "name": archive, "state": "uploaded",
+            "name": archive, "state": "uploaded", "size": 1024,
             "browser_download_url": f"https://github.com/hypnotoadtrance/silverfish-coop/releases/download/{tag}/{archive}",
         }],
     }
@@ -77,6 +77,8 @@ class ReleaseCheckTests(unittest.TestCase):
             dict(official, prerelease=True), dict(official, prerelease=None), dict(official, draft=True),
             dict(official, assets=[dict(asset, name="Silverfish-Coop-RC-bbbbbbb.zip")]),
             dict(official, assets=[dict(asset, state="new")]),
+            dict(official, assets=[{k: v for k, v in asset.items() if k != "size"}]),
+            *(dict(official, assets=[dict(asset, size=size)]) for size in (0, -1, True, 12.5, "64", None)),
             dict(official, assets=[dict(asset, browser_download_url=asset["browser_download_url"] + "?other")]),
             dict(official, assets=[dict(asset, browser_download_url="https://example.com/" + asset["name"])]),
         ]

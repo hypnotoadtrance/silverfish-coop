@@ -50,7 +50,7 @@ Before the first official release, check the actual ZIP on two Steam accounts an
 
 Build the stable package from the tested source with a matching version and tag such as `v1.0.0` and a single `Silverfish-Coop-v1.0.0.zip` asset. Recheck its manifest, clean install, upgrade and startup. Set the GitHub release target to the full 40-character source commit. Publish it as the latest official release after verifying the draft asset and its checksum. Retain stable releases when pruning candidates.
 
-Check size as well as the upload state. The download index excludes empty files. The in-game notifier checks the uploaded status, name and exact URL, so it can still announce an empty asset. Confirm the downloaded bytes match the release checksum.
+The download index and in-game notifier both require an uploaded, nonempty archive with the expected name and download URL. Confirm the downloaded bytes match the release checksum.
 
 Stable installations check GitHub's latest official release for a higher version. Test builds check recent publications for a newer build. Both require a descendant commit and an exact download URL. The notification opens the release page. Players install updates manually.
 

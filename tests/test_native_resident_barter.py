@@ -212,6 +212,107 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
         self.assertEqual(self.bridge.command.await_count, 2)
 
+    async def test_racing_retries_keep_the_original_refusal_after_the_trader_is_free(self):
+        report = barter.parse_reply(*exchange_reply())
+        reason = "barter_refused_host_is_trading"
+        self.bridge.command.side_effect = [{**report, "status": "error", "reason": reason}, report]
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)) as retain:
+            replies = await asyncio.gather(self.perform(), self.perform(), return_exceptions=True)
+            self.assertEqual([str(error) for error in replies], [reason, reason])
+            with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                await self.perform(target=EXCHANGE_TARGET[:-2] + "16")
+        self.assertIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
+        self.assertEqual(self.host.party["economy"]["wallet"], 0)
+        self.bridge.command.assert_awaited_once()
+        retain.assert_awaited_once()
+
+    async def test_exchange_checks_host_save_after_retaining_guest_and_before_receipt_recovery(self):
+        original, replacement = "7" * 32, "8" * 32
+        self.host.last_game["save_scope"] = original
+        report = barter.parse_reply(*exchange_reply())
+        self.bridge.command.side_effect = [TimeoutError(), TimeoutError(), {**report, "cash_current": 91}]
+
+        async def replace_save(*args):
+            self.host.last_game["save_scope"] = replacement
+            return True
+
+        with patch.object(barter.native_inventory, "retain_guest_save", side_effect=replace_save):
+            with self.assertRaisesRegex(party.RuleError, "guest_scope_changed"):
+                await self.perform()
+        self.bridge.command.assert_not_awaited()
+        self.host.last_game["save_scope"] = original
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            with self.assertRaisesRegex(party.RuleError, barter.PENDING):
+                await self.perform()
+        self.adapter.pending.next_retry = 0
+        self.host.last_game["save_scope"] = replacement
+        await self.adapter.reconcile(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
+        self.host.last_game["save_scope"] = original
+        await self.adapter.reconcile(self.host, self.bridge)
+        self.assertEqual(self.host.party["economy"]["wallet"], 91)
+        self.host.last_game["save_scope"] = replacement
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await self.perform()
+
+    async def test_concurrent_guests_contesting_the_same_portion_have_independent_receipts(self):
+        other = "f" * 32
+        other_pawn = PAWN + "2"
+        members = {CHARACTER: PAWN, other: other_pawn}
+        self.host.native_recipients = lambda: {
+            character: {"connected": True, "pawn": pawn} for character, pawn in members.items()}
+        self.host.authenticated_guest = lambda guest: (guest, CHARACTER if guest == "guest" else other)
+        self.host.party["players"][other] = {"downed": False, "native_inventory": {GIVE: {"stock": 1}}}
+        report = barter.parse_reply(*exchange_reply())
+        claimed = False
+
+        async def command(action, area, pawn, character, *args, **kwargs):
+            nonlocal claimed
+            await asyncio.sleep(0)
+            if claimed:
+                return dict(report, pawn=pawn, character=character, status="error", reason="barter_refused_stock_selection")
+            claimed = True
+            return dict(report, pawn=pawn, character=character)
+
+        self.bridge.command.side_effect = command
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            for _ in range(2):
+                winner, loser = await asyncio.gather(
+                    self.perform(),
+                    self.adapter.perform(self.host, self.bridge, "other", other, barter.EXCHANGE, EXCHANGE_TARGET, OPERATION),
+                    return_exceptions=True)
+                self.assertEqual(barter.decode_response([winner], OPERATION, OWNER)["transfers"][1]["guid"], PORTION)
+                self.assertEqual(str(loser), "barter_refused_stock_selection")
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.host.party["economy"]["wallet"], 85)
+        self.assertNotIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
+        self.assertIn(GIVE, self.host.party["players"][other]["native_inventory"])
+
+    async def test_other_guests_cannot_evict_the_last_exchange_awaiting_reconnect(self):
+        other = "f" * 32
+        members = self.host.native_recipients()
+        self.host.native_recipients = lambda: members
+        self.host.authenticated_guest = lambda guest: (guest, CHARACTER if guest == "guest" else other)
+        self.host.party["players"][other] = {"downed": False}
+        original = barter.parse_reply(*exchange_reply())
+        other_pawn = PAWN + "2"
+        operations = ["6" * 32, "7" * 32]
+        self.bridge.command.side_effect = [original, *(dict(original, character=other, pawn=other_pawn, operation_id=op)
+                                                       for op in operations)]
+        with patch.object(barter, "_MAX_RECEIPTS", 2), patch.object(
+                barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            first = await self.perform()
+            disconnected = members.pop(CHARACTER)
+            members[other] = {"connected": True, "pawn": other_pawn}
+            for operation in operations:
+                await self.adapter.perform(self.host, self.bridge, "other", other, barter.EXCHANGE, EXCHANGE_TARGET, operation)
+            members[CHARACTER] = disconnected
+            self.assertEqual(await self.perform(), first)
+            self.assertEqual(len(self.adapter.receipts), 2)
+            self.assertIn((other, operations[-1]), self.adapter.receipts)
+            self.assertEqual(self.bridge.command.await_count, 3)
+
     async def test_downed_guest_can_recover_only_their_settled_barter(self):
         report = barter.parse_reply(*exchange_reply())
         self.bridge.command.return_value = report

@@ -604,6 +604,129 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                      "restore-ammo", guid, weapon, "4", ammo_guid, BALL_AMMO))
                 self.assertEqual([call.args for call in command.await_args_list], expected)
 
+    def ammo_purchase(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, pawn, guid = native_finite_shop.SCAV_BAR, "stock guest", "D" * 32
+        actor = MERCHANTS[area]
+        screen = dict(sequence=1, map=area, pawn=pawn, actor=actor)
+        game = dict(map=area, save_scope=save, native_resident_guest_status=True,
+                    pawns={"local": {"name": pawn}},
+                    native_shop_view=dict(screen, stock=True, state="buying", guid=guid, price=15),
+                    native_shop_view_request=dict(screen, pending_event=2, render_event=1))
+        event = (2, 1, "buy", area, pawn, actor, guid, "15/4")
+        bridge = SimpleNamespace(command=AsyncMock(), input_namespace=uuid.NAMESPACE_OID)
+        client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
+                                 bridge=bridge, gameplay={}, control=Mock(), gameplay_action=AsyncMock(),
+                                 stock_interaction_scope=lambda: (session, epoch, area, pawn))
+        view = ShopView()
+        view.rendered = ((session, epoch, 1, area, pawn, actor, save), {guid: 750})
+        return view, client, event
+
+    async def test_refused_ammo_purchase_refreshes_the_counter_without_resubmitting_or_granting_ammo(self):
+        for reason in ("shop_commit_readback_failed_rolled_back", "shop_purchase_reputation_unqualified",
+                       "shop_skinflint_effect_unavailable", "shop_purchase_row_unavailable",
+                       "shop_guest_backpack_unavailable", "shop_inventory_guid_conflict",
+                       "shop_shelf_transfer_guid_unavailable", "shop_quantity_unavailable"):
+            with self.subTest(reason=reason):
+                view, client, event = self.ammo_purchase()
+                _, _, _, area, pawn, actor, guid, _ = event
+                refusal = "finite_shop_refused_" + reason
+                row = dict(guid=guid, class_path=BALL_AMMO, source="limited", ammo=200, weight=1.0,
+                           never_drop=False, value=600, markup=1.25, price=750)
+                listing = dict(map=area, actor=actor, count=1, offers=[row], wallet_after=900, stock_revision=7)
+                client.gameplay_action.side_effect = [ValueError(refusal), {"native_finite_shop": listing}]
+                screen = dict(sequence=1, map=area, pawn=pawn, actor=actor)
+                client.bridge.command.return_value = {
+                    native_shop_view.REPLY: True, "map": area,
+                    "native_shop_view": dict(screen, state="ready", stock=True, visible=1, wallet=900),
+                    "native_shop_view_request": dict(screen, pending_event=0, render_event=2),
+                }
+                await view.sync(client, True, events=[event])
+                self.assertEqual([call.args[0] for call in client.gameplay_action.await_args_list],
+                                 ["native-finite-shop-buy", "native-finite-shop-list"])
+                client.bridge.command.assert_awaited_once()
+                self.assertEqual(client.bridge.command.await_args.args,
+                                 (native_shop_view.RENDER_STOCK, "1", "2", area, actor, "900", "1"))
+                self.assertEqual(client.last_game["native_shop_view"]["state"], "ready")
+                self.assertEqual(view.stock_revision, 7)
+                self.assertEqual(view.rendered[1], {guid: 750})
+                refused = client.control.event.call_args_list[0]
+                self.assertEqual(refused.args, ("native_shop_view_trade_refused",))
+                self.assertEqual(refused.kwargs, dict(operation_id=client.gameplay_action.await_args_list[0].args[1],
+                                 reason=refusal, action="buy", map=area, merchant=actor, guid=guid, quote="15/4"))
+
+    async def test_unsubmitted_split_purchase_and_refresh_retry_only_the_original_requests(self):
+        view, client, event = self.ammo_purchase()
+        _, _, _, area, pawn, actor, guid, _ = event
+        moved = "E" * 32
+        item = dict(guid=moved, class_path=BALL_AMMO, quantity=4, ammo=4)
+        purchase = dict(state="purchased", map=area, actor=actor, offer_guid=guid, offers=[item],
+                        inventory_row=dict(item, text="(Exact=Four)"), requested_quantity=4)
+        catalog = dict(map=area, actor=actor, count=0, offers=[], wallet_after=885, stock_revision=8)
+        client.gameplay_action.side_effect = [
+            ValueError("finite_shop_refused_bridge_busy"), {"native_finite_purchase": purchase},
+            ValueError("finite_shop_refused_bridge_busy"), {"native_finite_shop": catalog},
+        ]
+        view._render_stock = AsyncMock()
+        await view.sync(client, True, events=[event])
+        first, bought, read, refreshed = client.gameplay_action.await_args_list
+        self.assertEqual((first, read), (bought, refreshed))
+        self.assertEqual((first.args[0], first.args[2]), ("native-finite-shop-buy", f"{guid}@15/4"))
+        self.assertEqual(read.args[0], "native-finite-shop-list")
+        self.assertEqual(first.kwargs, {"merchant": actor, "screen": 1})
+        self.assertEqual(read.kwargs, first.kwargs)
+        client.bridge.command.assert_awaited_once_with(
+            native_shop_view.PROJECT_ITEM, client.host_session, client.zone_epoch, area,
+            client.last_game["save_scope"], pawn, "receive", moved, BALL_AMMO, "4", "4", "(Exact=Four)",
+            timeout=3, skip_if_busy=True)
+        view._render_stock.assert_awaited_once()
+        self.assertEqual(view._render_stock.await_args.args[-3:], (885, [], 8))
+
+    async def test_persistent_bridge_contention_returns_to_browsing_after_one_purchase_retry(self):
+        view, client, event = self.ammo_purchase()
+        catalog = dict(map=event[3], actor=event[5], count=0, offers=[], wallet_after=900, stock_revision=7)
+        client.gameplay_action.side_effect = [
+            ValueError("finite_shop_refused_bridge_busy"), ValueError("finite_shop_refused_bridge_busy"),
+            {"native_finite_shop": catalog},
+        ]
+        view._render_stock = AsyncMock()
+        await view.sync(client, True, events=[event])
+        first, retry, read = client.gameplay_action.await_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual((first.args[0], read.args[0]), ("native-finite-shop-buy", "native-finite-shop-list"))
+        client.bridge.command.assert_not_awaited()
+        view._render_stock.assert_awaited_once()
+
+    async def test_unsubmitted_purchase_does_not_retry_after_closing_or_replacing_the_selection(self):
+        for change in ("close", "event", "save"):
+            with self.subTest(change=change):
+                view, client, event = self.ammo_purchase()
+
+                async def replace(*args, **kwargs):
+                    if change == "close":
+                        client.last_game["native_shop_view"]["state"] = "closed"
+                    elif change == "event":
+                        client.last_game["native_shop_view_request"]["pending_event"] += 1
+                    else:
+                        client.last_game["save_scope"] = "f" * 32
+                    raise ValueError("finite_shop_refused_bridge_busy")
+
+                client.gameplay_action.side_effect = replace
+                await view.sync(client, True, events=[event])
+                client.gameplay_action.assert_awaited_once()
+                client.bridge.command.assert_not_awaited()
+
+    async def test_purchase_with_unverified_restore_or_lost_scope_still_closes_the_shop(self):
+        for reason in ("mutation_unverified_shop_restore", "finite_shop_refused_trade_scope",
+                       "finite_shop_refused_shop_guest_outside_stock_reach"):
+            with self.subTest(reason=reason):
+                view, client, event = self.ammo_purchase()
+                client.gameplay_action.side_effect = ValueError(reason)
+                await view.sync(client, True, events=[event])
+                client.gameplay_action.assert_awaited_once()
+                client.bridge.command.assert_awaited_once_with(
+                    native_shop_view.UNAVAILABLE, "1", "2", event[3], timeout=2)
+
     async def test_committed_purchase_recovers_when_the_link_drops_and_the_shop_closes(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]

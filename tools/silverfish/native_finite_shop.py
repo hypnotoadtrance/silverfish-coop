@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from . import native_loot, native_trade_screen, party
+from . import native_loot, native_trade_screen, native_wallet, party
 from .content_paths import actor_package, item_class_name
 from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_map_preflight import valid_campaign_package
@@ -52,6 +52,7 @@ MAX_PRICE = (1 << 31) - 1
 STOCK_REVISION = "native_finite_shop_stock_revision"
 HOST_TRADING = "finite_shop_refused_host_is_trading"
 STOCK_SOURCES = frozenset({"shelf", "limited", "buyback"})
+_MAX_TRADES_PER_VISIT = 1024
 
 
 def valid_stock_revision(value) -> bool:
@@ -149,10 +150,12 @@ def parse_resident_reply(raw, fields):
                 revisions[rev["actor"]] = rev["revision"]
             elif recovering and row[0] == "wallet" and len(row) == 2 and current_wallet is None:
                 current_wallet = int(row[1])
-                if not 0 <= current_wallet <= MAX_PRICE:
+                if str(current_wallet) != row[1] or not native_wallet.MIN_CASH <= current_wallet <= native_wallet.MAX_CASH:
                     raise ValueError("Invalid current merchant wallet")
             else:
                 raise ValueError("Unexpected stock merchant row")
+        if recovering and current_wallet is None:
+            raise ValueError("Missing current merchant wallet")
         if len(report["offers"]) != report["count"] or (report["map"], report["pawn"]) != (area, fields[2]):
             raise ValueError("Invalid merchant catalog scope")
         buying = fields[1] in {"native-finite-shop-buy", "native-finite-shop-buy-quantity"}
@@ -221,6 +224,22 @@ async def read_trade_catalog(bridge, transfer: dict) -> dict | None:
             or listing["merchant_cash_before"] != listing["merchant_cash_after"]):
         return None
     return dict(listing, stock_revision=revision)
+
+
+class TradeHistory:
+    """Retain trade outcomes through unrelated activity in the shared receipt queue."""
+
+    def __init__(self):
+        self.epoch = None
+        self.trades = {}
+
+    def for_epoch(self, epoch):
+        # A temporary mismatch in the observed save must not orphan a pending
+        # settlement. Map, save, pawn and screen stay in the fingerprint.
+        if self.epoch != epoch:
+            self.epoch = epoch
+            self.trades.clear()
+        return self.trades
 
 
 @dataclass
@@ -311,6 +330,13 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     listing_only = action == "native-finite-shop-list"
     quote_only = action == "native-finite-shop-sale-quote"
     sale = quote_only or action == "native-finite-shop-sell"
+    history = None
+
+    def refuse(reason):
+        if history is not None:
+            history[character, operation_id] = fingerprint, {_REFUSAL: reason}
+        return party.RuleError(reason)
+
     selected_quantity = None
     if not resident and area == SCIENTIST_SHOP and sale:
         raise party.RuleError("native_scientist_camera_purchase_only")
@@ -332,7 +358,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         fingerprint = [action, guid, price]
         if merchant is not None:
             fingerprint.append(merchant)
-        if screen is not None:
+        if resident:
             # The window sequence alone can repeat on another pawn or visit.
             fingerprint.extend((screen, *visit, pawn))
         if chosen_amount:
@@ -340,13 +366,20 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                     or len(raw_quantity) > 10 or not 1 <= (selected_quantity := int(raw_quantity)) <= MAX_PRICE):
                 raise party.RuleError("native_finite_shop_invalid_quantity")
             fingerprint.append(selected_quantity)
-        for receipt in host.party["receipts"].get(character, []):
-            if receipt["id"] == operation_id:
-                if receipt["request"] != fingerprint:
-                    raise party.RuleError("operation_id_conflict")
-                if refusal := receipt["result"].get(_REFUSAL):
-                    raise party.RuleError(refusal)
-                return receipt["result"]
+        previous = next(((row["request"], row["result"]) for row in host.party["receipts"].get(character, [])
+                         if row["id"] == operation_id), None)
+        if resident:
+            if getattr(host, "shop_trade_history", None) is None:
+                host.shop_trade_history = TradeHistory()
+            history = host.shop_trade_history.for_epoch(host.zone_epoch)
+            previous = previous or history.get((character, operation_id))
+        if previous is not None:
+            request, result = previous
+            if request != fingerprint:
+                raise party.RuleError("operation_id_conflict")
+            if refusal := result.get(_REFUSAL):
+                raise party.RuleError(refusal)
+            return result
         pending = getattr(host, "pending_shop_trade", None)
         if pending and pending.request[:2] == (character, operation_id):
             if pending.request[2] != tuple(fingerprint):
@@ -356,6 +389,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             raise party.RuleError("downed")
         if pending:
             raise party.RuleError(PENDING)
+        if history is not None and len(history) >= _MAX_TRADES_PER_VISIT:
+            raise party.RuleError("native_finite_shop_operation_capacity")
     if sale:
         preflight = "native-finite-shop-sale-quote"
         arguments = (pawn, guid)
@@ -368,7 +403,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         raise party.RuleError("finite_shop_refused_bridge_busy") from error
     except RuntimeError as error:
         if str(error).startswith("finite_shop_refused_"):
-            raise party.RuleError(str(error)) from error
+            raise refuse(str(error)) from error
         raise
     require_current_visit()
     listing = matching_report(snapshot, area, pawn, "sale-quote" if sale else "listed", guest=guest, merchant=merchant,
@@ -388,7 +423,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         return {"native_finite_sale_quote": listing}
     offer = next((row for row in listing["offers"] if row["guid"] == guid), None)
     if not offer:
-        raise party.RuleError("native_finite_shop_item_unavailable")
+        raise refuse("native_finite_shop_item_unavailable")
     if not resident and area == SCIENTIST_SHOP and (offer["class_path"] not in ((CAMERA, BLANK_CLASS) if guest else (CAMERA,))
                                   or offer["source"] == "buyback"
                                   or offer["class_path"] == BLANK_CLASS and offer["source"] != "shelf"):
@@ -396,15 +431,15 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     quantity = offer["quantity"] if selected_quantity is None else selected_quantity
     if selected_quantity is not None and (not offer.get("stackable") or not sale and "markup" not in offer
                                           or offer["source"] != "shelf" and quantity > offer["quantity"]):
-        raise party.RuleError("native_finite_shop_invalid_quantity")
+        raise refuse("native_finite_shop_invalid_quantity")
     if selected_quantity is None and price != offer["price"]:
-        raise party.RuleError("native_finite_shop_quote_changed")
+        raise refuse("native_finite_shop_quote_changed")
     wallet = listing["wallet_before"]
     merchant_cash = listing["merchant_cash_before"]
     if not sale and wallet < price:
-        raise party.RuleError("insufficient_funds")
+        raise refuse("insufficient_funds")
     if sale and merchant_cash < price:
-        raise party.RuleError("insufficient_merchant_funds")
+        raise refuse("insufficient_merchant_funds")
     wallet_change = price if sale else -price
     result_name = "native_finite_sale" if sale else "native_finite_purchase"
     if guest:
@@ -423,6 +458,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         await host.checkpoint_native(bridge)
 
     def record(state, result):
+        if history is not None:
+            history[character, operation_id] = fingerprint, result
         receipts = state["receipts"].setdefault(character, [])
         receipts.append({"id": operation_id, "request": fingerprint, "result": result})
         del receipts[:-party.RECENT_ACTIONS]
@@ -435,6 +472,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         reported = proof["offers"]
         reusable = offer["source"] == "shelf"
         finite_split = selected_quantity is not None and not reusable and quantity < offer["quantity"]
+        if "inventory_remainder" in proof and not (sale and finite_split):
+            raise RuntimeError("The stock merchant returned an unexpected sale remainder")
         if sale and finite_split:
             if len(reported) != 1 or reported[0]["guid"] == guid:
                 raise RuntimeError("The stock merchant sale has no distinct sold portion")
@@ -517,6 +556,10 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             else:
                 snapshot = await bridge.command(invocation, *arguments, timeout=7)
             try:
+                game = host.last_game
+                if resident and (host.zone_epoch, game.get("map"), game.get("save_scope"), game.get("state")) != (
+                        *visit, "hosting"):
+                    raise RuntimeError("The native merchant receipt belongs to another save or visit")
                 proof = verify_trade(snapshot)
             except (RuntimeError, ValueError, KeyError, TypeError) as error:
                 if not resident:
@@ -541,7 +584,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         except RuntimeError as error:
             if str(error).startswith("finite_shop_refused_"):
                 host.native_checkpoint_unsafe = False
-                raise party.RuleError(str(error)) from error
+                raise refuse(str(error)) from error
             raise
         result = await finish_trade(snapshot, proof=proof)
     except (OSError, RuntimeError, ValueError, asyncio.CancelledError):

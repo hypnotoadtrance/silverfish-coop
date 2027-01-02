@@ -34,11 +34,19 @@ WAITING = {"open": "pending", "buy": "buying", "sell": "selling", "unload": "unl
 _CARD = re.compile(r"stock:(shelf|limited|buyback|backpack):([0-9A-F]{32})\Z")
 _QUANTITY_CARD = re.compile(r"stock-(open|cancel|amount):(shelf|limited|buyback):([0-9A-F]{32})(?::([1-9][0-9]{0,9}))?\Z")
 _UNLOAD_CARD = re.compile(r"stock-unload:([0-9A-F]{32})\Z")
+_BRIDGE_BUSY = "finite_shop_refused_bridge_busy"
+_BRIDGE_RETRY_SECONDS = .1
+# Only pre-debit refusals and verified rollbacks can return to browsing.
+# An unverified mutation or a lost trader binding still retires the window.
 _REFRESH_AFTER_REFUSAL = {
-    "finite_shop_refused_bridge_busy",
+    _BRIDGE_BUSY,
     "native_finite_shop_quote_changed", "native_finite_shop_item_unavailable", "insufficient_funds",
     "insufficient_merchant_funds", "finite_shop_refused_shop_quote_changed",
     "finite_shop_refused_shop_funds_unavailable", "finite_shop_refused_shop_offer_no_longer_available",
+    "finite_shop_refused_shop_guest_backpack_unavailable", "finite_shop_refused_shop_inventory_guid_conflict",
+    "finite_shop_refused_shop_purchase_row_unavailable", "finite_shop_refused_shop_shelf_transfer_guid_unavailable",
+    "finite_shop_refused_shop_purchase_reputation_unqualified", "finite_shop_refused_shop_skinflint_effect_unavailable",
+    "finite_shop_refused_shop_commit_readback_failed_rolled_back",
     "finite_shop_refused_shop_sale_stock_item_requires_special_handling",
     "finite_shop_refused_shop_sale_quote_changed", "finite_shop_refused_shop_sale_merchant_funds_unavailable",
     "finite_shop_refused_shop_sale_readback_failed_rolled_back",
@@ -311,14 +319,16 @@ class ShopView:
             visit = (*epoch, area, pawn)
             if kind != "open":
                 self.settling_window = native_trade_screen.Window(visit, "shop", sequence, save)
+
+            def selection_current():
+                return (self._screen_current(client, scope)
+                        and client.last_game.get("native_shop_view_request", {}).get("pending_event") == event
+                        and client.last_game["native_shop_view"].get("state") == WAITING[kind])
+
             if resident and kind in ("sell", "unload"):
                 if not await native_resident_combat.wait_for_item_combat(
                         client, visit, {guid}, removing=kind == "sell",
-                        screen_current=lambda: (
-                            self._screen_current(client, scope)
-                            and client.last_game.get("native_shop_view_request", {}).get("pending_event") == event
-                            and client.last_game["native_shop_view"].get("state") == WAITING[kind]
-                        )):
+                        screen_current=selection_current):
                     return
             if kind == "unload":
                 await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
@@ -335,14 +345,16 @@ class ShopView:
 
                 try:
                     if resident:
-                        result = await native_menu_transaction.request(
-                            client, visit, save, send, pending=PENDING, keep_pending=True)
+                        result = await self._resident_request(client, scope, send, selection_current=selection_current)
                     else:
                         result = await send()
                 except ValueError as error:
                     if str(error) not in _REFRESH_AFTER_REFUSAL:
                         raise
-                    client.control.event("native_shop_view_trade_refused", operation_id=operation, reason=str(error))
+                    client.control.event("native_shop_view_trade_refused", operation_id=operation, reason=str(error),
+                                         map=area, merchant=actor, action=kind, guid=guid, quote=price)
+                    if resident and not selection_current():
+                        return
                 else:
                     if resident:
                         await self._project_transfer(client, scope, kind, guid, result)
@@ -354,7 +366,8 @@ class ShopView:
             await self._render(client, scope, operation, event, catalog=catalog, opening=kind == "open")
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
             self.rendered = None
-            client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error))
+            client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error),
+                                 map=area, merchant=actor, action=kind, guid=guid, quote=price)
             if not resident or self._screen_current(client, scope):
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     reason = ("busy",) if resident and str(error) == HOST_TRADING else ()
@@ -534,8 +547,33 @@ class ShopView:
         if not resident or self._screen_current(client, scope):
             adopt_menu_reply(client, snapshot)
 
+    async def _resident_request(self, client, scope, send, *, selection_current=None):
+        session, epoch, _, area, pawn, _, save = scope
+        visit = session, epoch, area, pawn
+
+        def screen_current():
+            return selection_current() if selection_current is not None else self._screen_current(client, scope)
+
+        async def request():
+            if selection_current is not None:
+                # A submitted trade needs its receipt even after the player closes the menu.
+                return await native_menu_transaction.request(client, visit, save, send, pending=PENDING, keep_pending=True)
+            return await native_menu_transaction.request(client, visit, save, send, screen=screen_current)
+
+        try:
+            return await request()
+        except ValueError as error:
+            if str(error) != _BRIDGE_BUSY:
+                raise
+            # The host never submitted this command. Give its bridge one more
+            # chance, using the same operation and only the original selection.
+            await asyncio.sleep(_BRIDGE_RETRY_SECONDS)
+            if not screen_current() or client.stock_interaction_scope() != visit:
+                raise
+            return await request()
+
     async def _listing(self, client, scope, operation, *, recover=False):
-        session, visit, sequence, area, pawn, actor, save = scope
+        _, _, sequence, _, _, actor, _ = scope
         resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
         options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
         if resident:
@@ -544,10 +582,7 @@ class ShopView:
         def send():
             return client.gameplay_action("native-finite-shop-list", operation, None, **options)
 
-        response = (await native_menu_transaction.request(client, (session, visit, area, pawn),
-                                                         save, send,
-                                                         screen=lambda: self._screen_current(client, scope))
-                    if recover else await send())
+        response = await self._resident_request(client, scope, send) if recover else await send()
         return self._checked_listing(scope, response["native_finite_shop"])
 
     @staticmethod

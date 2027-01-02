@@ -520,6 +520,7 @@ class Host:
         self._zone_roster = None
         self.native_checkpoint_unsafe = False
         self.pending_shop_trade: native_finite_shop.PendingTrade | None = None
+        self.shop_trade_history = native_finite_shop.TradeHistory()
         self.pending_board_contract: native_board_contract.PendingContract | None = None
         self.resident_matrix_mutating = None
         self.resident_dream_uncommitted = None

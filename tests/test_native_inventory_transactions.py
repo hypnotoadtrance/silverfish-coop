@@ -267,6 +267,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
                     if sum(kind == command for kind, _ in commands) == 1:
                         raise TimeoutError("readback expired")
                     raw += f"{native_finite_shop.PURCHASED_ROW}\t{minted}\t{weapon}\t{item['text']}\n"
+                    raw += "wallet\t875\n"
             return native_finite_shop.parse_resident_reply(raw, (nonce, command, *arguments))
 
         bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=game))
@@ -283,6 +284,108 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["economy"]["wallet"], 875)
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
         host.checkpoint_native.assert_not_awaited()
+
+    async def test_partial_ammo_sale_recovers_current_balance_and_survives_unrelated_receipt_rollover(self):
+        host = self.host_without_fresh_guest_frame(OBSERVATORY)
+        host.resident_native_host = True
+        host.last_game.update(save_scope="3" * 32, native_guest_save_retention=True)
+        host.pending_guest_saves = {GUEST: (PAWN,)}
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        action, sold = "native-finite-shop-sell", "C" * 32
+        ammo = NINE_MM_BALL.item_path
+        calls = []
+
+        async def game(command, *arguments, timeout, command_id=None):
+            calls.append(command)
+            nonce = command_id or "1" * 32
+            header = f"{native_finite_shop.REPLY}\t1\t{nonce}\thosting\t{OBSERVATORY}\taccepted\tverified\n"
+            if command == action:
+                raise TimeoutError("lost sale receipt")
+            if command == native_finite_shop.ACTIONS[2]:
+                raw = (f"native-finite-shop\tsale-quote\t{OBSERVATORY}\t{PAWN}\t{actor}\t1000\t1000\t500\t500\t1\n"
+                       f"native-finite-shop-item\t{GUID}\t{ammo}\t10\t30\t30\tbackpack\t10\t1\t0\t1\t1\n")
+            else:
+                raw = (f"native-finite-shop\tsold\t{OBSERVATORY}\t{PAWN}\t{actor}\t1000\t1012\t500\t488\t1\n"
+                       f"native-finite-shop-item\t{sold}\t{ammo}\t4\t12\t12\tbackpack\t4\t0.4\t0\t1\t1\n"
+                       f"{native_finite_shop.REMAINING_ROW}\t{GUID}\t{ammo}\t(Ammo=6)\n")
+                if calls.count(command) > 1:
+                    raw += "wallet\t-3\n"
+            return native_finite_shop.parse_resident_reply(header + raw, (nonce, command, *arguments))
+
+        bridge = SimpleNamespace(local_bridge=True, command=game)
+        args = host, bridge, GUEST, action, f"{GUID}@12/4", OPERATION_ID
+        options = {"merchant": actor, "screen": 2}
+        first = await native_finite_shop.perform(*args, **options)
+        self.assertEqual(calls, [native_finite_shop.ACTIONS[2], action, native_finite_shop.RECOVER, native_finite_shop.RECOVER])
+        self.assertEqual(host.party["economy"]["wallet"], -3)
+        self.assertEqual(host.last_game["native_wallet"], -3)
+        self.assertEqual(first["native_finite_sale"]["remaining_quantity"], 6)
+        self.assertEqual(first["native_finite_sale"]["inventory_remainder"]["text"], "(Ammo=6)")
+        host.party["receipts"][GUEST] = [{"id": f"{n:032x}"} for n in range(party.RECENT_ACTIONS)]
+        host.party["economy"]["wallet"] = 29
+        self.assertEqual(await native_finite_shop.perform(*args, **options), first)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_finite_shop.perform(*args, merchant=actor, screen=3)
+        with patch.dict(host.last_game, save_scope="4" * 32), self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_finite_shop.perform(*args, **options)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(host.party["economy"]["wallet"], 29)
+        host.native_pickup.forget_committed_row.assert_called_once_with(GUEST, GUID)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_lost_cash_refusal_cannot_become_a_purchase_after_another_player_releases_stock(self):
+        host = self.host_without_fresh_guest_frame(OBSERVATORY)
+        host.resident_native_host = True
+        host.last_game.update(save_scope="3" * 32, native_guest_save_retention=True)
+        host.pending_guest_saves = {GUEST: (PAWN,)}
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        reason = native_finite_shop.HOST_TRADING
+        listing = self.shop_frame(OBSERVATORY, PAWN, "listed")
+        listing[native_finite_shop.REPLY] = True
+        bridge = SimpleNamespace(local_bridge=True, command=AsyncMock(side_effect=[listing, RuntimeError(reason)]))
+        for _ in range(2):
+            with self.assertRaisesRegex(party.RuleError, reason):
+                await native_finite_shop.perform(host, bridge, GUEST, "native-finite-shop-buy", f"{GUID}@125",
+                                                 OPERATION_ID, merchant=actor, screen=2)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(host.party["economy"]["wallet"], 1000)
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+
+    async def test_cash_confirmation_crossing_a_save_change_only_publishes_in_the_original_save(self):
+        host = self.host_without_fresh_guest_frame(OBSERVATORY)
+        host.resident_native_host = True
+        host.last_game.update(save_scope="3" * 32, native_guest_save_retention=True)
+        host.pending_guest_saves = {GUEST: (PAWN,)}
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        listing = self.shop_frame(OBSERVATORY, PAWN, "sale-quote")
+        sold = self.shop_frame(OBSERVATORY, PAWN, "sold", 125)
+        listing[native_finite_shop.REPLY] = sold[native_finite_shop.REPLY] = True
+
+        async def command(action, *args, **kwargs):
+            if action == native_finite_shop.ACTIONS[2]:
+                return listing
+            if action == native_finite_shop.RECOVER:
+                return dict(sold, native_wallet=1175)
+            host.last_game["save_scope"] = "4" * 32
+            return sold
+
+        bridge = SimpleNamespace(local_bridge=True, command=AsyncMock(side_effect=command))
+        args = host, bridge, GUEST, "native-finite-shop-sell", f"{GUID}@125", OPERATION_ID
+        with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+            await native_finite_shop.perform(*args, merchant=actor, screen=2)
+        with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+            await native_finite_shop.perform(*args[:-1], "c" * 32, merchant=actor, screen=2)
+        await native_finite_shop.reconcile(host, bridge)
+        self.assertEqual(host.party["economy"]["wallet"], 1000)
+        host.native_pickup.forget_committed_row.assert_not_called()
+        host.last_game["save_scope"] = "3" * 32
+        await native_finite_shop.reconcile(host, bridge)
+        self.assertEqual(host.party["economy"]["wallet"], 1175)
+        host.native_pickup.forget_committed_row.assert_called_once_with(GUEST, GUID)
+        host.party["receipts"][GUEST].clear()  # general-purpose receipts can roll over before a retry
+        result = await native_finite_shop.perform(*args, merchant=actor, screen=2)
+        self.assertEqual(result["native_finite_sale"]["wallet_after"], 1125)
+        self.assertEqual(bridge.command.await_count, 3)
 
     async def test_unconfirmed_cash_trade_recovers_without_host_exit_after_guest_disconnect(self):
         area, action = OBSERVATORY, "native-finite-shop-buy"

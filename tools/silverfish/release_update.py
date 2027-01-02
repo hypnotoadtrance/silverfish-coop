@@ -89,6 +89,7 @@ def _published_release(row):
     if published.tzinfo is None or published > datetime.now(timezone.utc):
         return None
     if not any(isinstance(asset, dict) and asset.get("name") == archive and asset.get("state") == "uploaded"
+               and type(asset.get("size")) is int and asset["size"] > 0
                and asset.get("browser_download_url") == _PAGE + "download/" + tag + "/" + archive for asset in assets):
         return None
     return published, tag, revision

@@ -178,6 +178,7 @@ namespace
         Unreal::FName insert_item{STR("InsertItem")};
         Unreal::FName action_use{STR("ActionUse")};
         Unreal::FName sort_items{STR("SortItems")};
+        Unreal::FName begin_split{STR("BeginSplitStack")};
         Unreal::FName final_split{STR("FinalSplitStack")};
         Unreal::FName cancel_split{STR("CancelSplitStack")};
         Unreal::FName move_to_cursor{STR("MoveItemToCursor")};
@@ -2537,17 +2538,20 @@ namespace
                 size == flag.size() && flag[0] == '1') call.PreventOriginalFunctionCall();
             return call.OriginalFunctionCallPrevented();
         }
-        if (name == entries->action_split)
+        // Middle-click goes straight to BeginSplitStack. The shop's Buy button
+        // sets HoveredCard from its context menu and then calls the same event.
+        const bool begin_shop_split = stash_screen.merchant && name == entries->begin_split;
+        if (name == entries->action_split || begin_shop_split)
         {
-            auto* menu = object_field(manager, STR("ItemContextMenu"));
-            auto* card = object_field(menu, STR("Item Card"));
+            auto* menu = begin_shop_split ? nullptr : object_field(manager, STR("ItemContextMenu"));
+            auto* card = begin_shop_split ? object_field(manager, STR("HoveredCard")) : object_field(menu, STR("Item Card"));
             const auto selected = stash_card(card, manager);
             auto* splitting = field<Unreal::FBoolProperty>(manager, STR("IsSplittingStack"));
             if (qualified_stash_action(screen, manager, function, 0) && splitting &&
                 !splitting->GetPropertyValueInContainer(manager) &&
                 stash_screen.drag_item == Guid{} && selected &&
-                exact_class(menu, context_menu_path) && same_widget_player(menu) &&
-                object_field(menu, STR("ItemManager")) == manager)
+                (begin_shop_split || (exact_class(menu, context_menu_path) && same_widget_player(menu) &&
+                                      object_field(menu, STR("ItemManager")) == manager)))
             {
                 if (queue_shop_unload(call, manager, *selected)) return true;
                 if (!shop_quantity_card(card, *selected))
@@ -2556,6 +2560,7 @@ namespace
                     return true;
                 }
                 stash_screen.popup_item = selected->guid;
+                if (begin_shop_split) return false;
                 std::array<char, 2> flag{};
                 std::size_t size{};
                 const bool shop_backpack = stash_screen.merchant && selected->item.panel == stash_screen.backpack.Get();
@@ -2564,7 +2569,7 @@ namespace
                 {
                     auto* hovered = field<Unreal::FObjectProperty>(manager, STR("HoveredCard"));
                     auto* close = stock_no_args(manager, Unreal::FName(STR("CloseContextMenu")));
-                    auto* begin = stock_no_args(manager, Unreal::FName(STR("BeginSplitStack")));
+                    auto* begin = stock_no_args(manager, entries->begin_split);
                     call.PreventOriginalFunctionCall();
                     if (call.OriginalFunctionCallPrevented() && hovered && close && begin)
                     {

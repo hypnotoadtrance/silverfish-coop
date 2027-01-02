@@ -286,6 +286,7 @@ async def read_response(client, action, target, operation, initial):
 @dataclass
 class _PendingExchange:
     visit: native_guest_inventory.Visit
+    save_scope: str | None
     owner: str
     operation: str
     fingerprint: tuple
@@ -295,6 +296,13 @@ class _PendingExchange:
     @property
     def key(self):
         return self.visit.character, self.operation
+
+    def current(self, host):
+        # A disconnected player can still have a retained receipt. Only
+        # publish it into the host save and world that submitted the trade.
+        game = host.last_game
+        return (host.control.generation, host.zone_epoch, game.get("map"), game.get("state"), game.get("save_scope")) == (
+            self.visit.session, self.visit.epoch, self.visit.area, "hosting", self.save_scope)
 
 
 class HostBarter:
@@ -327,7 +335,7 @@ class HostBarter:
             raise party.RuleError("native_resident_barter_invalid_trader")
         cache = self.catalogs if action == CATALOG else self.receipts
         found = cache.get((character, operation)) if self.visit == (session, epoch) else None
-        if not found or found[0][:3] != (visit, action, owner):
+        if not found or found[0][:4] != (visit, action, owner, host.last_game.get("save_scope")):
             raise party.RuleError("native_resident_barter_chunk_unavailable")
         return found[1].frame(operation, owner, index)
 
@@ -345,6 +353,14 @@ class HostBarter:
     def _record(self, cache, maximum, key, fingerprint, response):
         cache[key] = fingerprint, response
         if len(cache) > maximum:
+            # Prefer an older exchange from an active shopper over the only
+            # receipt a disconnected guest can use to finish their exchange.
+            if cache is self.receipts:
+                latest = {entry[0]: entry for entry in cache}
+                for entry in cache:
+                    if entry != latest[entry[0]]:
+                        del cache[entry]
+                        return
             cache.popitem(last=False)
 
     async def perform(self, host, bridge, guest_id, character, action, target, operation, *, screen=None):
@@ -387,7 +403,8 @@ class HostBarter:
                 if not selected["give"] and not (selected["receive"] and payment):
                     raise party.RuleError("native_resident_barter_invalid_exchange")
                 extra = operation, stock_id, give or "-", receive or "-", cash
-            fingerprint = visit, action, owner, tuple(proposal), screen
+            save_scope = host.last_game.get("save_scope")
+            fingerprint = visit, action, owner, save_scope, tuple(proposal), screen
             if found := cache.get(key):
                 if found[0] != fingerprint:
                     raise party.RuleError("operation_id_conflict")
@@ -406,16 +423,16 @@ class HostBarter:
                         raise party.RuleError("operation_id_conflict")
                     raise party.RuleError(PENDING)
                 if len(self.operations) >= _MAX_OPERATIONS:
-                    raise party.RuleError("native_resident_barter_operation_capacity")
+                    raise party.RuleError("barter_refused_operation_capacity")
                 retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
-                if (not retained or bridge.local_bridge is None
+                if (not retained or bridge.local_bridge is None or host.last_game.get("save_scope") != save_scope
                         or self._current(host, guest_id, character, session, epoch) != visit):
                     raise party.RuleError("native_resident_barter_guest_scope_changed")
             arguments = visit.area, visit.pawn, character, owner, *extra
             if screen is not None:
                 arguments = (*arguments, str(screen))
             if action == EXCHANGE:
-                pending = _PendingExchange(visit, owner, operation, fingerprint, (*arguments[:9], _RECOVER))
+                pending = _PendingExchange(visit, save_scope, owner, operation, fingerprint, (*arguments[:9], _RECOVER))
                 return await self._perform_exchange(host, bridge, arguments, pending)
             try:
                 report = await self._command(bridge, arguments, visit, owner, action, 4.0)
@@ -423,6 +440,9 @@ class HostBarter:
                 raise party.RuleError("native_resident_barter_bridge_busy") from error
             if report["status"] == "error":
                 raise party.RuleError(report["reason"])
+            if (host.last_game.get("save_scope") != save_scope
+                    or self._current(host, guest_id, character, session, epoch) != visit):
+                raise party.RuleError("native_resident_barter_guest_scope_changed")
             report = {**report, "session": session, "visit": epoch}
             version = native_npc_barter.stock_version(report)
             response = _Response(version) if version == known else _Response.build(report, version)
@@ -439,12 +459,15 @@ class HostBarter:
         except (OSError, RuntimeError, ValueError):
             await self._recover(host, bridge, pending)
         else:
+            if not pending.current(host):
+                raise party.RuleError(PENDING)
             if report["status"] == "accepted":
                 try:
                     self._settle(host, pending, report)
                 except (RuntimeError, ValueError, KeyError, TypeError):
                     pass
             elif (reason := report.get("reason", "")).startswith("barter_refused_"):
+                self.operations[pending.key] = pending.fingerprint, reason
                 self.pending = None
                 raise party.RuleError(reason)
         if self.pending:
@@ -460,18 +483,18 @@ class HostBarter:
         pending = self.pending
         if pending is None or pending.next_retry > time.monotonic():
             return
-        visit = pending.visit
-        if (host.control.generation, host.zone_epoch, host.last_game.get("map"), host.last_game.get("state")) != (
-                visit.session, visit.epoch, visit.area, "hosting"):
-            return
         async with self.lock:
             if self.pending is pending:
                 await self._recover(host, bridge, pending)
 
     async def _recover(self, host, bridge, pending):
+        if not pending.current(host):
+            return
         pending.next_retry = time.monotonic() + 1.0
         try:
             report = await self._command(bridge, pending.arguments, pending.visit, pending.owner, EXCHANGE, 0.75)
+            if not pending.current(host):
+                return
             if report["status"] == "accepted":
                 self._settle(host, pending, report, recovered=True)
             elif report.get("reason") == _NO_RECEIPT:
