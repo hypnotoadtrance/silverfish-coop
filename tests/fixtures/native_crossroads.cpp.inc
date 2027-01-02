@@ -4,7 +4,7 @@ struct CrossroadsScene
     U::FWeakObjectPtr world, latch, tv, music, jammer, bottle, boar, partner, glass, stranger;
     std::vector<std::string> rows;
     std::vector<U::FWeakObjectPtr> cabinets;
-    unsigned sequence{820}, jammer_lane{};
+    unsigned sequence{820}, jammer_lane{}, glass_lane{};
 
     void refresh(U::UWorld* current, U::AActor* local)
     {
@@ -298,8 +298,23 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         const int lane = jammer ? int(scene.jammer_lane++ % 8) : 0;
         const double observer = boar || npc ? 510. : jammer ? 400. : 220.;
         if (!player && host && !place(local.actor, observer, television ? 3 : 4)) return reject("crossroads_host_position");
-        const double spacing = boar || npc ? 405. : action == "player-ranged-approach" ? 290. : jammer ? 290. : glass ? 65. : 110.;
-        if (!place(pawn, spacing, television ? 4 : lane)) return reject("crossroads_guest_position");
+        // The acid bottle is on a tall cabinet. A ground-level guest strikes
+        // its door. Start above the cabinet and check the real blade trace
+        // after landing. Never move the bottle or force an impact.
+        if (glass)
+        {
+            const auto side = int(scene.glass_lane++ % 4);
+            constexpr int lanes[]{2, 6, 0, 4};
+            for (int i = 0; i < 8; ++i)
+            {
+                const auto angle = (lanes[side] + i) * .7853981634;
+                if (pawn->K2_TeleportTo({center.X()+46.*std::cos(angle), center.Y()+46.*std::sin(angle),
+                        center.Z()+110.}, pawn->K2_GetActorRotation())) return {true, true, "positioned"};
+            }
+            return reject("crossroads_no_cabinet_position");
+        }
+        const double spacing = boar || npc ? 405. : action == "player-ranged-approach" ? 290. : jammer ? 290. : 110.;
+        if (!place(pawn, action == "tv-shot-approach" ? 245. : spacing, television ? 4 : lane)) return reject("crossroads_guest_position");
         return {true, true, "positioned"};
     }
     if (music)
@@ -331,7 +346,41 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         result = std::format("{}|{}|{}", bit(STR("Agro")), bit(STR("Is_Aiming")), int(seen));
         return {true, false, result};
     }
-    if (jammer || boar || npc || bottle || player || glass)
+    if (action == "tv-playback")
+    {
+        // The bridge reports a broken TV as off. Also read the real player,
+        // as an open stream could keep playing after the interaction box goes.
+        auto* media = reflection::find(STR("/Game/Assets/Videos/TV_MediaPlayer.TV_MediaPlayer"));
+        if (!reflection::live(media)) return reject("crossroads_no_tv_player");
+        const auto playing = reflection::read_bool(media, STR("/Script/MediaAssets.MediaPlayer:IsPlaying"));
+        reflection::Call get{media, STR("/Script/MediaAssets.MediaPlayer:GetUrl"), 1, sizeof(U::FString)};
+        if (!playing || !get.param<U::FStrProperty>(STR("ReturnValue"), 0, sizeof(U::FString), true))
+            return reject("crossroads_tv_playback_schema");
+        U::FString url;
+        media->ProcessEvent(get.target, &url);
+        const auto state = power::read(seat, RC::to_utf8_string(actor->GetFullName()));
+        if (!state) return reject("crossroads_no_tv_state");
+        // K2_DestroyComponent removes the box from the actor before the
+        // Blueprint releases its reference. Only an owned box can take input.
+        auto* box_type = reflection::find<U::UClass>(STR("/Script/Engine.BoxComponent"));
+        if (!box_type) return reject("crossroads_box_schema");
+        auto* box = object_field(actor, STR("Box"));
+        const auto boxes = actor->K2_GetComponentsByClass(box_type);
+        if (boxes.Num() < 0 || boxes.Num() > 16) return reject("crossroads_box_count");
+        bool interactive{};
+        for (int i = 0; i < boxes.Num(); ++i)
+            if (boxes[i] == box && reflection::live(box)) interactive = true;
+        auto* health = reflection::member<U::FDoubleProperty>(actor, STR("Health"));
+        const auto light = reflection::flag(object_field(actor, STR("RectLight")), STR("bVisible"));
+        result = std::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            RC::to_utf8_string(actor->GetName()), bit(STR("Working")), int(interactive),
+            int(state->powered), int(state->lamp == power::LampCondition::broken), state->media,
+            int(*playing), int(url.Len() > 0), int(object_field(actor, STR("MediaPlayer_Ref")) == media),
+            health ? health->GetPropertyValueInContainer(actor) : -1., bit(STR("Power")), light ? int(*light) : -1);
+        if (host || state->lamp == power::LampCondition::broken) review_video::face_peer(local, actor, true);
+        return {true, false, result};
+    }
+    if (jammer || boar || npc || bottle || player || glass || action == "tv-input")
     {
         namespace items = silverfish::native_guest_item;
         if (npc && action == "npc-hit" && host)
@@ -369,7 +418,7 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
                 return reject("crossroads_melee_camera");
             if (action.ends_with("-aim")) return {true, true, "aim"};
             auto* selected = attacks::fixture_first_combo_contact(pawn, held);
-            if (player && (!reflection::live(selected) || selected->GetOuterPrivate() != target))
+            if ((player || glass) && (!reflection::live(selected) || selected->GetOuterPrivate() != target))
             {
                 result = std::format("blocked|{}|{:.1f}", selected ? RC::to_utf8_string(selected->GetName()) : "-", distance);
                 return {true, false, result};
@@ -449,5 +498,8 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
     }
     else result = std::format("{}|{}|{}|{:.0f}", name, bit(STR("Locked")), bit(STR("Open")), distance);
     if (host) review_video::face_peer(local, actor);
+    // Stage the guest only during playback inspection. The shot approach
+    // clears this framing before stock projectile aim and contact capture.
+    if (!host && action == "tv-read") review_video::face_peer(local, actor, true);
     return {true, hinge || device, result};
 }

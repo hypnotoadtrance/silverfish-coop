@@ -140,6 +140,39 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
                     ("-", f"{actor}|1|media={filename}|5|{origin}:4600"),
                 ])
 
+    async def test_delayed_tv_on_ack_after_break_keeps_only_the_other_screens_playhead(self):
+        area, session, epoch, save = OBSERVATORY, "1" * 32, "2" * 32, "3" * 32
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        first, second = (f"Prop_TV_01_C {area}.Observitory_P:PersistentLevel.Prop_TV_01_C_{n}" for n in (1, 2))
+        origin = 1_795_000_000_000
+        playing = {actor: switches.parse([switches.TAG, area, actor, "1", "0", "0", "0", "-", "-",
+                                          "media=TV.mov", f"t={origin}", f"v={version}"], "hosting", area)
+                   for actor, version in ((first, 6), (second, 5))}
+        broken = switches.parse([switches.TAG, area, first, "0", "0", "0", "0", "-", "-", "broken", "v=7"],
+                                "hosting", area)
+        view = switches.GuestView()
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 8,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        receipt = {**game, doors.LOCAL_SCOPE: pawn}
+        command = AsyncMock(side_effect=[{**receipt, switches.KEY: playing},
+                                         {**receipt, switches.KEY: {first: broken}}])
+        frame = {"map": area, "epoch": epoch, "switches": {**playing, first: broken}}
+        client = SimpleNamespace(last_game=game, zone_epoch=epoch, needs_travel=False, server_transitioning=False,
+                                 stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                 stock_switch_view=view, gameplay={switches.KEY: frame}, bridge=SimpleNamespace(command=command))
+        view.note_media_clock({"zone": area, "zone_epoch": epoch, switches.MEDIA_CLOCK: origin + 4100}, received_at=10.)
+        with patch.object(switches.time, "monotonic", return_value=10.25):
+            client.last_game = await view.project_resident(client, {**frame, "switches": playing})
+            self.assertEqual(set(view.media_with_playhead), {first, second})
+            # The break snapshot arrived before the reply to the guest's earlier power press.
+            await switches.apply_interaction(client, {**frame, "switches": {first: playing[first]}}, first,
+                                             sequence="14", media_clock=origin + 4200)
+            self.assertIs(await view.project_resident(client, frame), client.last_game)
+        self.assertEqual(command.await_count, 2)
+        self.assertEqual(command.await_args.args[3:], ("14", f"{first}|0|broken|7"))
+        self.assertEqual(client.last_game[switches.KEY], frame["switches"])
+        self.assertEqual(view.media_with_playhead, {second: ("TV.mov", origin)})
+
     async def test_media_report_retry_projects_current_playhead_before_snapshot(self):
         area = OBSERVATORY
         actor = f"Prop_Radio01_C {area}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"

@@ -96,6 +96,7 @@ bool pair_lenses_settled(bool raised)
         const auto avatar = silverfish::resident_avatar_view::components(U::Cast<U::UWorld>(view.world.Get()), id);
         if (mesh && avatar && lens.raised == raised && lens.covered == raised && lens.start == Clock::time_point{} &&
             object(mesh, STR("AttachParent")) == (raised ? avatar->head_pivot : lens.grip.Get()) &&
+            (raised || name(mesh, STR("AttachSocketName")) == lens.socket) &&
             reflect::flag(mesh, STR("bVisible")) == true) return true;
     }
     return false;

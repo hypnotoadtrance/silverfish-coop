@@ -3,6 +3,7 @@ import asyncio
 import re
 from time import monotonic
 
+from tests.pair_events import tv_playback_matches
 from tools.silverfish.control import current_status
 from tools.silverfish.__main__ import _events
 from tools.silverfish.travel import OBSERVATORY
@@ -129,7 +130,8 @@ async def run_crossroads(seats, shared, proof, review):
         await asyncio.sleep(.4)
         dropped = await reserves()
         assert [row[-1] for row in dropped] == [2, 2] and dropped[0][2:4] == before[0][2:4], dropped
-        await command("ammo-race", guest)
+        interrupt = proof.get("device_pass", False)
+        await command("ammo-interrupt" if interrupt else "ammo-race", guest)
         race = steps[-1]["replies"]["guest"]
         assert race["first"] != race["second"] and len(race["receipts"]) == 2, race
         first, second = race["receipts"]
@@ -154,7 +156,13 @@ async def run_crossroads(seats, shared, proof, review):
             return [row for row in tail["events"] if row.get("operation_id") in operations]
 
         events = await claim_events("guest")
-        assert not any(row["event"].endswith("_deferred") for row in events), events
+        deferred = [(row["event"], row["operation_id"]) for row in events if row["event"].endswith("_deferred")]
+        if interrupt:
+            assert race["completed"] == operations[::-1], race
+            assert race["deferred"] == race["refused"] == race["recovered"] == operations[1], race
+            assert deferred == [("native_world_pickup_projection_deferred", operations[1])], events
+        else:
+            assert not deferred, events
         applied = [row for row in events if row["event"] == "native_pickup_inventory_applied"]
         assert [row["operation_id"] for row in applied] == operations, applied
         settled = [row for row in await claim_events("host")
@@ -189,56 +197,77 @@ async def run_crossroads(seats, shared, proof, review):
         assert "absent" not in before, before
         if target == "glass":
             assert before[0].split("|")[:5] == before[1].split("|")[:5], before
-        # A swing can miss on both sides. Only retry if the same bottle is
-        # untouched on both seats. Preserve the first result in the step log.
-        for attempt in range(2):
+        # Do not spend a swing against the cupboard. Only try another
+        # position when the trace was blocked and the bottle is untouched.
+        for attempt in range(4 if target == "glass" else 1):
             await command(target + "-aim", ("guest",))
-            await asyncio.sleep(.1 if attempt else .3)
-            value, = await command(target + "-swing", ("guest",))
-            assert value == "swing", value
             if target == "glass":
-                # Leave the acid on first contact. Still require both games
-                # to remove the bottle before advancing to the next case.
-                clear = False
-                for _ in range(10):
-                    await asyncio.sleep(.18)
-                    after = await command("glass-read")
-                    if "absent" in after and not clear:
-                        await command("approach")
-                        clear = True
-                    if after == ["absent", "absent"]:
-                        break
+                # Keep looking at the bottle as the first-person camera
+                # settles, including the delay until the animation notify.
+                for _ in range(4):
+                    await command("glass-aim", ("guest",))
             else:
-                await asyncio.sleep(2)
-                after = await command(target + "-read")
-            if target != "glass" or after != before or attempt:
+                await asyncio.sleep(.3)
+            value, = await command(target + "-swing", ("guest",))
+            if value == "swing":
                 break
-            proof["glass_retry"] = True
-            # The tall cupboard can obstruct the blade once the guest lands.
-            # Re-approach and aim from above its lip on the second attempt.
-            await command("approach")
-            await asyncio.sleep(.5)
+            if target != "glass" or not value.startswith("blocked|") or attempt == 3:
+                raise AssertionError(f"No clear melee contact with {target}: {value}")
+            proof.setdefault("glass_blockers", []).append(value)
+            assert await command("glass-read") == before, "Bottle changed before the attack"
             await command("glass-approach")
-            await asyncio.sleep(.12)
+            await asyncio.sleep(.85)
         if target == "player":
+            await asyncio.sleep(2)
+            after = await command("player-read")
             check_player_hit(before, after)
             assert before[1] == after[1], "guest state changed during melee"
-        else:
-            assert after == ["absent", "absent"], after
+            return
+        # Leave the acid on first contact. Require both games to remove
+        # the bottle and check the guest's applied relay after teardown.
+        for _ in range(6):
+            if await command("glass-aim", ("guest",)) == ["absent"]:
+                break
+        clear = False
+        for _ in range(12):
+            await asyncio.sleep(.18)
+            after = await command("glass-read")
+            if "absent" in after and not clear:
+                await command("approach")
+                clear = True
+            if after == ["absent", "absent"]:
+                proof["glass_destroyed"] = True
+                return
+        raise AssertionError(f"Bottle after guest swing: {after}")
 
     async def latch():
         await command("approach")
         await asyncio.sleep(1.5)
         await read("read", ["1", "0"])
         await command("unlock", ("guest",))
-        await asyncio.sleep(4.5)
-        await read("read", ["0", "0"])
+        if proof.get("device_pass"):
+            # Press Open as soon as the guest sees the latch change. Waiting
+            # for the host first would hide a rollback on the next snapshot.
+            for _ in range(20):
+                await asyncio.sleep(.1)
+                guest, = await command("read", ("guest",))
+                if guest.split("|")[1:3] == ["0", "0"]:
+                    break
+            else:
+                raise AssertionError("Guest latch never released")
+        else:
+            await asyncio.sleep(4.5)
+            await read("read", ["0", "0"])
         await command("open", ("guest",))
         await asyncio.sleep(4.5)
         await read("read", ["0", "1"])
         await command("close", ("guest",))
         await asyncio.sleep(4.5)
         await read("read", ["0", "0"])
+        if proof.get("device_pass"):
+            await command("lock", ("guest",))
+            await asyncio.sleep(2.5)
+            await read("read", ["1", "0"])
 
     async def television():
         await command("tv-approach")
@@ -251,6 +280,35 @@ async def run_crossroads(seats, shared, proof, review):
         await command("tv-off", ("guest",))
         await asyncio.sleep(4.5)
         await read("tv-read", ["0"])
+
+    async def break_television():
+        await command("tv-approach")
+        await asyncio.sleep(1.3)
+        actor, *_ = await read("tv-read", ["0"])
+        await command("tv-on", ("guest",))
+
+        async def settled(broken):
+            for _ in range(14):
+                await asyncio.sleep(.35)
+                values = await command("tv-playback")
+                if tv_playback_matches(values, actor, broken=broken):
+                    return values
+            raise AssertionError(f"TV did not settle with broken={broken}: {values}")
+
+        proof["tv_playing"] = await settled(False)
+        await read("tv-read", ["1"])
+        await asyncio.sleep(1.2)
+        await command("tv-shot-approach")
+        await asyncio.sleep(.8)
+        shot, = await command("tv-input", ("guest",))
+        label, sequence, loaded, remaining, births = shot.split("|")
+        assert label == "input" and int(loaded) == int(remaining) + 1 and births == "1", shot
+        proof["tv_shot"] = dict(actor=actor, sequence=int(sequence))
+        proof["tv_broken"] = await settled(True)
+        await asyncio.sleep(2.5)
+        # A second sample catches the media repair loop reopening the clip.
+        after = proof["tv_recheck"] = await command("tv-playback")
+        assert tv_playback_matches(after, actor, broken=True), after
 
     async def music_box():
         await command("music-approach")
@@ -415,16 +473,26 @@ async def run_crossroads(seats, shared, proof, review):
                         break
                 else:
                     raise AssertionError(steps[-1])
-        for _ in range(40):
+        settled = None
+        for _ in range(48):
             await asyncio.sleep(.75)
             await command("wipe-status")
             h, g = (steps[-1]["replies"][role] for role in both)
             if (not h["progress"] and not h["wipe"] and not g["notice"] and not g["wipe"]
-                    and h["area"] == g["area"] and (h["state"], g["state"]) == ("hosting", "connected")):
+                    and h["area"] and h["area"] == g["area"]
+                    and (h["state"], g["state"]) == ("hosting", "connected")):
+                # The game's loading overlay can still cover the guest at the first
+                # connected frame. Capture both actual views after the fade too.
+                if settled != h["area"]:
+                    settled = h["area"]
+                    review.mark("Both reconnected / check return to play")
+                    await asyncio.sleep(4)
+                    continue
                 proof["recovered_map"] = h["area"]
                 if h["area"] == proof["map"]:
                     assert await command("wipe-read") == ["absent", "absent"], steps[-1]
                 return
+            settled = None
         raise AssertionError(steps[-1])
 
     if proof.get("animation_pass"):
@@ -484,12 +552,12 @@ async def run_crossroads(seats, shared, proof, review):
                 if step in ("pulse", "crouch") and (stats.get("riflechecks", 0) < 2 or stats.get("riflemissing") != 0):
                     issues.append(f"{role} {step} missing rifle on aim release {value}")
                 if step in ("binoc-aim", "binoc-reverse-aim", "binoc-lower"):
-                    # Require actual moving samples on each leg. Allow a hand's
-                    # width beyond the bounds and one late pose on a short arc.
+                    # The old percentile hid a single detached frame as
+                    # the observer switched from crouching to standing.
                     if ((step != "binoc-lower" and stats.get("lifts", 0) < 2) or
                             (step != "binoc-aim" and stats.get("lowers", 0) < 2) or stats.get("unreadable") != 0):
                         issues.append(f"{role} {step} missing binocular wrist samples {value}")
-                    if stats.get("wrist90mm", 999) > 80:
+                    if stats.get("wrist90mm", 999) > 80 or stats.get("wristmaxmm", 999) > 80:
                         issues.append(f"{role} {step} hand separated from binoculars {value}")
                 if step in ("rise-empty", "crouch") and stats.get("changes", 0) > 1:
                     issues.append(f"{role} extra stance change {step} {value}")
@@ -542,13 +610,21 @@ async def run_crossroads(seats, shared, proof, review):
                            ("loadout", lambda: command("prepare")),
                            ("ranged friendly fire", ranged_friendly_fire),
                            ("jammer", lambda: combat("jammer")),
-                           ("office", latch), ("TV", television), ("music box", music_box),
+                           ("office", latch), ("TV", television), ("TV break", break_television),
+                           ("music box", music_box),
                            ("container observers", lambda: command("cabinet-observer")),
                            ("reequip melee", lambda: command("pipe")),
                            ("prop impact", lambda: melee("glass")),
                            ("reequip rifle", lambda: command("prepare")),
                            ("population", population), ("hostility", hostility),
                            ("moving NPC", lambda: combat("boar")), ("wipe", wipe)):
+        if proof.get("glass_pass") and name not in {"equip melee", "prop impact"}:
+            continue
+        if proof.get("device_pass"):
+            if name not in {"ammo handoff", "loadout", "ranged friendly fire", "office", "TV", "TV break"}:
+                continue
+        elif name == "TV break":
+            continue
         if proof.get("recovery_pair") and name not in recovery_steps:
             continue
         if name == "wipe" and not proof.get("wipe_check"):

@@ -183,12 +183,23 @@ async def _check_avatar(engine, pair, role, recipe):
             await _encounter(engine, pair, role, scope)
 
 
-async def _reverse_ammo_pickups(engine, scope, evidence):
+async def _reverse_ammo_pickups(engine, scope, evidence, *, interrupt=False):
     """Hold the first actual grant until its successor enters presentation."""
     original = service.Client.present_confirmed_resident_pickup
-    first, second, release, done = (asyncio.Event() for _ in range(4))
+    original_claim = service.native_world_loot.Projection.present_claim
+    first, second, deferred, release, done = (asyncio.Event() for _ in range(5))
     receipts, started, completed = [], [], []
     evidence.update(receipts=receipts, started=started, completed=completed)
+
+    async def refuse_once(projection, client, bridge, target, operation, cue, **options):
+        recovering = len(receipts) == 2 and operation == receipts[1]["operation"]
+        if recovering and "refused" not in evidence:
+            evidence["refused"] = operation
+            raise service.LocalCommandNotSubmitted("busy on delayed ammo grant")
+        projected = await original_claim(projection, client, bridge, target, operation, cue, **options)
+        if recovering and projected and projected.get("pickup_inventory_result") == "merged":
+            evidence["recovered"] = operation
+        return projected
 
     async def delayed(client, visit, operation, loot, source, metadata, claim, inventory):
         if not claim.get("class_path", "").endswith(".Ammo_Pistol_BP_C"):
@@ -203,10 +214,18 @@ async def _reverse_ammo_pickups(engine, scope, evidence):
         started.append(operation)
         await original(client, visit, operation, loot, source, metadata, claim, inventory)
         completed.append(operation)
+        if interrupt and len(receipts) == 2 and operation == receipts[1]["operation"]:
+            key = inventory["guid"], inventory["previous_item"]
+            if key in client.guest_ui.deferred_merges:
+                evidence["deferred"] = operation
+            deferred.set()
         if len(completed) == 2:
             done.set()
 
-    with patch.object(service.Client, "present_confirmed_resident_pickup", delayed):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(service.Client, "present_confirmed_resident_pickup", delayed))
+        if interrupt:
+            stack.enter_context(patch.object(service.native_world_loot.Projection, "present_claim", refuse_once))
         try:
             async with asyncio.timeout(8):
                 for name, arrived in (("first", first), ("second", second)):
@@ -216,7 +235,10 @@ async def _reverse_ammo_pickups(engine, scope, evidence):
                         raise RuntimeError("Ammo pickup visit changed")
                     evidence[name] = reply["ack"]["message"]
                     await arrived.wait()
-                await asyncio.sleep(.03)
+                if interrupt:
+                    await deferred.wait()
+                else:
+                    await asyncio.sleep(.03)
                 release.set()
                 await done.wait()
         finally:
@@ -225,7 +247,13 @@ async def _reverse_ammo_pickups(engine, scope, evidence):
 
 
 async def _crossroads(engine, pair, role, scope):
-    for index in range(192):
+    start = 0
+    if role == "guest" and (pair / "replacement.json").is_file():
+        replacement = runtime.read_json(pair / "replacement.json")
+        if replacement["pid"] != engine.pid or not 0 <= replacement["next"] < 192:
+            raise RuntimeError("Invalid replacement command position")
+        start = replacement["next"]
+    for index in range(start, 192):
         try:
             request = await _read_until(pair / f"cr-{index}.json", lambda row: row.get(role) == engine.pid, 60)
         except TimeoutError:
@@ -253,8 +281,8 @@ async def _crossroads(engine, pair, role, scope):
                                    dict(evidence, verified=True, message="status"))
                 continue
         try:
-            if action == "ammo-race" and role == "guest":
-                await _reverse_ammo_pickups(engine, scope, evidence)
+            if action in ("ammo-race", "ammo-interrupt") and role == "guest":
+                await _reverse_ammo_pickups(engine, scope, evidence, interrupt=action == "ammo-interrupt")
                 runtime.write_json(pair / f"cr-{index}-{role}.json", evidence)
                 continue
             flags = ("HEADLESS", "NATIVE_GUEST_RELOAD_FIXTURES", "NATIVE_STOCK_FIRE_PROOF",

@@ -22,7 +22,7 @@ from bootstrap import resident_boot_config, resident_drop
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from tools.silverfish.udp_ownership import verify_loopback_socket
 from tests.review_video import Review
-from tests.pair_events import audit_events
+from tests.pair_events import audit_events, verify_tv_impact
 from native_crossroads_live import run_crossroads, verify_player_impact
 
 
@@ -376,6 +376,9 @@ async def replace_guest(seats, shared, proof, processes):
     replacement = processes["guest"] = smoke.launch_portable(ISOLATED / "B", guest.profile, rendered=True)
     proof["launches"] += 1
     proof["pids"]["guest"] = replacement.pid
+    # The first guest has already consumed all earlier fixture commands.
+    runtime.write_json(shared / "replacement.json",
+                       {"pid": replacement.pid, "next": len(proof.get("campaign_steps", []))})
     mailbox = await smoke.discover_mailbox(shared.parent / "guest" / TITLE / "run/game-bridge", replacement)
     if runtime.read_json(mailbox / embedded_startup.UNIFIED_FILE) != {
             "schema": 1, "campaign": host.campaign.name, "bind": "127.0.0.1", "port": host.port}:
@@ -411,7 +414,8 @@ async def replace_guest(seats, shared, proof, processes):
 async def verify(archive, digest, *, source_checkout, stage_only, deadline=None, review_video=False, dock=False,
                  encounter=False, wipe=False, campaign=False, resume=None, ending_only=False, bounty=False,
                  rejoin_only=False, travel_guard=False, settle_debt=False, interrupt_guest=False,
-                 friendly_fire=True, guest_first=False, animation_pass=False, recovery_pair=False, combat_recovery=False):
+                 friendly_fire=True, guest_first=False, animation_pass=False, recovery_pair=False, combat_recovery=False,
+                 device_pass=False, glass_pass=False):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or runtime._file_sha256(archive) != digest:
         raise ValueError("The private archive does not match its pinned SHA-256")
     stock_root = ISOLATED / "title-stock-baseline"
@@ -443,6 +447,10 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
         runtime.write_json(shared / "campaign-enabled.json", {"enabled": True})
         if bounty:
             runtime.write_json(shared / "bounty-enabled.json", {"enabled": True})
+    if (device_pass or glass_pass) and (
+            not (shared / "crossroads-enabled.json").is_file() or area != CROSSROADS or
+            stage_only or animation_pass or wipe or recovery_pair or combat_recovery or (device_pass and glass_pass)):
+        raise ValueError("Use one of --device-pass or --glass-pass with a standalone live Crossroads pair")
     recovery_pair = recovery_pair or combat_recovery
     if recovery_pair and (not wipe or not (shared / "crossroads-enabled.json").is_file() or
                           area != CROSSROADS or stage_only or animation_pass):
@@ -459,7 +467,8 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
     port = runtime.spare_udp_port()
     runtime.write_json(shared / "settings.json", {"campaign": name, "port": port})
     proof = {"verified": False, "wipe_check": wipe, "core_pair_verified": False, "stage_only": stage_only, "step": "stage",
-             "recovery_pair": recovery_pair, "combat_recovery": combat_recovery,
+             "recovery_pair": recovery_pair, "combat_recovery": combat_recovery, "device_pass": device_pass,
+             "glass_pass": glass_pass,
              "friendly_fire": friendly_fire, "guest_first": guest_first, "animation_pass": animation_pass,
              "travel_guard": travel_guard, "settle_debt": settle_debt,
              "archive": str(archive), "archive_sha256": digest, "launches": 0, "pids": {},
@@ -510,12 +519,15 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
                             )
                         if resume:
                             from native_campaign_live import run_campaign
-                            if interrupt_guest:
+                            if interrupt_guest and rejoin_only:
                                 from native_campaign_live import rejoin
                                 await rejoin(seats, shared, proof, review)
                                 await replace_guest(seats, shared, proof, processes)
+                            async def replace_in_dialogue():
+                                await replace_guest(seats, shared, proof, processes)
                             await run_campaign(seats, shared, proof, review, ending_only=ending_only,
-                                               rejoin_only=rejoin_only)
+                                               rejoin_only=rejoin_only, dialogue_reconnect=(
+                                                   replace_in_dialogue if interrupt_guest and ending_only else None))
                         else:
                             await play_pair(seats, shared, proof, review)
                 finally:
@@ -530,8 +542,11 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
             audit_events(case, proof)
             proof["checkpoint"] = check_saved_pair(seats["host"].campaign, profiles["host"], proof.get("recovered_map", proof["map"]))
             if not animation_pass and proof["map"] == CROSSROADS and "crossroads" in proof and not proof["crossroads_findings"]:
-                proof["guest_player_impact"] = verify_player_impact(
-                    proof, (case / "guest/UE4SS.log").read_text(encoding="utf-8", errors="replace"))
+                log = (case / "guest/UE4SS.log").read_text(encoding="utf-8", errors="replace")
+                if not glass_pass:
+                    proof["guest_player_impact"] = verify_player_impact(proof, log)
+                if device_pass:
+                    proof["guest_tv_impact"] = verify_tv_impact(proof["tv_shot"], log)
         proof["verified"] = stage_only or (proof["step"] == "complete" and not proof.get("crossroads_findings"))
     except BaseException as error:
         proof["failure"] = f"{type(error).__name__}: {error}"
@@ -577,12 +592,16 @@ if __name__ == "__main__":
     parser.add_argument("--guest-first", action="store_true", help="Have the guest commit wipe choices first")
     parser.add_argument("--no-friendly-fire", action="store_true", help="Exercise hits with Friendly Fire off")
     parser.add_argument("--interrupt-guest", action="store_true",
-                        help="End the guest process and rejoin the running host during --rejoin-only")
+                        help="Replace a guest during --rejoin-only or during Boatman dialogue in --ending-only")
     parser.add_argument("--travel-guard", action="store_true", help="Attempt the Dock exit without the guest first")
     parser.add_argument("--settle-debt", action="store_true", help="Test a debt-free escape on the disposable pair")
     parser.add_argument("--bounty", action="store_true", help="Exercise the shared Crossroads bounty in a fresh campaign")
     parser.add_argument("--campaign", action="store_true", help="Run a fresh campaign through the stock exits")
     parser.add_argument("--dock", action="store_true", help="Check guest power changes and worker identity in both games")
+    parser.add_argument("--device-pass", action="store_true",
+                        help="Crossroads delayed pickups, office latch and TV destruction")
+    parser.add_argument("--glass-pass", action="store_true",
+                        help="Check a guest melee hit on the acid bottle on the warehouse cupboard")
     parser.add_argument("--combat-recovery", action="store_true",
                         help="Include ammo handoff and the moving enemy in a focused recovery pair")
     parser.add_argument("--recovery-pair", action="store_true", help="Check friendly fire and divergent equipment recovery before ambient combat")
@@ -591,8 +610,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.guest_first and not options.wipe:
         parser.error("Use --guest-first with --wipe")
-    if options.interrupt_guest and (not options.rejoin_only or options.review_video):
-        parser.error("Guest replacement requires --rejoin-only without video (one PID per view)")
+    if options.interrupt_guest and (not (options.rejoin_only or options.ending_only) or options.review_video):
+        parser.error("Guest replacement requires --rejoin-only or --ending-only without video (one PID per view)")
     if options.travel_guard and options.resume:
         parser.error("Run the distance gate on a fresh pair")
     if options.settle_debt and options.rejoin_only:
@@ -619,4 +638,4 @@ if __name__ == "__main__":
                        travel_guard=options.travel_guard, settle_debt=options.settle_debt, interrupt_guest=options.interrupt_guest,
                        friendly_fire=not options.no_friendly_fire, guest_first=options.guest_first,
                        animation_pass=options.animation_pass, recovery_pair=options.recovery_pair,
-                       combat_recovery=options.combat_recovery))
+                       combat_recovery=options.combat_recovery, device_pass=options.device_pass, glass_pass=options.glass_pass))

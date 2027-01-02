@@ -14,7 +14,7 @@ namespace
     int advancing{}, intermediate{}, switches{};
     int lifting{}, lowering{}, unreadable{}, rifle_checks{}, rifle_missing{};
     std::vector<int> wrist_gaps;
-    bool phase_verified{}, partial_lower{};
+    bool phase_verified{}, partial_lower{}, lower_crouched{}, lower_standing{};
     std::optional<float> cursor;
     U::FWeakObjectPtr last_clip;
     void review_pose(Pose& pose, const view::Components& rig, motion::Peer peer, Clock::time_point now)
@@ -31,7 +31,14 @@ namespace
                 else
                 {
                     if (raising) ++lifting;
-                    else ++lowering;
+                    else
+                    {
+                        ++lowering;
+                        // The brief wrist gap was at the stance handoff. A
+                        // standing-only release cannot prove this case.
+                        lower_crouched |= pose.low;
+                        lower_standing |= lower_crouched && !pose.low;
+                    }
                     wrist_gaps.push_back(*gap);
                 }
             }
@@ -174,6 +181,7 @@ std::string pair_animation(std::string_view step)
         if ((review_step == "stride-aim" || review_step == "sprint-swim") && !phase_verified)
             return "stride-reset," + observed_clip;
         if (review_step == "binoc-reverse-aim" && !partial_lower) return "missing-reversal";
+        if (review_step == "binoc-lower" && !lower_standing) return "missing-rise-during-lowering";
         if (pair_binoculars() && !pair_lenses_settled(review_step.ends_with("aim"))) return "missing-lenses";
         if (review_step == "lean-aim" && observed_clip.empty())
             return !lean_base_seen ? "missing-base" : !lean_setter_seen ? "missing-setter" : "missing-tilt";
@@ -199,7 +207,7 @@ std::string pair_animation(std::string_view step)
         return observed_clip.empty() ? "missing" : observed_clip;
     }
     lean_base_seen = lean_setter_seen = false;
-    phase_verified = partial_lower = false;
+    phase_verified = partial_lower = lower_crouched = lower_standing = false;
     samples = advancing = intermediate = switches = 0;
     lifting = lowering = unreadable = rifle_checks = rifle_missing = 0;
     wrist_gaps.clear();

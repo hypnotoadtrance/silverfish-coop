@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,13 @@ from tools.silverfish.travel import OBSERVATORY
 
 
 class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def prepare_interactions(client):
+        client.stock_door_requests = {}
+        client.stock_pickup_requests = {}
+        client.stock_drop_sources = {}
+        client.deferred_stock_pickups = deque(), deque()
+
     async def test_local_switch_reports_keep_their_order_during_a_pending_pickup(self):
         client = service.Client.__new__(service.Client)
         client.stopping = client.needs_travel = client.server_transitioning = False
@@ -16,7 +24,7 @@ class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
         client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "pawn"}}}
         client.transport = SimpleNamespace(connected=True)
         client.control = SimpleNamespace(event=Mock())
-        client.stock_door_requests = {}
+        self.prepare_interactions(client)
         pickup_started, finish_pickup, carry_polled = asyncio.Event(), asyncio.Event(), asyncio.Event()
         first_report, finish_report, second_report = asyncio.Event(), asyncio.Event(), asyncio.Event()
         read_this_tick = []
@@ -70,7 +78,7 @@ class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
         client.transport = SimpleNamespace(connected=True, game_access=True)
         client.invite = {"native_loot_input": True, "character_id": "guest"}
         client.control = SimpleNamespace(event=Mock())
-        client.stock_door_requests = {}
+        self.prepare_interactions(client)
         client.pending_lockpick_unlocks = {}
         client.trace_crate_timing = False
         client.prop_carry = SimpleNamespace(poll_local_edges=Mock())
@@ -219,7 +227,7 @@ class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
         client.transport = SimpleNamespace(connected=True)
         client.invite = {"native_loot_input": False}
         client.control = SimpleNamespace(event=Mock())
-        client.stock_door_requests = {}
+        self.prepare_interactions(client)
         client.prop_carry = SimpleNamespace(poll_local_edges=Mock())
         def ready(*, crates):
             if action_started.is_set():

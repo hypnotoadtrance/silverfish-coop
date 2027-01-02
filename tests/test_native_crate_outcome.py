@@ -1368,6 +1368,75 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.guest_ui.inventory_needs_refresh(client))
         client.world_loot.retire_claim.assert_not_awaited()
 
+    async def test_delayed_merge_retries_interrupted_presentation_and_unblocks_later_pickups(self):
+        for interrupted in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable):
+            with self.subTest(interrupted=interrupted):
+                client, scope = self.confirmed_pickup_client()
+                metadata = client.resident_world_loot_metadata(scope)
+                owner = client.invite["character_id"]
+                guid = self.item["guid"]
+                source = SimpleNamespace(class_path=self.item["class_path"])
+                client.world_loot.retire_claim.side_effect = lambda bridge, game, *a, **kw: game
+                rows = []
+                for index in range(3):
+                    snapshot = {native_inventory_grant.PICKUP: {"guid": guid, "text": f"(Ammo={index + 1})"}}
+                    grant = native_inventory_grant.with_pickup_row(
+                        self.host, snapshot, {}, owner, OBSERVATORY, guid, resident_pawn="guest pawn")
+                    claim = {**self.item, "claimed_by": owner}
+                    if index:
+                        claim.update(stack_merge={"before": index}, inventory_guid=guid)
+                    op = str(index + 1) * 32
+                    rows.append((scope, op, ("d" * 32, op), source, metadata, claim, grant[native_inventory_grant.PICKUP]))
+
+                attempts, donated = [], set()
+
+                async def present(seat, bridge, loot, operation, cue, *, inventory, **options):
+                    attempts.append(operation)
+                    # A submitted command may have added the units before losing its reply.
+                    # The native owner remembers applied transfers by world item identity.
+                    first_try = operation == rows[1][1] and attempts.count(operation) == 1
+                    if first_try and interrupted is LocalCommandNotSubmitted:
+                        raise interrupted("busy")
+                    outcome = "present" if loot[1] in donated else "merged" if inventory[-1] != "-" else "added"
+                    donated.add(loot[1])
+                    if first_try:
+                        raise interrupted("reply lost")
+                    return {**client.last_game, "pickup_inventory_result": outcome}
+
+                client.world_loot.present_claim.side_effect = present
+                with patch.object(native_guest_ui, "_PICKUP_PREDECESSOR_TIMEOUT", .005):
+                    for index in (2, 1, 0):
+                        await client.present_confirmed_resident_pickup(*rows[index])
+                a, b, c = [row[1] for row in rows]
+                self.assertEqual(attempts, [a, b, b, c])
+                self.assertEqual(donated, {a, b, c})
+                self.assertFalse(client.guest_ui.deferred_merges)
+                self.assertEqual(client.guest_ui.pickup_revisions[guid], rows[-1][-1]["revision"])
+                self.assertEqual([event.kwargs["operation_id"] for event in client.control.event.call_args_list
+                                  if event.args[0] == "native_pickup_inventory_applied"], [a, b, c])
+
+    async def test_pickup_backoff_releases_inventory_and_cannot_cross_visits(self):
+        client, scope = self.confirmed_pickup_client()
+        owner = client.invite["character_id"]
+        row = dict(guid=self.item["guid"], text="(Ammo=1)", owner=owner,
+                   map=scope[2], epoch=scope[1], revision=1)
+        claim = {**self.item, "claimed_by": owner}
+        present = AsyncMock(side_effect=LocalCommandNotSubmitted("busy"))
+        view = client.guest_ui
+
+        async def travel(delay):
+            self.assertFalse(view.inventory_lock.locked())
+            client.zone_epoch = "f" * 32
+            client.stock_interaction_scope = lambda: view.inventory_scope(client)
+
+        with patch.object(native_guest_ui, "asyncio", wraps=asyncio) as loop:
+            loop.sleep = AsyncMock(side_effect=travel)
+            self.assertEqual(await view.present_pickup(client, scope, "a" * 32, claim, row, present), (None, False))
+            loop.sleep.assert_awaited_once()
+        present.assert_awaited_once()
+        self.assertFalse(view.pickup_revisions)
+        self.assertFalse(view.deferred_merges)
+
     async def test_resident_pickup_refusals_use_exact_preview_or_retire_consumed_item(self):
         for reason in ("interaction_refused", "native_loot_already_claimed", "native_loot_origin_changed",
                        service.resident_drops.PENDING,

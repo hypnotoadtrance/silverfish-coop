@@ -424,6 +424,17 @@ class ResidentDropTests(unittest.TestCase):
                 activation.write_text("SilverfishCoop : 1\n", encoding="ascii")
                 with self.assertRaisesRegex(ValueError, "enabled co-op Lua"):
                     runtime.verify_installed_lua(work, argv=arguments)
+                # A hand-edited activation list can override the ZIP's enabled.txt
+                # markers. Check the stale entry and its repair for both modules.
+                for module in (runtime.CPP_MOD_NAME, install_stage.MOD):
+                    enabled = f"{module} : 1\n"
+                    for entries in (f"{module} : 0\n", enabled * 2):
+                        with self.subTest(module=module, entries=entries):
+                            activation.write_text(entries, encoding="ascii")
+                            with self.assertRaisesRegex(ValueError, f"requires the {module} module enabled"):
+                                runtime.verify_installed_lua(work, argv=arguments)
+                    activation.write_text(enabled, encoding="ascii")
+                    runtime.verify_installed_lua(work, argv=arguments)
                 activation.write_text("SilverfishCoop : 0\n", encoding="ascii")
                 for name in ("resident-install.json", "resident-native-only.json"):
                     descriptor_path = self.write(addon / name, b"{}")

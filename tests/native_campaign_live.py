@@ -78,7 +78,7 @@ async def rejoin(seats, shared, proof, review):
     print("Cold restart: both players resumed the same campaign and character", flush=True)
 
 
-async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoin_only=False):
+async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoin_only=False, dialogue_reconnect=None):
     pids = proof["pids"]
     steps = proof["campaign_steps"] = []
     visits = proof["visits"] = []
@@ -283,6 +283,19 @@ async def run_campaign(seats, shared, proof, review, *, ending_only=False, rejoi
         for _ in range(12):
             choices = await dock("choices")
             if "-check" in choices:
+                if dialogue_reconnect:
+                    proof["dialogue_before_loss"] = choices
+                    await dialogue_reconnect()
+                    proof["step"] = "boatman_rejoin"
+                    await arrival("dock")
+                    if (visits[-1]["cash"], visits[-1]["debt"]) != (visits[-2]["cash"], visits[-2]["debt"]):
+                        raise RuntimeError("Guest replacement changed the party wallet or debt")
+                    if proof["resume"]["paid"]:
+                        proof["bounty"] = {}
+                        await journal("resumed", {"-10"})
+                    choices = proof["dialogue_after_rejoin"] = await dock("choices")
+                    if "-check" not in choices:
+                        raise RuntimeError("The Boatman lost the host's exit choice during guest replacement")
                 if await dock("confirm") != "pressed-dock-confirm":
                     raise RuntimeError("No contraband option")
                 return
