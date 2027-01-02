@@ -17,7 +17,7 @@ Choose **Multiplayer → Host Game**. **New Game** opens the stock character cre
 
 Choose **Steam Networking** or **Direct IP** in the network row. If you choose Steam, the row shows the lobby access level. Turn **Password** on to require a password in either mode. **Friendly Fire** is off by default.
 
-Supported saves occur at stock save boundaries such as resting, a level transition, and **Save and Quit**. After an unexpected exit, the host can load the last committed checkpoint. [Recovery steps](#rejoin-and-resume)
+The host saves the campaign when the party rests, changes levels or uses **Save and Quit**. Before rest or travel, the game waits for connected players to finish picking up or dropping items. If it stays in the current area, let everyone finish looting and try again. After an unexpected exit, the host can load the last committed checkpoint. [Recovery steps](#rejoin-and-resume)
 
 ### Manage multiplayer saves
 

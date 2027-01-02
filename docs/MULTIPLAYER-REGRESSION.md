@@ -1,5 +1,28 @@
 # Multiplayer regression record
 
+## January 2, 2027 · Interrupted pickups, campaign recovery and binoculars
+
+[rc-b31b410](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20270102.161013.0-rc.gb31b410) includes these changes. The guest now retries a delayed pickup locally when the inventory is briefly busy. Replaying the claim on the host could duplicate items, so the retry only applies the original receipt. Connected guests wait for outstanding pickup and drop work before confirming rest or travel. A timeout leaves the party in place and allows another attempt.
+
+| Source and private run | Time and launches | Observed outcome |
+| --- | --- | --- |
+| d4d25c8 · 6cd18d04 | 142 s · 2 | Both observers passed 57 cues each. The wrist remained within the binocular bounds across 139 samples, including 34 while rising. Both rescue roles cancelled and completed a revive. |
+| d4d25c8 · f8e4129a | 109 s · 2 | Playback stopped on both screens, but the first test treated a retained reference to a destroyed box as an active component. Changed the check to inspect the TV's owned interaction boxes. |
+| b31b410 · 4a6a088e | 122 s · 2 | Two nine-round grants arrived in reverse order with a forced busy reply. The guest finished with one stack of 18. The warehouse latch and the guest shot against the host worked. A second shot broke the playing TV. Both sides lost playback, light and interaction. |
+| b31b410 · 4382a419 | 169 s · 2 | The Dock blocked the host while the guest was 212 m away. All four crossings with the party together had zero pending reports. Both journals recorded the Crossroads jammer, one $200 payout, matching balances on escape and a return to the co-op title. |
+| b31b410 · 11071483 | 74 s · 3 | Restarted the campaign and replaced the guest process during the Boatman conversation. The same character returned to the running host after 17.35 s. The journals, cash, debt and exit choice survived. Both players finished. |
+| b31b410 · e010fbce | 95 s · 2 | With friendly fire disabled, guest melee and rifle contacts left the host at 250 health. Both games registered the worker's death. The host confirmed four kept items and waited for the guest to confirm three. Both reported the Observatory. Recording ended during the guest fade. |
+| b31b410 · d6684410 | 154 s · 2 | Both melee and rifle friendly fire worked with damage enabled. The guest confirmed three items first and waited for the host's four. Both games resumed in the Observatory on video. The overall run failed because two swings below the cupboard left the acid bottle untouched on both PCs. |
+| b31b410 · 8bb41b83 | 54 s · 2 | Loaded a checkpoint from an earlier private build. With debt cleared by the test, both ending screens showed $200 and both returned to the title. |
+| b31b410 · 245011fe | 121 s · 2 | The guest found a clear approach above the cupboard but lost aim during the swing. The guest reported no applied hit, and both games retained the bottle. |
+| b31b410 · 0398fcaa | 68 s · 2 | Held the test camera on the bottle through the animation. One guest contact applied. Both games removed the same bottle and rendered the acid burst at 49.2 s. |
+
+The full checkout passed 2,559 checks. The worker extracted from the ZIP passed 2,558 checks using the offline test dependencies. The extra checkout check audited departure receipts. After adding the bottle check, 108 focused tests passed directly against the packaged worker, including both new event checks. These suites overlap.
+
+The clean install, a merge upgrade from rc-a30bbd9 and a repaired legacy install produced the same active build. The upgrade preserved synthetic saves and settings. The previous worker directory remained on disk but inactive. A separate isolated launch with the public gameplay DLL, embedded DLL and worker reached the title in 4.47 s. The copied singleplayer saves were unchanged.
+
+The paired games used private Direct IP fixtures on one PC. Some encounters deliberately gave the host and guest different weapon IDs to check damage when equipment identities disagree. The standard campaign accepted all three guest selections across maps. Staged encounters do not establish save persistence for mismatched weapons. Muted 5 fps clips supplement game state checks. Verify audio, the guest-only cracked-glass decal, animation timing and real Steam reconnects on two PCs. [Playtest checklist](KNOWN-ISSUES.md#current-playtest-checks) · [Repeat the routes](VIDEO-REVIEW.md)
+
 ## January 1, 2027 · Guest pickups, latches and remote equipment
 
 **[rc-a30bbd9](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20270102.45518.0-rc.ga30bbd9)** fixes out-of-order pickups into the same guest stack, an early latch rejection, a rifle disappearing after aim release and poor hand placement during a binocular lift. The final change removes a redundant drop command. [Reusable test routes](VIDEO-REVIEW.md) · [Steam checks](KNOWN-ISSUES.md#current-playtest-checks)

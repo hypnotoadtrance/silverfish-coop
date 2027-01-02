@@ -44,6 +44,16 @@ The packager checks that both DLLs and the worker derive from the selected revis
 
 Review the README, player guide, install guide, and known issues against the candidate and the latest evidence during the first repository update of each working day.
 
+## Preparing a stable release
+
+Before the first official release, check the actual ZIP on two Steam accounts and separate PCs. Run a fresh lobby, switch equipment, trade, travel, reconnect after an interruption, and resume a saved campaign. Include a party wipe and an ending on a disposable copy. Record both players' results, the game version and the ZIP checksum. Local Direct IP sessions exercise gameplay, but cannot confirm Steam relay timing, overlay invitations or audio on another PC.
+
+Build the stable package from the tested source with a matching version and tag such as `v1.0.0` and a single `Silverfish-Coop-v1.0.0.zip` asset. Recheck its manifest, clean install, upgrade and startup. Set the GitHub release target to the full 40-character source commit. Publish it as the latest official release after verifying the draft asset and its checksum. Retain stable releases when pruning candidates.
+
+Check size as well as the upload state. The download index excludes empty files. The in-game notifier checks the uploaded status, name and exact URL, so it can still announce an empty asset. Confirm the downloaded bytes match the release checksum.
+
+Stable installations check GitHub's latest official release for a higher version. Test builds check recent publications for a newer build. Both require a descendant commit and an exact download URL. The notification opens the release page. Players install updates manually.
+
 ## Releases that require a fresh campaign
 
 Name the affected versions in the release notes and explain whether migration is available. A fresh campaign resets the host's co-op world and guest characters. Direct hosts to back up their co-op workspace and optional Steam Cloud backup before starting again. Keep the full reset procedure in one place. [Player reset instructions](PLAYING-COOP.md#reset-co-op-campaigns)
