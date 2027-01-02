@@ -202,6 +202,8 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.stopping or host.transitioning)
         host.control.event.assert_any_call("native_departure_reports_checked", epoch=host.zone_epoch,
                                            kind="exit", awaiting=1, interrupted=True)
+        # A new attempt can use the retained offline seat even during reconnect grace.
+        self.assertTrue(await asyncio.wait_for(host.settle_checkpoint_reports(bridge, relay, original_roles), .5))
 
     async def test_stalled_return_does_not_hold_other_guests_on_the_destination(self):
         await self.check_waiting_guest_after_return_stops(disconnect=False)

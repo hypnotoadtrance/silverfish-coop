@@ -3464,6 +3464,59 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
 
+    async def test_departure_waits_for_queued_and_inflight_stock_pickups(self):
+        client = self.guest(AsyncMock())
+        client.bridge = bridge = runtime.Bridge(Path("unused"), None)
+        session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = session, epoch, OBSERVATORY, pawn
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=scope)
+        client.transport.game_access = True
+        client.departure_offer = epoch, "d" * 32
+        client._schedule_gameplay_snapshot = Mock()
+        gate = session, epoch, selected, OBSERVATORY, pawn
+        source = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
+        item_class = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+        records = [
+            "\t".join(("native-resident-world-loot-press", *gate, "e" * 32, "f" * 32, "1")).encode(),
+            "\t".join(("native-resident-placed-pickup-guest", *gate, source, item_class, "2")).encode(),
+        ]
+        bridge.local_bridge = SimpleNamespace(input_ready=Mock(side_effect=lambda: bool(records)),
+                                              read_input=lambda _: [records.pop(), records.pop()])
+        client.acknowledge_departure_reports(True)
+        self.assertFalse(records)
+        self.assertIsNone(client.departure_ready)
+        started = asyncio.Queue()
+        world, placed = asyncio.Event(), asyncio.Event()
+
+        async def pickup(block, *_):
+            started.put_nowait(asyncio.current_task())
+            await block.wait()
+
+        client.finish_stock_interaction = lambda *args: pickup(world, *args)
+        client.finish_resident_placed_pickup = lambda *args: pickup(placed, *args)
+        worker = asyncio.create_task(client.run_stock_interactions())
+        try:
+            tasks = [await asyncio.wait_for(started.get(), .5) for _ in range(2)]
+            client.acknowledge_departure_reports(True)
+            self.assertIsNone(client.departure_ready)
+            world.set()
+            done, waiting = await asyncio.wait(tasks, timeout=.5, return_when=asyncio.FIRST_COMPLETED)
+            self.assertEqual((len(done), len(waiting)), (1, 1))
+            client.acknowledge_departure_reports(True)
+            self.assertIsNone(client.departure_ready)
+            client._schedule_gameplay_snapshot.assert_not_called()
+            placed.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), .5)
+            client.acknowledge_departure_reports(True)
+            self.assertEqual(client.departure_ready, client.departure_offer)
+            client._schedule_gameplay_snapshot.assert_called_once_with(edges_only=True)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
     async def test_resident_drops_wait_only_for_the_same_original_stack(self):
         client = self.guest(AsyncMock())
         client.bridge = bridge = runtime.Bridge(Path("unused"), None)
@@ -3499,8 +3552,17 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(entered.get(), .5), portion)
             self.assertEqual(await asyncio.wait_for(entered.get(), .5), independent)
             self.assertTrue(entered.empty())
+            client.transport.game_access = True
+            client.departure_offer = epoch, "d" * 32
+            client._schedule_gameplay_snapshot = Mock()
+            client.acknowledge_departure_reports(True)
+            self.assertIsNone(client.departure_ready)
+            client._schedule_gameplay_snapshot.assert_not_called()
             release.set()
             self.assertEqual(await asyncio.wait_for(entered.get(), .5), original)
+            client.acknowledge_departure_reports(True)
+            self.assertEqual(client.departure_ready, client.departure_offer)
+            client._schedule_gameplay_snapshot.assert_called_once_with(edges_only=True)
         finally:
             worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -3766,10 +3828,13 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 await pass_once()
                 client.finish_stock_interaction.assert_not_awaited()
                 client.finish_resident_placed_pickup.assert_not_awaited()
+                self.assertFalse(client.stock_transfers_pending(current))
 
                 client.last_game["save_scope"] = selected
+                self.assertTrue(client.stock_transfers_pending(current))
                 await pass_once()
                 await asyncio.sleep(0)
+                self.assertFalse(client.stock_transfers_pending(current))
                 placed = service.native_resident_placed_pickup.target(active, source, item_class)
                 client.finish_stock_interaction.assert_awaited_once_with(
                     current, uuid.uuid5(bridge.input_namespace, f"{session}:{active}:stock-loot:{projection}:{item}:2").hex,

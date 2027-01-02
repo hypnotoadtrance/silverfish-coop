@@ -7739,6 +7739,7 @@ class Client:
         self.stock_door_requests = {}
         self.stock_pickup_requests = {}
         self.stock_drop_sources = {}
+        self.deferred_stock_pickups = deque(), deque()
         self.stock_door_view = native_stock_door.GuestView()
         self.crate_unlock_view = native_loot.CrateUnlockView()
         self.next_resident_door_projection = 0.0
@@ -9348,13 +9349,20 @@ class Client:
             await self.start_guest_zone_loading(visit, destination)
 
     def stock_transfers_pending(self, visit) -> bool:
+        if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True:
+            return False
+        if not visit or self.bridge.resident_stock_transfers_pending():
+            return True
+        # A pickup received while a pawn was temporarily unbound can still
+        # be waiting for the worker to observe the restored binding.
+        binding = (*visit[:2], self.last_game.get("save_scope"), *visit[2:])
+        if any(row[:5] == binding for queue in self.deferred_stock_pickups for _, row in queue):
+            return True
         # Only the latest drop per stack is needed because it awaits all its
         # predecessors. Motion updates to items already dropped are independent.
-        return self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True and (
-            self.bridge.resident_stock_transfers_pending()
-            or any(scope == visit and not task.done()
+        return any(scope == visit and not task.done()
                    for requests in (self.stock_pickup_requests, self.stock_drop_sources)
-                   for (scope, _), task in requests.items()))
+                   for (scope, _), task in requests.items())
 
     def acknowledge_departure_reports(self, active: bool) -> None:
         visit = self.stock_interaction_scope() if active and not self.suspended else None
@@ -10526,8 +10534,8 @@ class Client:
         ladder_worker = None
         ladder_binding = None
         pickups = self.stock_pickup_requests
-        deferred_doors, deferred_power, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque(), deque()
-        deferred_ladders = deque()
+        deferred_world_loot, deferred_placed_pickups = self.deferred_stock_pickups
+        deferred_doors, deferred_power, deferred_ladders = deque(), deque(), deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
@@ -10698,6 +10706,8 @@ class Client:
             self.stock_door_requests.clear()
             pickups.clear()
             latest_drop_source.clear()
+            deferred_world_loot.clear()
+            deferred_placed_pickups.clear()
 
     async def run_stock_input_queue(self, queue, *, ladder_save=None) -> None:
         while not self.stopping:

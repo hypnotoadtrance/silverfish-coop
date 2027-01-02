@@ -495,17 +495,46 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
                                                    awaiting=0, interrupted=False)
 
     async def test_departure_times_out_with_the_source_intact(self):
-        host, bridge, _, _, _, _ = self.resident_crossing()
+        host, bridge, route, _, guest_frame, _ = self.resident_crossing()
         host.native_checkpoint_unsafe = False
         host.native_request_ready = asyncio.Event()
         host.native_requests = asyncio.Queue()
+        host.switch_zone = AsyncMock(return_value={"ok": True})
+        host.authenticated_guest = Mock(return_value=("guest", guest_frame["character_id"]))
+        host.snapshot_for_guest = Mock(return_value={"ok": True})
         transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        offers = []
+        transport.send_gameplay_change = Mock(side_effect=lambda _: offers.append(host.departure_reports.nonce))
         with patch("tools.silverfish.service._DEPARTURE_SETTLE_SECONDS", 0.01):
-            self.assertTrue(await host.settle_checkpoint_reports(bridge, transport, host.roles()))
+            self.assertEqual(await host.travel_authored(bridge, transport, route, exit_crossing=17),
+                             {"ok": False, "error": "native_departure_reports_pending"})
+        host.switch_zone.assert_not_awaited()
         self.assertFalse(host.transitioning)
         self.assertIsNone(host.departure_reports)
         host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch,
                                                    kind="exit", awaiting=1, interrupted=False)
+        retry = asyncio.create_task(host.travel_authored(bridge, transport, route, exit_crossing=17))
+        self.addAsyncCleanup(self.cancel_departure, retry)
+        await asyncio.sleep(0)
+        self.assertNotEqual(offers[0], offers[1])
+        ready = {"action": "snapshot", "zone_epoch": host.zone_epoch, "native_departure_ready": offers[0]}
+        host.guest_request("peer", ready)
+        self.assertEqual(host.departure_reports.pending, {guest_frame["character_id"]})
+        host.guest_request("peer", dict(ready, native_departure_ready=offers[1]))
+        self.assertEqual(await asyncio.wait_for(retry, .5), {"ok": True})
+        host.switch_zone.assert_awaited_once()
+
+    async def test_offline_character_in_grace_does_not_block_a_new_rest(self):
+        host, bridge, _, _, guest_frame, _ = self.resident_crossing()
+        host.native_checkpoint_unsafe = False
+        host.native_request_ready = asyncio.Event()
+        host.native_requests = asyncio.Queue()
+        host.guest = {"character_id": guest_frame["character_id"], "disconnected": time.monotonic()}
+        transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        transport.send_gameplay_change = Mock()
+        self.assertTrue(await asyncio.wait_for(host.settle_checkpoint_reports(
+            bridge, transport, host.roles(), kind="rest"), .5))
+        transport.send_gameplay_change.assert_not_called()
 
     async def test_stock_exit_requires_new_readiness_after_a_guest_reconnects(self):
         host, bridge, route, _, guest_frame, _ = self.resident_crossing()
