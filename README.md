@@ -20,8 +20,9 @@ An unofficial mod for the **Windows Steam version of Project Silverfish**. Play 
 ## Install and play
 
 1. Close the game. Everyone in the party needs the same `Silverfish-Coop-RC-*.zip`, a compatible Steam game build, and matching content mods. [Download and release notes](docs/RELEASES.md#latest-test-build)
-2. In Steam, choose **Manage → Browse local files**. Extract the ZIP and merge its `SilverFish` folder into the folder containing `SilverFish.exe`. Replace bundled files when prompted. [Upgrade from an older Lua build](bootstrap/README.md#update-an-older-installation)
-3. Launch through Steam and choose **Multiplayer**. Hosts can create or load a campaign and choose **Steam Networking** or **Direct IP**. Guests can accept an invite, use the Public lobby list, or enter the host’s Direct IP address. [Host, join, and recover a session](docs/PLAYING-COOP.md)
+2. In Steam, choose **Manage → Browse local files**. If you use other mods, [back up the shared loader and settings](bootstrap/README.md#current-steam-installation) before replacing files.
+3. Extract the ZIP and merge its `SilverFish` folder into the folder containing `SilverFish.exe`. Replace bundled files when prompted. [Check an older installation](bootstrap/README.md#update-an-older-installation) before launching.
+4. Launch through Steam and choose **Multiplayer**. Hosts can create or load a campaign and choose **Steam Networking** or **Direct IP**. Guests can accept an invite, use the Public lobby list, or enter the host’s Direct IP address. [Host, join, and recover a session](docs/PLAYING-COOP.md) · [Remove co-op](bootstrap/README.md#remove-co-op)
 
 ## What you can playtest
 

@@ -1,6 +1,6 @@
-# Release candidates
+# Silverfish Co-op downloads
 
-Use the same ZIP on both PCs. These builds are for coordinated testing and bug reports. [Installation instructions](../README.md#install-or-update)
+Use the same ZIP on every PC. [Installation instructions](../README.md#install-or-update)
 
 ## Latest test build
 
@@ -8,7 +8,7 @@ Use the same ZIP on both PCs. These builds are for coordinated testing and bug r
 
 ## Download history
 
-Candidates are listed by publication time, newest first. When older candidates are pruned, we keep the newest three from the current day and the newest candidate from each previous release day, using Mountain Time.
+Builds are listed by publication time, newest first. Stable releases are kept. For test builds, we keep up to three from today and the newest from each previous day using Mountain Time.
 
 | Published (UTC) | Release notes | ZIP |
 | --- | --- | --- |
