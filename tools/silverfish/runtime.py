@@ -1687,6 +1687,13 @@ class Bridge:
     def resident_personal_input_pending(self) -> bool:
         return bool(self._local_personal_inventory_records)
 
+    def resident_stock_transfers_pending(self) -> bool:
+        # Route any native inputs waiting between worker polls without taking
+        # the pickup or drop away from its normal collector.
+        self._take_local_inputs(self._local_resident_drop_inputs, limit=0)
+        return bool(self._local_resident_loot_presses or self._local_resident_placed_presses
+                    or self._local_resident_drop_inputs)
+
     def resident_sealed_host_inputs(self, *, limit: int | None = None):
         return [row for raw in self._take_local_inputs(self._local_resident_sealed_host, limit=limit)
                 if (row := native_sealed_package.parse_host_input(raw)) is not None]

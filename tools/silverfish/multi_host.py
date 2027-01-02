@@ -134,6 +134,10 @@ class MultiHost(Host):
             return member.role, member.character_id
         return None
 
+    def departure_participants(self, roles: dict[str, str]) -> frozenset[str]:
+        return frozenset(member.character_id for member in self.members.members
+                         if member.disconnected_at is None and roles.get(member.role) == member.character_id)
+
     def native_request_peers(self) -> Iterator[str]:
         return (member.guest_id for member in self.members.members
                 if member.ready and member.disconnected_at is None)

@@ -2148,11 +2148,19 @@ class Host:
             departure.interrupted = True
             self.native_request_ready.set()
 
+    def departure_participants(self, roles: dict[str, str]) -> frozenset[str]:
+        # Roles reserve a seat through reconnect grace. A disconnected guest
+        # cannot answer a new offer and is saved from its retained state.
+        participants = frozenset(roles.values()) - {"host"}
+        if self.guest and self.guest["disconnected"] is not None:
+            participants -= {self.guest["character_id"]}
+        return participants
+
     async def settle_checkpoint_reports(self, bridge: Bridge, transport, roles: dict[str, str], *,
                                         kind: str = "exit") -> bool:
-        participants = frozenset(roles.values()) - {"host"}
-        if not participants or not isinstance(transport, link.HostLink):
+        if len(roles) < 2 or not isinstance(transport, link.HostLink):
             return True
+        participants = self.departure_participants(roles)
         source = self.native_request_visit()
         epoch = source[0]
         if not party.REQUEST_ID.fullmatch(epoch):
@@ -2161,13 +2169,14 @@ class Host:
         self.departure_reports = departure
         deadline = time.monotonic() + _DEPARTURE_SETTLE_SECONDS
         try:
-            transport.send_gameplay_change(epoch)
+            if participants:
+                transport.send_gameplay_change(epoch)
             while (not departure.interrupted and not self.stopping and not self.native_checkpoint_unsafe
                    and self.native_request_visit() == source):
                 queued = not self.native_requests.empty()
                 remaining = deadline - time.monotonic()
-                if not queued and (not departure.pending or remaining <= 0):
-                    return self.roles() == roles
+                if not queued and not departure.pending:
+                    return self.roles() == roles and self.departure_participants(roles) == participants
                 if remaining <= 0:
                     return False
                 if queued:
@@ -7728,6 +7737,8 @@ class Client:
         self.last_lockpick_result = 0
         self.pending_lockpick_unlocks: dict[int, str] = {}
         self.stock_door_requests = {}
+        self.stock_pickup_requests = {}
+        self.stock_drop_sources = {}
         self.stock_door_view = native_stock_door.GuestView()
         self.crate_unlock_view = native_loot.CrateUnlockView()
         self.next_resident_door_projection = 0.0
@@ -9336,11 +9347,21 @@ class Client:
         if not self.source_fade or self.source_fade[:2] != (visit, destination):
             await self.start_guest_zone_loading(visit, destination)
 
+    def stock_transfers_pending(self, visit) -> bool:
+        # Only the latest drop per stack is needed because it awaits all its
+        # predecessors. Motion updates to items already dropped are independent.
+        return self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True and (
+            self.bridge.resident_stock_transfers_pending()
+            or any(scope == visit and not task.done()
+                   for requests in (self.stock_pickup_requests, self.stock_drop_sources)
+                   for (scope, _), task in requests.items()))
+
     def acknowledge_departure_reports(self, active: bool) -> None:
         visit = self.stock_interaction_scope() if active and not self.suspended else None
         offer = self.departure_offer
         if (not offer or not visit or offer[0] != visit[1] or not self.transport.game_access
                 or self.last_game.get("native_resident_consumable_waiting") is True
+                or self.stock_transfers_pending(visit)
                 or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
                 or self.cooked_meals.pending or self.stock_inventory_job is not None
                 or self.shop_view and self.shop_view.mutation_pending(self, visit)
@@ -9427,6 +9448,8 @@ class Client:
         voting = self._due_travel_report(native_map_preflight.VOTE, self.map_package_vote(), now)
         departure = self._due_travel_report(_DEPARTURE_READY, self.departure_ready, now) if (
             active and self.departure_ready == self.departure_offer) else None
+        if departure and self.stock_transfers_pending(self.stock_interaction_scope()):
+            self.departure_ready = departure = None
         events = native_voice.client_events(self.last_game) if active else []
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         voice_report = None
@@ -10502,13 +10525,13 @@ class Client:
         ladders = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         ladder_worker = None
         ladder_binding = None
-        pickups = {}
+        pickups = self.stock_pickup_requests
         deferred_doors, deferred_power, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque(), deque()
         deferred_ladders = deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
-        latest_drop_source = {}
+        latest_drop_source = self.stock_drop_sources
         latest_power_request = {}
 
         def ladder_owner(scope):
@@ -10673,6 +10696,8 @@ class Client:
                 with contextlib.suppress(asyncio.CancelledError):
                     await request
             self.stock_door_requests.clear()
+            pickups.clear()
+            latest_drop_source.clear()
 
     async def run_stock_input_queue(self, queue, *, ladder_save=None) -> None:
         while not self.stopping:
