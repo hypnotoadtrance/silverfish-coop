@@ -4,13 +4,13 @@ Use the same test build on every PC. Campaigns from before **rc-ad3c9da** requir
 
 <a id="current-playtest-checks"></a>
 
-## Retest on rc-b31b410
+## Retest on rc-add5742
 
-Start a private co-op campaign with the same build on both PCs. The highest-value checks involve timing that differs over Steam.
+Use the same build on each PC. A guest previously saw the Lone Wolf Saloon shop close without delivering ammo. The private Direct IP pair now passes a split purchase there. Please check both inputs over Steam.
 
-1. Have the guest collect two drops of the same ammo in quick succession. Rest or travel right away. Rejoin and verify the reserve increased once by the combined amount.
-2. Have the guest break a playing TV and radio. Check that both players lose sound and interaction. In a local recording the TV went dark for both players, but only the shooter saw the cracked glass.
-3. Lower binoculars while rising from a crouch. Watch the other player from the side and report a gap between the wrist and the binoculars.
+1. Have the guest middle-click an ammo stack and buy two rounds. Repeat through **Buy**. After each confirmation, check that the window stays open and both players see one charge. Reopen the shop and check the remaining stock and backpack.
+2. While the guest is shopping, have a second player try the same counter. Look for the busy message. Try again after the guest closes the shop.
+3. Rest, reconnect and verify the guest kept exactly the rounds purchased. Report the ammo name, quantity, input method, balance and number of players if anything differs.
 
 Use a disposable campaign to check **Lost to the Zone**. [Local regression results](MULTIPLAYER-REGRESSION.md)
 
@@ -23,7 +23,9 @@ Use a disposable campaign to check **Lost to the Zone**. [Local regression resul
 
 ## Still open
 
-- A guest reported that buying ammo at Lone Wolf Saloon closed the shop without completing the purchase. Another shop worked.
+- Check rapid pickups of matching ammo followed by immediate rest or travel. The combined amount should survive a rejoin.
+- Both players lost TV playback and interaction in a local test, but only the shooter saw the broken glass. Check radio destruction too.
+- Watch for a wrist gap while a teammate lowers binoculars and stands from a crouch.
 - Check guest feedback for harvesting, Stim Pills and the Hunger card. Record the stats before and after use.
 - A guest reported a missing flame, a mannequin repeatedly standing up and a dead robot still speaking. Check locked-door sounds and enemy explosion warnings on both screens.
 - Compare arrival direction after travel and retry the River Dock ending with a guest reconnecting during dialogue.

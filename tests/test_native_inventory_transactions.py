@@ -351,6 +351,25 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["economy"]["wallet"], 1000)
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
 
+    async def test_full_cash_history_still_replays_outcomes_until_the_next_zone(self):
+        host = self.host_without_fresh_guest_frame(OBSERVATORY)
+        host.resident_native_host = True
+        host.last_game.update(save_scope="3" * 32, native_guest_save_retention=True)
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        bridge = SimpleNamespace(local_bridge=True, command=AsyncMock(side_effect=RuntimeError(native_finite_shop.HOST_TRADING)))
+        args = host, bridge, GUEST, "native-finite-shop-buy", f"{GUID}@125"
+        with patch.object(native_finite_shop, "_MAX_TRADES_PER_VISIT", 1):
+            for operation, reason in ((OPERATION_ID, native_finite_shop.HOST_TRADING),
+                                      ("c" * 32, "native_finite_shop_operation_capacity"),
+                                      (OPERATION_ID, native_finite_shop.HOST_TRADING)):
+                with self.assertRaisesRegex(party.RuleError, reason):
+                    await native_finite_shop.perform(*args, operation, merchant=actor, screen=2)
+            bridge.command.assert_awaited_once()
+            host.zone_epoch = "8" * 32
+            with self.assertRaisesRegex(party.RuleError, native_finite_shop.HOST_TRADING):
+                await native_finite_shop.perform(*args, "c" * 32, merchant=actor, screen=2)
+            self.assertEqual(bridge.command.await_count, 2)
+
     async def test_cash_confirmation_crossing_a_save_change_only_publishes_in_the_original_save(self):
         host = self.host_without_fresh_guest_frame(OBSERVATORY)
         host.resident_native_host = True

@@ -6,7 +6,7 @@ from time import monotonic
 from tests.pair_events import tv_playback_matches
 from tools.silverfish.control import current_status
 from tools.silverfish.__main__ import _events
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import OBSERVATORY, SCAV_BAR
 from live_native_title_pair import read_until, runtime
 
 
@@ -495,6 +495,10 @@ async def run_crossroads(seats, shared, proof, review):
             settled = None
         raise AssertionError(steps[-1])
 
+    if proof["map"] == SCAV_BAR:
+        await check_merchant_pair(command, proof, review)
+        return
+
     if proof.get("animation_pass"):
         # These are controlled samples on the real observer rigs. The normal
         # route checks live player inputs, damage and recovery separately.
@@ -656,3 +660,64 @@ async def run_crossroads(seats, shared, proof, review):
             print(issues[-1], flush=True)
         finally:
             proof.setdefault("crossroads_seconds", {})[name] = round(monotonic() - started, 3)
+
+
+async def check_merchant_pair(command, proof, review):
+    """Buy two rounds through the stock split popup, then verify a fresh listing."""
+    async def one(action, role="guest"):
+        message, = await command("shop-" + action, (role,))
+        assert not message.startswith("error|"), message
+        return message.split("|")
+
+    async def settled(expected, timeout=9):
+        end = monotonic() + timeout
+        while True:
+            data = []
+            for value in await command("shop-read"):
+                state, *counts = value.split("|")
+                assert len(counts) == 6, value
+                data.append(dict(zip(("wallet", "ammo", "limited", "screen", "paint", "quote"), map(int, counts)),
+                                 state=state))
+            host, guest = data
+            if host["state"] == "host" and expected(host, guest):
+                return guest
+            if monotonic() >= end:
+                raise RuntimeError(f"Stock shop did not settle: {data}")
+            await asyncio.sleep(.35)
+
+    def ready(host, guest):
+        return (guest["state"] == "ready" and guest["quote"] == guest["wallet"] == host["wallet"]
+                and guest["ammo"] == host["ammo"] and guest["paint"] > 0)
+
+    review.mark("Scav Bar / approach counter and open stock shop")
+    stage, balance = await one("approach", "host")
+    assert stage == "approach" and int(balance) >= 5000
+    await asyncio.sleep(1.2)
+    assert await one("open") == ["open"]
+    before = await settled(lambda h, g: ready(h, g) and g["wallet"] == int(balance))
+    review.mark("Guest / direct split on merchant ammunition")
+    verb, item, guid, source, count, wallet = await one("select")
+    assert verb == "select" and int(wallet) == before["wallet"] and int(count) > 2 and source == "limited"
+    await asyncio.sleep(1.5)
+    review.mark("Guest / confirm two rounds")
+    verb, bought, selected, amount, cost, wallet = await one("buy")
+    assert (verb, bought, selected, int(amount), int(wallet)) == ("buy", item, guid, 2, before["wallet"])
+    assert 0 < int(cost) <= int(wallet)
+
+    def paid(host, guest):
+        return (ready(host, guest) and guest["wallet"] == before["wallet"] - int(cost)
+                and guest["ammo"] == before["ammo"] + 2 and guest["limited"] == before["limited"] - 2)
+
+    after = await settled(paid)
+    assert after["screen"] == before["screen"] and after["paint"] > before["paint"]
+    await asyncio.sleep(1)
+    assert await one("close") == ["close"]
+    await asyncio.sleep(.8)
+    review.mark("Guest / close and reopen, check stock and wallet")
+    assert await one("open") == ["open"]
+    reopened = await settled(paid)
+    assert reopened["screen"] > after["screen"]
+    await asyncio.sleep(1)
+    assert await one("close") == ["close"]
+    proof["merchant_purchase"] = dict(item=item, guid=guid, quantity=2, cost=int(cost),
+                                      before=before, after=after, reopened=reopened)

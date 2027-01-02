@@ -19,7 +19,7 @@ from zipfile import ZipFile
 from live_native_title_pair import ISOLATED, TUTORIAL, Seat, apply_archive, read_until
 from live_native_title_pair import embedded_startup, resident_avatar, runtime, smoke, stock_save_hashes
 from bootstrap import resident_boot_config, resident_drop
-from tools.silverfish.travel import CROSSROADS, OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY, SCAV_BAR
 from tools.silverfish.udp_ownership import verify_loopback_socket
 from tests.review_video import Review
 from tests.pair_events import audit_events, verify_tv_impact
@@ -216,7 +216,7 @@ async def play_pair(seats, shared, proof, review):
     if (shared / "campaign-enabled.json").is_file():
         from native_campaign_live import run_campaign
         await run_campaign(seats, shared, proof, review)
-    if area in (CROSSROADS, OBSERVATORY):
+    if area in (CROSSROADS, OBSERVATORY, SCAV_BAR):
         proof["step"] = "crossroads"
         await run_crossroads(seats, shared, proof, review)
     proof["step"] = "complete"
@@ -436,7 +436,11 @@ async def verify(archive, digest, *, source_checkout, stage_only, deadline=None,
         if dock or encounter:
             raise ValueError("Use a Dock build for --dock or --encounter")
         avatar = (source_checkout / "native/native_fresh_host_avatar.cpp.inc").read_bytes()
-        area = OBSERVATORY if OBSERVATORY.encode() in avatar else CROSSROADS
+        area = next((location for location in (SCAV_BAR, OBSERVATORY, CROSSROADS) if location.encode() in avatar), None)
+        if not area:
+            raise ValueError("Unrecognized private fixture arrival")
+        if area == SCAV_BAR and (animation_pass or wipe or not friendly_fire):
+            raise ValueError("Use the Scav Bar fixture on its own to check guest purchases")
         runtime.write_json(shared / "crossroads-enabled.json",
                            {"enabled": True, "area": area, "friendly_fire": friendly_fire})
     elif not friendly_fire:

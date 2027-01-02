@@ -226,6 +226,16 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.assert_awaited_once()
         retain.assert_awaited_once()
 
+    async def test_full_barter_history_refuses_new_operations_without_evicting_the_receipt(self):
+        self.bridge.command.return_value = barter.parse_reply(*exchange_reply())
+        with patch.object(barter, "_MAX_OPERATIONS", 1), patch.object(
+                barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            first = await self.perform()
+            with self.assertRaisesRegex(party.RuleError, "barter_refused_operation_capacity"):
+                await self.perform(operation="8" * 32)
+            self.assertEqual(await self.perform(), first)
+        self.bridge.command.assert_awaited_once()
+
     async def test_exchange_checks_host_save_after_retaining_guest_and_before_receipt_recovery(self):
         original, replacement = "7" * 32, "8" * 32
         self.host.last_game["save_scope"] = original

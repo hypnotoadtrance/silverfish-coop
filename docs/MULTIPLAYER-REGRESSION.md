@@ -1,5 +1,18 @@
 # Multiplayer regression record
 
+## January 2, 2027 · Guest purchases and trade recovery
+
+[rc-add5742](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20270102.165353.0-rc.gadd5742) tracks the guest's selected stack when the stock popup opens directly. Confirmed recoverable refusals now keep the shop open. Replay tests exposed a second debit when unrelated actions displaced the original receipt, and a returning player's barter receipt could disappear after another guest traded. The host now retains cash outcomes for the area visit and favors the latest barter receipt per player.
+
+| Check | Evidence |
+| --- | --- |
+| Lone Wolf Saloon | Private Direct IP pair `65830f38`, 70 seconds and two launches. The test set the initial balance to $5,000 and positioned the guest at the counter. Stock widget calls opened the quantity popup for an 82-round pistol ammo stack and confirmed two rounds for $11. Both copies of the backpack gained two rounds, the balance settled at $4,989 and total limited ammo fell from 422 to 420. Reopening preserved all three counts. |
+| Paired recording | The guest saw the quantity popup at 48 s. At 50 s the original shop remained open with two rounds in the backpack. The new window at 52 s showed the same purchase. The checkpoint passed the title picker's resume check. |
+| Automated checks | 212 focused tests passed in the checkout and again against the extracted worker with offline test dependencies. Simulated competing buyers, interrupted replies, campaign save changes, stock refusals, history rollover and full caches used controlled inputs outside the live pair. |
+| Delivery | Clean install, upgrade from rc-b31b410 and repaired install matched. Both stale startup descriptors and a changed worker were detected. One isolated launch with matching gameplay DLL, embedded DLL and worker reached the title in 4.04 s and preserved the copied saves. The previous candidate discovered the update. The public ZIP matched SHA-256 `5fc9c627d1f2b1d6b1432117c9ea7749d3f160264a4356922e8a87d80a6a1f22`. |
+
+The original report did not identify the input method or give a refusal code. The recording confirms a working stock popup path. Physical mouse input, the context-menu route on Steam and the earlier three-player crash remain [field checks](KNOWN-ISSUES.md#current-playtest-checks).
+
 ## January 2, 2027 · Interrupted pickups, campaign recovery and binoculars
 
 [rc-b31b410](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20270102.161013.0-rc.gb31b410) includes these changes. The guest now retries a delayed pickup locally when the inventory is briefly busy. Replaying the claim on the host could duplicate items, so the retry only applies the original receipt. Connected guests wait for outstanding pickup and drop work before confirming rest or travel. A timeout leaves the party in place and allows another attempt.

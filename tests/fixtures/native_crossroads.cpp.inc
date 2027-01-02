@@ -172,6 +172,16 @@ TitleResult crossroads_check(U::UWorld* world, std::string_view scope, std::stri
         peer_save = peers.front().save;
         return peers.front().pawn;
     };
+#ifdef SILVERFISH_TEST_MERCHANT
+    if (action.starts_with("shop-"))
+    {
+        auto* collector = guest();
+        if (!reflection::live_actor(collector, world)) return reject("merchant_collector_missing");
+        result = pair_merchant(world, collector, host ? peer_save : seat.save, host,
+            host ? std::string_view{} : std::string_view{visit->visit}, action.substr(5));
+        return {true, action != "shop-read", result};
+    }
+#endif
     if (action.starts_with("ammo-"))
     {
         auto* collector = guest();

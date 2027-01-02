@@ -20,7 +20,7 @@ TOOLS = REPO.parent
 STOCK = TOOLS.parent / "Runtime/GuestDoorResponsiveness/A"
 SHIPPING = STOCK / "SilverFish/Binaries/Win64/SilverFish-Win64-Shipping.exe"
 CACHE_REVISION = "99aabfe84eac10d221bb62d19a0479062358abb4"
-RELEASE = "b31b41085b35a9b7421a0aa06dacf214cbfcdbe3"
+RELEASE = "add5742fc42ff70e438ed0ce0b5c643c8fbedc4b"
 CONFIG = "Game__Shipping__Win64"
 LOADER_PIN = "5229451286cd47591b199038faef3f0ba538fee02edbc820f9606acd85c50b8a"
 BASE_DLLS = {
@@ -51,12 +51,12 @@ def git(cwd: Path, *args: str, env=None) -> str:
     return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=cwd, env=env, text=True).strip()
 
 
-def crossroads_creator(observatory=False) -> bytes:
+def crossroads_creator(observatory=False, scav_bar=False) -> bytes:
     # After the stock creator has written the disposable save and the guest
     # branch has returned, select the requested side of the Observatory exit.
     src = subprocess.check_output(["git", "show", f"{RELEASE}:native/stock_creator.cpp"], cwd=REPO).decode()
     anchor = "        const auto destination = attempt.resolve(target);"
-    arrival = "Observitory_P" if observatory else "CrossRoads_P"
+    arrival = "Shop_ScavBar_P" if scav_bar else "Observitory_P" if observatory else "CrossRoads_P"
     src = replace(src, anchor, """
         const auto prepared = save::observe_creator_save(world, attempt.scope);
         auto* level = prepared ? field<U::FStrProperty>(prepared->save, STR("Level")) : nullptr;
@@ -69,18 +69,21 @@ def crossroads_creator(observatory=False) -> bytes:
         level->SetPropertyValueInContainer(prepared->save, U::FString{STR("CrossRoads_P")});
         entrance->SetPropertyValueInContainer(prepared->save, U::FString{STR("Obsv_Etr")});
         const auto destination = attempt.resolve("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P");""".replace("CrossRoads_P", arrival))
+    if scav_bar:
+        src = replace(src, "Maps_OverWorld/Shop_ScavBar_P", "Maps_SafeZones/Shop_ScavBar_P")
+        src = replace(src, 'STR("Obsv_Etr")', 'STR("Bar_Slums")')
     return replace(src, "leaf(std::string_view{*destination}) != target_leaf",
                    'leaf(std::string_view{*destination}) != "' + arrival + '"').encode()
 
 
-def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str, bytes]:
+def fixture_inputs(crossroads=False, observatory=False, robot=False, scav_bar=False) -> dict[str, bytes]:
     files = {f"tools/silverfish/{target}": (REPO / "tests" / source).read_bytes()
              for source, target in ACTORS.items()}
     files["native/native_fresh_host_avatar.cpp.inc"] = (
         REPO / "tests/fixtures/native_fresh_host_avatar.cpp.inc").read_bytes()
     files["native/native_review_capture.cpp.inc"] = (
         REPO / "tests/fixtures/native_review_capture.cpp.inc").read_bytes()
-    if not (crossroads or observatory):
+    if not (crossroads or observatory or scav_bar):
         # Reuse the private stock board's actual row selection and delegates.
         # Stop before its synthetic photo-objective completion helper.
         board = (REPO / "tests/fixtures/native_stock_board.cpp.inc").read_text(encoding="utf-8-sig")
@@ -94,8 +97,15 @@ def fixture_inputs(crossroads=False, observatory=False, robot=False) -> dict[str
     if observatory:
         avatar = "native/native_fresh_host_avatar.cpp.inc"
         files[avatar] = files[avatar].replace(b"CrossRoads_P", b"Observitory_P")
-    if crossroads or observatory:
-        files["native/stock_creator.cpp"] = crossroads_creator(observatory)
+    if scav_bar:
+        avatar = "native/native_fresh_host_avatar.cpp.inc"
+        files[avatar] = files[avatar].replace(b"Maps_OverWorld/CrossRoads_P", b"Maps_SafeZones/Shop_ScavBar_P")
+        unit = "native/shop_view.cpp"
+        files[unit] = b"\n".join((subprocess.check_output(["git", "show", f"{RELEASE}:{unit}"], cwd=REPO),
+                                  (REPO / "tests/fixtures/native_merchant_split.cpp.inc").read_bytes(),
+                                  (REPO / "tests/fixtures/native_merchant_pair.cpp.inc").read_bytes()))
+    if crossroads or observatory or scav_bar:
+        files["native/stock_creator.cpp"] = crossroads_creator(observatory, scav_bar)
         wipe = subprocess.check_output(["git", "show", f"{RELEASE}:native/inventory_wipe.cpp"], cwd=REPO)
         files["native/inventory_wipe.cpp"] = wipe + b"\n" + (REPO / "tests/fixtures/native_pair_wipe.cpp.inc").read_bytes()
         items = subprocess.check_output(["git", "show", f"{RELEASE}:native/guest_item.cpp"], cwd=REPO)
@@ -238,6 +248,10 @@ def source_overlay(output: Path, inputs: dict[str, bytes]) -> tuple[Path, str]:
         text = "#define SILVERFISH_TEST_CROSSROADS 1\n#include \"enemy_loot.hpp\"\n#include <Unreal/UObjectGlobals.hpp>\n" + text
         text = replace(text, "auto intent = door_input::captured_resident_door(press->sequence)",
                        "auto intent = scripted ? door::from_press(seat, press->component) : door_input::captured_resident_door(press->sequence)")
+    if "native/shop_view.cpp" in inputs:
+        text = ("#define SILVERFISH_TEST_MERCHANT 1\n"
+                "std::string pair_merchant(RC::Unreal::UWorld*, RC::Unreal::UObject*, RC::Unreal::UObject*, "
+                "bool, std::string_view, std::string_view);\n") + text
     if "native/native_crossroads.cpp.inc" in inputs:
         text = ("namespace silverfish::native_interaction_input {\n"
                 "std::string_view probe_resident_revive_fixture(RC::Unreal::UObject*,RC::Unreal::UObject*);\n"
@@ -330,7 +344,7 @@ def native_build(cache: Path, source: Path, output: Path, manifest: str, revisio
         changed |= {"native/stock_power.cpp", "native/anomaly_fields.cpp", "native/interaction_input.cpp",
                     "native/loot_crate_input.cpp", "native/local_bridge.cpp"}
     extra_units = (
-        "native/transport_items.cpp", "native/loot_crate_input.cpp",
+        "native/transport_items.cpp", "native/loot_crate_input.cpp", "native/shop_view.cpp",
         "native/title_surface.cpp", "native/session_exit_input.cpp", "native/stock_creator.cpp", "native/stock_rest.cpp",
         "native/resident_avatar_motion.cpp", "native/resident_avatar_equipment.cpp", "native/anomaly_fields.cpp", "native/inventory_wipe.cpp",
         "native/stock_guest_profile.cpp", "native/campaign_npc.cpp", "native/host_guest_save.cpp",
@@ -455,6 +469,7 @@ def package(output: Path, source: Path, revision: str, runtime: Path, libraries:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     maps = parser.add_mutually_exclusive_group()
+    maps.add_argument("--scav-bar", action="store_true", help="Exercise the stock shop split popup and receipt")
     maps.add_argument("--observatory", action="store_true", help="Check an authored Observatory NPC")
     maps.add_argument("--crossroads", action="store_true", help="Use the private Crossroads arrival")
     parser.add_argument("--robot", action="store_true", help="Use worker robots, a knife and stale guest ammo on Crossroads")
@@ -467,7 +482,7 @@ def main() -> None:
     if output.parent != TOOLS or not re.fullmatch(r"[A-Za-z0-9_-]+", output.name):
         parser.error("use a new child directory of the project Tools folder")
     output.mkdir()
-    source, revision = source_overlay(output, fixture_inputs(args.crossroads, args.observatory, args.robot))
+    source, revision = source_overlay(output, fixture_inputs(args.crossroads, args.observatory, args.robot, args.scav_bar))
     runtime = output / "runtime"
     manifest = embedded_runtime_build.build(TOOLS / "EmbeddedRuntimePackageProbe/upstream", source, revision, runtime)
     print(f"Built private Python worker {revision}", flush=True)
@@ -477,6 +492,7 @@ def main() -> None:
     record["crossroads"] = args.crossroads
     record["robot"] = args.robot
     record["observatory"] = args.observatory
+    record["scav_bar"] = args.scav_bar
     record["source_checkout"] = str(source)
     report = json.dumps(record, sort_keys=True, indent=2) + "\n"
     (output / "package.json").write_text(report, encoding="utf-8")
