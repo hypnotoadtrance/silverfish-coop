@@ -314,6 +314,14 @@ namespace
     constexpr std::string_view radio_directory = "Music/Radio/", television_directory = "Movies/TV_Clips/";
     constexpr auto media_restore_timeout = std::chrono::seconds{10};
 
+    bool active_media_source(U::UObject* actor, std::string_view directory)
+    {
+        // PropBroken closes the shared TV player but leaves Power set. Drop
+        // this source before it can reopen a clip or outrank another screen.
+        return live(actor) && flag(actor, STR("Working")) &&
+            flag(actor, directory == radio_directory ? STR("Powered") : STR("Power"));
+    }
+
     std::string_view media_directory(const Device& device)
     {
         if (device.profile->kind == Kind::radio) return radio_directory;
@@ -594,8 +602,7 @@ namespace
     bool set_power(const Device& device, bool desired, bool stop_burn, bool cue)
     {
         const auto before = state(device);
-        if (before.lamp == Lamp::broken || (device.profile->kind == Kind::television && !flag(device.actor, STR("Working"))))
-            return desired == before.powered;
+        if (before.lamp == Lamp::broken) return desired == before.powered;
         if (device.profile->flame())
         {
             if (before.powered == desired && flag(device.light, STR("bVisible")) == desired) return true;
@@ -767,7 +774,7 @@ namespace
     bool can_retain_power(const Device& device)
     {
         return device.profile->standalone_power() && device.hit &&
-            (device.profile->kind != Kind::television || flag(device.actor, STR("Working")));
+            (!device.profile->media() || flag(device.actor, STR("Working")));
     }
 
     struct MediaPlayback
@@ -1122,12 +1129,13 @@ namespace
         const Power::State& expected, Clock::time_point now)
     {
         const auto directory = media_directory(device);
-        if (!expected.powered || !media_matches_directory(expected.media, directory)) return true;
+        if (!expected.powered || !media_matches_directory(expected.media, directory) ||
+            !active_media_source(device.actor, directory)) return true;
         if (directory == television_directory && std::ranges::any_of(host.entries, [&](const auto& other) {
             // A different television can already be using the shared stock player.
             return &other != &entry && other.profile->kind == Kind::television && other.published &&
                 other.published->powered && !other.published->media.empty() && other.published->media != expected.media &&
-                visible_level(other.level.Get(), seat.world) && flag(other.actor.Get(), STR("Power"));
+                visible_level(other.level.Get(), seat.world) && active_media_source(other.actor.Get(), directory);
         })) return true;
         if (!entry.restoring_media || entry.restoring_media->filename != expected.media ||
             entry.restoring_media->media_origin_ms != expected.media_origin_ms)
@@ -1157,8 +1165,7 @@ namespace
         const auto active = [&](const MediaPlayback& entry) {
             const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
             auto* actor = entry.source.Get();
-            return live(actor) && visible_level(entry.level.Get(), seat.world) &&
-                flag(actor, directory == radio_directory ? STR("Powered") : STR("Power")) &&
+            return visible_level(entry.level.Get(), seat.world) && active_media_source(actor, directory) &&
                 (directory == radio_directory || !live(object(actor, STR("MediaOverride"))));
         };
         std::erase_if(guest.media, [&](const auto& entry) { return !active(entry); });
@@ -1334,8 +1341,13 @@ namespace
     std::string_view project(const Power::Seat& seat, const Device& device, Power::State expected, bool cue)
     {
         const auto current = state(device);
-        if (device.profile->media() && expected.lamp == Lamp::broken && !expected.powered)
+        if (device.profile->media() && expected.lamp != Lamp::none)
+        {
+            // Media actors remain in the level when broken. They have no
+            // lamp mirror on which to apply a glass repair or removal.
+            if (expected.lamp != Lamp::broken || expected.powered) return "stock_switch_state_unavailable";
             return break_media(device) ? std::string_view{} : "stock_media_break_unverified";
+        }
         if ((expected.lamp == Lamp::none) != (current.lamp == Lamp::none) ||
             (expected.lamp >= Lamp::broken && expected.powered)) return "stock_switch_state_unavailable";
         if (device.profile->circuit())
@@ -1523,7 +1535,7 @@ namespace silverfish::native_stock_power
         if (kind->media() ? !focused : !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit))
             return {};
         if (kind->kind == Kind::generator && current.powered) return {};
-        if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
+        if (current.lamp == Lamp::broken) return {};
         if (kind->flame() && kind->kind != Kind::gas_lamp)
             return current.powered ? std::optional{false} : std::nullopt;
         return !current.powered;
@@ -1797,8 +1809,6 @@ namespace silverfish::native_stock_power
         if (!device->hit) return {{}, "stock_switch_not_interactive"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
         const auto kind = device->profile->kind;
-        if (kind == Kind::television && !flag(device->actor, STR("Working")))
-            return {{}, "stock_switch_device_unavailable"};
         if (kind == Kind::generator && !desired) return {{}, "stock_switch_generator_cannot_toggle_off"};
         if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
             return {{}, "stock_switch_requires_power"};

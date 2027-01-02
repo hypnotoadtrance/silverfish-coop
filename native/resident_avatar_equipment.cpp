@@ -884,6 +884,12 @@ namespace
             return get.structure_result<Transform>(transform_struct);
         }
 
+        std::optional<Transform> world_frame(U::UObject* component)
+        {
+            Call get{component, STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"), 1};
+            return get.structure_result<Transform>(transform_struct);
+        }
+
         bool solve(U::UObject* body, U::UObject* copy, const Transform& face, bool left, double blend, V offset,
             const V* carry)
         {
@@ -960,8 +966,7 @@ namespace
         if (!reflect::live(body) || !reflect::live(head)) return false;
         const double blend = lens.grip_weight;
         if (!lens.raised && blend <= .001) return false;
-        Call origin{head,STR("/Script/Engine.SceneComponent:K2_GetComponentToWorld"),1};
-        auto face = origin.structure_result<Transform>(transform_struct);
+        auto face = arms::world_frame(head);
         if (!face) return false;
         if (blend < 1.)
         {
@@ -991,25 +996,62 @@ namespace
             blend < 1. ? &lens.carry : nullptr);
     }
 
-    // Transfer only the observer's display mesh. Keep its world pose across
-    // the socket change, including if aim reverses partway through the arc.
-    bool look_through(View::Lenses& lens, U::AActor* pawn, U::UObject* head, bool raise, Clock::time_point now)
+    std::optional<Vector> stock_use_rotation(const U::FQuat::As500Plus& rotation);
+
+    // Evaluate the authored carry socket in the same frame as the posed arms.
+    // During a crouch-to-stand clip change, the stock wrist can jump *after*
+    // the copy has been posed. Only follow that wrist directly once at rest.
+    std::optional<Pose> carry_target(const View::Lenses& lens, U::UObject* body)
     {
+        const auto root = arms::world_frame(body);
+        const auto grip = lens.socket.IsNone() ? arms::world_frame(lens.grip.Get()) :
+            arms::world_bone(lens.grip.Get(), lens.socket);
+        if (!root || !grip) return {};
+        const auto& r = root->Rotation;
+        const arms::Q inverse{-r.X,-r.Y,-r.Z,r.W};
+        const auto& g = grip->Rotation;
+        const auto& l = lens.rest.location;
+        const auto& s = grip->Scale3D;
+        const auto& b = root->Scale3D;
+        const auto offset = arms::rotate(g, {l[0]*s.X,l[1]*s.Y,l[2]*s.Z});
+        const auto local = arms::rotate(inverse, arms::plus(offset, arms::minus(grip->Translation, root->Translation)));
+        if (!(std::abs(b.X) > .0001 && std::abs(b.Y) > .0001 && std::abs(b.Z) > .0001)) return {};
+        const Vector location{local.X/b.X,local.Y/b.Y,local.Z/b.Z};
+        if (!std::ranges::all_of(location, [](double x) { return std::isfinite(x) && std::abs(x) < 1000.; })) return {};
+        const arms::V a{inverse.X,inverse.Y,inverse.Z}, v{g.X,g.Y,g.Z};
+        const auto xyz = arms::plus(arms::cross(a,v), arms::plus(arms::scale(a,g.W), arms::scale(v,inverse.W)));
+        const auto frame = stock_use_rotation({xyz.X,xyz.Y,xyz.Z,inverse.W*g.W - arms::dot(a,v)});
+        if (!frame) return {};
+        const auto rotation = silverfish::stock_recoil::compose(lens.rest.rotation, *frame);
+        if (!rotation) return {};
+        return Pose{location, *rotation, lens.rest.scale};
+    }
+
+    // Transfer only the observer's display mesh. Keep its world pose across
+    // a parent change, including if aim reverses partway through the arc.
+    bool look_through(View& view, U::AActor* pawn, U::UObject* head, bool raise, Clock::time_point now)
+    {
+        auto& lens = view.lenses;
         auto* mesh = lens.mesh.Get();
         auto* grip = lens.grip.Get();
         if (!reflect::live(mesh) || !reflect::live(grip) || reflect::owner(mesh) != pawn) return false;
         raise = raise && reflect::live(head) && reflect::owner(head) == pawn;
-        auto* parent = raise ? head : grip;
+        const bool lowering = !raise && (lens.raised || lens.start != Clock::time_point{});
+        auto* parent = raise ? head : lowering ? view.body.Get() : grip;
         ComponentMount mount{pawn, parent};
         mount.component = mesh;
+        const auto attach = [&](ComponentMount& destination, U::UObject* target, U::FName socket)
+        {
+            Call link{mesh, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
+            return destination.current() && link.reference(STR("Parent"), target) && link.fname(STR("SocketName"), socket) &&
+                link.byte(STR("LocationRule"), 1) && link.byte(STR("RotationRule"), 1) &&
+                link.byte(STR("ScaleRule"), 0) && link.boolean(STR("bWeldSimulatedBodies"), false) &&
+                link.bool_result() && destination.attached_current();
+        };
         if (raise != lens.raised || !mount.attached_current())
         {
-            const auto socket = raise ? U::FName{} : lens.socket;
-            Call link{mesh, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
-            if (!mount.current() || !link.reference(STR("Parent"), parent) || !link.fname(STR("SocketName"), socket) ||
-                !link.byte(STR("LocationRule"), 1) || !link.byte(STR("RotationRule"), 1) ||
-                !link.byte(STR("ScaleRule"), 0) || !link.boolean(STR("bWeldSimulatedBodies"), false) ||
-                !link.bool_result() || !mount.attached_current()) return false;
+            if (!attach(mount, parent, parent == grip ? lens.socket : U::FName{})) return false;
+            if (parent == grip) return move(mesh, lens.rest, &mount);
             const auto relative = template_pose(mesh);
             if (!relative) return false;
             lens.origin = *relative;
@@ -1022,12 +1064,31 @@ namespace
         }
         if (lens.start == Clock::time_point{}) return true;
         const double blend = eased_progress(lens.start, now, raise ? .30 : .24);
+        const auto previous = lens.grip_weight;
         lens.grip_weight = std::lerp(lens.grip_origin, raise ? 1. : 0., blend);
-        // Keep the eyepieces just ahead of the third-person face.
-        Pose target = raise ? Pose{{lens_reach, 0., 0.}, {}, lens.rest.scale} : lens.rest;
+        if (!raise && lens.grip_weight <= .001)
+        {
+            ComponentMount rest{pawn,grip};
+            rest.component = mesh;
+            lens.start = {};
+            lens.grip_weight = 0.;
+            return attach(rest, grip, lens.socket) && move(mesh, lens.rest, &rest);
+        }
+        Pose target{{lens_reach, 0., 0.}, {}, lens.rest.scale};
+        double fraction = blend;
+        if (!raise)
+        {
+            const auto carry = carry_target(lens, parent);
+            if (!carry) return false;
+            target = *carry;
+            // Ease the remaining distance to the live destination, instead
+            // of replaying the whole arc against each new wrist position.
+            fraction = 1. - lens.grip_weight / previous;
+        }
         for (std::size_t i = 0; i < 3; ++i)
-            target.location[i] = std::lerp(lens.origin.location[i], target.location[i], blend);
-        target.rotation = blend_angles(lens.origin.rotation, target.rotation, blend);
+            target.location[i] = std::lerp(lens.origin.location[i], target.location[i], fraction);
+        target.rotation = blend_angles(lens.origin.rotation, target.rotation, fraction);
+        if (!raise) lens.origin = target;
         if (blend >= 1.) lens.start = {};
         return move(mesh, target, &mount);
     }
@@ -1442,7 +1503,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.stance = descriptor.look.held_kind;
     }
     const auto now = Clock::now();
-    if (view.lenses.mesh.Get() && !look_through(view.lenses, avatar.pawn, avatar.head_pivot,
+    if (view.lenses.mesh.Get() && !look_through(view, avatar.pawn, avatar.head_pivot,
         silverfish::resident_avatar_motion::sight_line(world, descriptor.visit, descriptor.player_id).has_value(), now))
     {
         retire(view);

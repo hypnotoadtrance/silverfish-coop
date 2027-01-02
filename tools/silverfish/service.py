@@ -11039,30 +11039,16 @@ class Client:
         if isinstance(inventory, dict):
             present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
                               generation=scope[0], source=source, resident=metadata)
-            for delay in (0, .05, .15, .30):
-                if delay:
-                    await asyncio.sleep(delay)
-                if not current_visit():
-                    return
-                game = self.last_game
-                try:
-                    projected, applied = await self.guest_ui.present_pickup(
-                        self, scope, operation, claimed, inventory, present)
-                except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
-                    reason = str(error) or type(error).__name__
-                    continue
-                except (OSError, RuntimeError, ValueError) as error:
-                    reason = str(error)
-                    # A later merge on this GUID can arrive before its predecessor.
-                    if reason == "native_inventory_grant_refused_stack":
-                        continue
-                    break
-                if applied:
-                    reason = None
-                else:
+            if not current_visit():
+                return
+            try:
+                projected, applied = await self.guest_ui.present_pickup(
+                    self, scope, operation, claimed, inventory, present)
+                if not applied:
                     projected = None
                     reason = "The exact pickup inventory row did not apply"
-                break
+            except (OSError, RuntimeError, ValueError) as error:
+                reason = str(error) or type(error).__name__
         elif not claimed.get("wallet_credit"):
             reason = "The confirmed pickup did not contain its exact inventory row"
         if not current_visit():

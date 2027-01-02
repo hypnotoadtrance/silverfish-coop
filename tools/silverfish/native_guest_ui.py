@@ -195,6 +195,23 @@ class GuestView:
             self.next_pickup_recovery = 0.0
 
     async def present_pickup(self, client, scope, operation, claim, row, present):
+        # The second reply may have returned to its caller before we can apply
+        # it. Keep the same local retry policy when a late predecessor releases
+        # the queued grant. Never reclaim the item or hold the lock during backoff.
+        delays = iter((.05, .15, .30) if client.last_game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True else ())
+        while True:
+            try:
+                return await self._present_pickup(client, scope, operation, claim, row, present)
+            except (OSError, RuntimeError, ValueError) as error:
+                delay = next(delays, None)
+                interrupted = isinstance(error, (runtime.LocalCommandNotSubmitted,
+                                                 runtime.LocalCommandReplyUnavailable, TimeoutError))
+                if delay is None or not (interrupted or str(error) in (
+                        "native_inventory_grant_refused_stack", "world_loot_retirement_pending")):
+                    raise
+            await asyncio.sleep(delay)
+
+    async def _present_pickup(self, client, scope, operation, claim, row, present):
         owner = client.invite["character_id"]
         guid, text, revision = row.get("guid"), row.get("text"), row.get("revision")
         item_class = claim.get("class_path")
