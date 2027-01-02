@@ -732,12 +732,13 @@ async def _resident_unified(work: Path, seat: Path, mailbox: Path, saved: Path, 
                 metadata = runtime.read_json(runtime.stage_manifest(runtime.content_root(work)))
                 if metadata.get("native_foreground") is True:
                     from functools import partial
-                    from .release_update import check
+                    from .release_update import check, supported_install
 
                     manifest = runtime.read_json(runtime.REPO.parent / "runtime-manifest.json")
                     revision = manifest.get("app_revision")
-                    if isinstance(revision, str) and runtime.release_version(metadata) == f"rc-{revision[:7]}":
-                        release_check = partial(check, revision)
+                    version = runtime.release_version(metadata)
+                    if supported_install(revision, version):
+                        release_check = partial(check, revision, version)
         try:
             await _resident_title(mailbox, saved, seat, {"host": host, "join": join}, join_settings=join_settings,
                                   host_campaign=campaign, host_defaults=defaults, cloud_backups=cloud,
