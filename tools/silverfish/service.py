@@ -11602,15 +11602,16 @@ class Client:
             await native_flare.service_input(self, active)
             world_version = self.last_game.get(native_world_loot.CAPABILITY, 0)
             world_items = world_version >= 1
-            shared_pickups = world_version >= native_world_loot.SHARED_PICKUPS_VERSION
-            try:
-                if not shared_pickups:
+            # Resident sessions project drops with world_loot.sync even without
+            # the legacy world-version flag. Do not also queue a Lua projection.
+            if not resident_guest and world_version < native_world_loot.SHARED_PICKUPS_VERSION:
+                try:
                     await self.stack_drop_projection.sync(self, active)
-            except (OSError, RuntimeError) as error:
-                reason = str(error)
-                if self.stack_drop_projection.last_error != reason:
-                    self.stack_drop_projection.last_error = reason
-                    self.control.event("stock_drop_projection_unavailable", reason=reason)
+                except (OSError, RuntimeError) as error:
+                    reason = str(error)
+                    if self.stack_drop_projection.last_error != reason:
+                        self.stack_drop_projection.last_error = reason
+                        self.control.event("stock_drop_projection_unavailable", reason=reason)
             if self.shop_view:
                 await self.shop_view.poll(self, active)
             frame = (self.gameplay.get(native_enemy_shells.FRAME_KEY) if active and self.transport.game_access
